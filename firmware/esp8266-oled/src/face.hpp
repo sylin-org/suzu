@@ -23,7 +23,8 @@ public:
     virtual void render(Adafruit_SSD1306& display,
                         const suzu::Core& core,
                         const char* chip_id,
-                        uint32_t now_ms) const = 0;
+                        uint32_t now_ms,
+                        uint8_t rotation) const = 0;
 };
 
 } // namespace suzu::fw

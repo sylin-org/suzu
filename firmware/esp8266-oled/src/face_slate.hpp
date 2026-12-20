@@ -39,10 +39,11 @@ public:
     void render(Adafruit_SSD1306& display,
                 const suzu::Core& core,
                 const char* chip_id,
-                uint32_t now_ms) const override {
+                uint32_t now_ms,
+                uint8_t rotation) const override {
         display.clearDisplay();
 
-        const uint8_t rot = core.rotation();
+        const uint8_t rot = static_cast<uint8_t>(rotation & 3u);
         const Layout lay{
             /*invert=*/(rot == 2 || rot == 3),
             /*text_flip=*/(rot == 1 || rot == 2),

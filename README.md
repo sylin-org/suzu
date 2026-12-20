@@ -22,13 +22,14 @@ Plug a cheap USB display into a server or workstation — or open a console moni
 2. **Plug in a supported USB display:** `suzu list` shows live and candidate ports. New or non-Suzu boards are never flashed blindly — confirm once via `suzu setup`, `suzu setup auto`, or the **Flash** button in `/app/`. Confirmed Suzu devices auto-update hands-free whenever newer firmware is embedded.
 3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU (Windows PDH, Linux AMD/DRM sysfs, Linux NVIDIA `nvidia-smi`), and any custom metrics — with calm, zero-config threshold nudges (sustained CPU/RAM ≥ 95% or disk ≥ 90%, configurable or disableable via `[alerts]` in `suzu.toml`).
 4. **Idle mode:** When the host powers down or `suzu serve` stops while USB power remains, displays glide into an ambient idle animation while retaining the server name in RAM until power is lost or the board is unplugged. Fresh power-on starts in unnamed idle.
-5. **Timed event overlays:** Any script, cron job, service, or AI agent can emit an alert that overrides monitor mode for a few seconds and returns cleanly:
+5. **Hardware controls (RAM-only devices, host-persisted):** Supported boards with physical buttons (`esp32-tdisplay`: `GPIO 0` rotation + `GPIO 35` face; `esp8266-oled`: `FLASH`/`GPIO 0` rotation) report changes back to `suzu serve`, which syncs `/app/` live and saves per-device choices atomically to `suzu.toml` (`%APPDATA%\suzu\suzu.toml` on Windows, `~/.config/suzu/suzu.toml` on Linux/macOS) — zero flash wear on the display itself.
+6. **Timed event overlays:** Any script, cron job, service, or AI agent can emit an alert that overrides monitor mode for a few seconds and returns cleanly:
    ```sh
    suzu warn cpu.load 96
    suzu ok backup "Finished in 42s"
    suzu run backup -- restic backup /data
    ```
-6. **Zero-hardware displays:** Run `suzu pulse` (or `suzu pulse <ssh-host>` to watch a remote machine over loopback SSH), or run `suzu launch` to open `http://127.0.0.1:7899/app/` in your default browser.
+7. **Zero-hardware displays:** Run `suzu pulse` (or `suzu pulse <ssh-host>` to watch a remote machine over loopback SSH), or run `suzu launch` to open `http://127.0.0.1:7899/app/` in your default browser.
 
 ## Supported Displays
 
@@ -36,8 +37,8 @@ All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only
 
 | Board ID | Hardware | Built-in Face | Highlights |
 | --- | --- | --- | --- |
-| `esp8266-oled` | ESP8266 + 128×64 dual-color SSD1306 OLED | **Slate** | Adaptive 3↔4 row GPU layout, pixel-exact ProFont 12 spine with smooth 1 px marquee & 5 s end holds, ±1 px burn-in orbit, runtime rotation |
-| `esp32-tdisplay` | LilyGO T-Display ESP32 (240×135 ST7789 TFT) | **Aurora**, **Spark**, **Focus** | Physical buttons cycle rotation (`0°/90°/180°/270°` landscape & portrait) and faces (metric cards, live sparklines, hero focus), midnight aurora idle, WiFi/BT stripped |
+| `esp8266-oled` | ESP8266 + 128×64 dual-color SSD1306 OLED | **Slate** | Adaptive 3↔4 row GPU layout, pixel-exact ProFont 12 spine with smooth 1 px marquee & 5 s end holds, ±1 px burn-in orbit, `FLASH` (`GPIO 0`) button cycles `0°/90°/180°/270°` rotation & persists to `suzu.toml` |
+| `esp32-tdisplay` | LilyGO T-Display ESP32 (240×135 ST7789 TFT) | **Aurora**, **Spark**, **Focus** | Physical buttons cycle rotation (`GPIO 0`: `0°/90°/180°/270°`, adaptive landscape/portrait) and faces (`GPIO 35`: `aurora`/`spark`/`focus`), persisted to `suzu.toml` automatically, midnight aurora idle, WiFi/BT stripped |
 | `rp2040-matrix` | Waveshare RP2040 5×5 WS2812 RGB Matrix | **Lake** | Load-reactive fireflies (speed & color track `sys.*`), dynamic water glow, expanding overlay ripples, hands-free UF2 updates |
 | *(no hardware)* | Any terminal or browser | **Pulse** / **`/app/`** | Full-screen `suzu pulse` TUI (local or over SSH); zero-build `/app/` web app with virtual display & inline controls |
 
