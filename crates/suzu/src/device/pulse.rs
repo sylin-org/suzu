@@ -5,10 +5,12 @@
 //! Keeps `device` decoupled from `snapshot` and `ingest`.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io;
+use std::io::{self, Read};
+use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use crossterm::event::{self, Event as KeyEvent, KeyCode, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -78,6 +80,7 @@ enum SseMsg {
 struct PulseModel {
     connected: bool,
     host_name: Option<String>,
+    source_label: Option<String>,
     quiet: bool,
     metrics: BTreeMap<String, String>,
     history: BTreeMap<String, VecDeque<u64>>,
@@ -88,10 +91,11 @@ struct PulseModel {
 }
 
 impl PulseModel {
-    fn new() -> Self {
+    fn new(source_label: Option<String>) -> Self {
         Self {
             connected: false,
             host_name: None,
+            source_label,
             quiet: false,
             metrics: BTreeMap::new(),
             history: BTreeMap::new(),
@@ -154,9 +158,160 @@ impl PulseModel {
     }
 }
 
-pub async fn run(host_addr: String) -> Result<()> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PulseTarget {
+    /// Connect directly to a loopback Suzu service (`127.0.0.1:7899`).
+    Direct { addr: String },
+    /// Tunnel loopback-only over SSH to a remote Suzu host without exposing LAN ports.
+    Ssh { target: String, remote_port: u16 },
+}
+
+/// Resolve `suzu pulse [target]` into either a direct loopback address or an SSH tunnel.
+pub fn resolve_target(target: Option<&str>, default_host: &str) -> Result<PulseTarget> {
+    let default_clean = clean_host_addr(default_host);
+    let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(PulseTarget::Direct {
+            addr: default_clean,
+        });
+    };
+
+    if matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "this" | "local" | "localhost"
+    ) {
+        return Ok(PulseTarget::Direct {
+            addr: default_clean,
+        });
+    }
+
+    let stripped = clean_host_addr(raw);
+    if let Ok(sock) = stripped.parse::<SocketAddr>() {
+        if sock.ip().is_loopback() {
+            return Ok(PulseTarget::Direct { addr: stripped });
+        }
+        bail!(
+            "suzu is loopback-only; use an SSH target (e.g. `suzu pulse user@{}`) instead of a direct LAN address",
+            sock.ip()
+        );
+    }
+
+    if raw.starts_with('-') {
+        bail!("invalid pulse target '{raw}' (must not start with '-')");
+    }
+    if raw.chars().any(char::is_whitespace) || raw.contains("://") {
+        bail!("invalid pulse target '{raw}'");
+    }
+
+    let remote_port = default_clean
+        .parse::<SocketAddr>()
+        .map(|s| s.port())
+        .unwrap_or(7899);
+    Ok(PulseTarget::Ssh {
+        target: raw.to_string(),
+        remote_port,
+    })
+}
+
+fn clean_host_addr(host: &str) -> String {
+    host.trim()
+        .strip_prefix("http://")
+        .unwrap_or(host.trim())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+struct SshTunnel {
+    child: Child,
+    local_addr: String,
+}
+
+impl SshTunnel {
+    fn open(target: &str, remote_port: u16) -> Result<Self> {
+        let probe = StdTcpListener::bind("127.0.0.1:0")
+            .context("failed to reserve local loopback port for SSH tunnel")?;
+        let local_port = probe.local_addr()?.port();
+        drop(probe);
+
+        let forward = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
+        let mut child = ProcessCommand::new("ssh")
+            .args([
+                "-N",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "ConnectTimeout=10",
+                "-L",
+                &forward,
+                "--",
+                target,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| {
+                format!("failed to start `ssh` for `suzu pulse {target}` (is OpenSSH installed?)")
+            })?;
+
+        let local_addr = format!("127.0.0.1:{local_port}");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                let mut err_text = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut err_text);
+                }
+                let detail = err_text.trim();
+                if detail.is_empty() {
+                    bail!("ssh tunnel to '{target}' exited with {status}");
+                }
+                bail!("ssh tunnel to '{target}' failed: {detail}");
+            }
+            if StdTcpStream::connect_timeout(
+                &local_addr.parse().expect("valid loopback addr"),
+                Duration::from_millis(80),
+            )
+            .is_ok()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        Ok(Self { child, local_addr })
+    }
+}
+
+impl Drop for SshTunnel {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub async fn run(host_addr: String, target: Option<String>) -> Result<()> {
+    let resolved = resolve_target(target.as_deref(), &host_addr)?;
+    let (_tunnel, connect_addr, source_label) = match resolved {
+        PulseTarget::Direct { addr } => (None, addr, None),
+        PulseTarget::Ssh {
+            target: ssh_target,
+            remote_port,
+        } => {
+            let tunnel = SshTunnel::open(&ssh_target, remote_port)?;
+            let addr = tunnel.local_addr.clone();
+            (Some(tunnel), addr, Some(format!("ssh: {ssh_target}")))
+        }
+    };
+
     let (tx, mut rx) = mpsc::channel::<SseMsg>(64);
-    let sse_task = tokio::spawn(sse_reader(host_addr, tx));
+    let sse_task = tokio::spawn(sse_reader(connect_addr, tx));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -165,7 +320,7 @@ pub async fn run(host_addr: String) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut model = PulseModel::new();
+    let mut model = PulseModel::new(source_label);
     let result = loop {
         while let Ok(msg) = rx.try_recv() {
             model.apply(msg);
@@ -419,8 +574,12 @@ fn render(frame: &mut ratatui::Frame, model: &PulseModel) {
     }
 
     // 5. Footer
+    let footer_text = match &model.source_label {
+        Some(src) => format!("suzu pulse · {src}  ·  q / Esc to exit"),
+        None => "suzu pulse  ·  q / Esc to exit".to_string(),
+    };
     let footer = Paragraph::new(Line::from(Span::styled(
-        "suzu pulse  ·  q / Esc to exit",
+        footer_text,
         Style::default().fg(dim),
     )))
     .alignment(Alignment::Right);
@@ -573,10 +732,11 @@ fn render_idle(frame: &mut ratatui::Frame, area: Rect, model: &PulseModel) {
             )));
         }
         None => {
-            lines.push(Line::from(Span::styled(
-                "SUZU · waiting for service",
-                Style::default().fg(dim),
-            )));
+            let waiting = match &model.source_label {
+                Some(src) => format!("SUZU · waiting for service ({src})"),
+                None => "SUZU · waiting for service".to_string(),
+            };
+            lines.push(Line::from(Span::styled(waiting, Style::default().fg(dim))));
         }
     }
 
@@ -608,4 +768,50 @@ fn bounce_scroll(text: &str, max_chars: usize, elapsed: Duration, quiet: bool) -
     let pos = step % cycle;
     let offset = if pos <= span { pos } else { cycle - pos };
     chars[offset..offset + max_chars].iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_local_direct_and_ssh_pulse_targets() {
+        assert_eq!(
+            resolve_target(None, "127.0.0.1:7899").unwrap(),
+            PulseTarget::Direct {
+                addr: "127.0.0.1:7899".into()
+            }
+        );
+        for local in ["this", "THIS", "local", "localhost"] {
+            assert_eq!(
+                resolve_target(Some(local), "127.0.0.1:7899").unwrap(),
+                PulseTarget::Direct {
+                    addr: "127.0.0.1:7899".into()
+                }
+            );
+        }
+        assert_eq!(
+            resolve_target(Some("http://127.0.0.1:8080/"), "127.0.0.1:7899").unwrap(),
+            PulseTarget::Direct {
+                addr: "127.0.0.1:8080".into()
+            }
+        );
+        assert_eq!(
+            resolve_target(Some("stone-a"), "127.0.0.1:7899").unwrap(),
+            PulseTarget::Ssh {
+                target: "stone-a".into(),
+                remote_port: 7899
+            }
+        );
+        assert_eq!(
+            resolve_target(Some("stone@192.168.1.195"), "127.0.0.1:8080").unwrap(),
+            PulseTarget::Ssh {
+                target: "stone@192.168.1.195".into(),
+                remote_port: 8080
+            }
+        );
+        assert!(resolve_target(Some("-oProxyCommand=evil"), "127.0.0.1:7899").is_err());
+        assert!(resolve_target(Some("stone a"), "127.0.0.1:7899").is_err());
+        assert!(resolve_target(Some("192.168.1.10:7899"), "127.0.0.1:7899").is_err());
+    }
 }

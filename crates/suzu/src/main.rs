@@ -51,8 +51,11 @@ enum Cmd {
         #[arg(long)]
         devices_dir: Option<PathBuf>,
     },
-    /// Open the full-screen responsive console display
-    Pulse,
+    /// Open the full-screen responsive console display (`suzu pulse`, `suzu pulse this`, or `suzu pulse <ssh-host>`)
+    Pulse {
+        /// Optional target: `this` (local machine), loopback `host:port`, or an SSH host (e.g. `stone-a`)
+        target: Option<String>,
+    },
     /// Open the Suzu web UI (/app/) in the default browser when available
     Launch,
     /// Probe silicon and flash Suzu firmware onto supported USB displays
@@ -175,11 +178,11 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             ))?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Pulse => {
+        Cmd::Pulse { target } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(pulse::run(cli.host))?;
+            rt.block_on(pulse::run(cli.host, target))?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Launch => run_launch(&cli.host),
@@ -689,6 +692,24 @@ mod tests {
                 firmware_dir: Some(_),
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn parses_pulse_target_variants() {
+        let cli = Cli::try_parse_from(["suzu", "pulse"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Pulse { target: None }));
+
+        let cli = Cli::try_parse_from(["suzu", "pulse", "this"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Pulse { target: Some(ref t) } if t == "this"
+        ));
+
+        let cli = Cli::try_parse_from(["suzu", "pulse", "stone-a"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Pulse { target: Some(ref t) } if t == "stone-a"
         ));
     }
 
