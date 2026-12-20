@@ -4,7 +4,7 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -12,13 +12,13 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::config::Config;
-use crate::device::manifest::Capabilities;
+use crate::config::{AlertsConfig, Config};
+use crate::device::manifest::{BoardManifest, Capabilities};
 use crate::device::{DeviceKind, DeviceManager};
 use crate::ingest::execute_batch;
 use crate::snapshot::SnapshotStore;
@@ -32,10 +32,19 @@ pub struct ApiState {
     pub config: Arc<Mutex<(Config, Option<PathBuf>)>>,
     pub firmware_dir: Option<PathBuf>,
     pub shutdown: watch::Receiver<bool>,
+    pub started_at_unix_ms: u64,
+}
+
+pub fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub fn router(state: ApiState) -> Router {
     Router::new()
+        .route("/api/v1/info", get(handle_info))
         .route("/api/v1/cmd", post(handle_cmd))
         .route("/api/v1/state", get(handle_state))
         .route("/api/v1/log", get(handle_log))
@@ -45,6 +54,108 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/devices/{id}/config", post(handle_device_config))
         .route("/api/v1/devices/{target}/flash", post(handle_flash))
         .with_state(state)
+}
+
+#[derive(Debug, Serialize)]
+struct BoardInfo {
+    id: String,
+    name: String,
+    vid_pid: Vec<String>,
+    flash_method: String,
+    firmware_version: String,
+    default_hz: u16,
+    default_max: usize,
+    default_want: Vec<String>,
+    faces: Vec<String>,
+    source: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ServiceInfo {
+    version: &'static str,
+    host_name: String,
+    listen: String,
+    started_at_unix_ms: u64,
+    sample_ms: u64,
+    overlay_secs: u64,
+    auto_update: bool,
+    config_path: Option<String>,
+    config_exists: bool,
+    alerts: AlertsConfig,
+    boards: Vec<BoardInfo>,
+    overlay_dirs: Vec<String>,
+}
+
+async fn handle_info(State(state): State<ApiState>) -> impl IntoResponse {
+    let snap = state.store.current();
+    let (listen, sample_ms, overlay_secs, auto_update, alerts, config_path, config_exists) =
+        if let Ok(guard) = state.config.lock() {
+            let (cfg, path) = &*guard;
+            let exists = path.as_deref().is_some_and(|p| p.is_file());
+            (
+                cfg.listen.clone(),
+                cfg.sample_interval().as_millis() as u64,
+                cfg.overlay_secs,
+                cfg.auto_update,
+                cfg.alerts.clone(),
+                path.as_deref().map(|p| p.display().to_string()),
+                exists,
+            )
+        } else {
+            let def = Config::default();
+            (
+                def.listen.clone(),
+                def.sample_interval().as_millis() as u64,
+                def.overlay_secs,
+                def.auto_update,
+                def.alerts,
+                None,
+                false,
+            )
+        };
+
+    let boards = state
+        .devices
+        .manifest()
+        .boards()
+        .iter()
+        .map(|b| BoardInfo {
+            id: b.id.clone(),
+            name: b.name.clone(),
+            vid_pid: b.vid_pid.clone(),
+            flash_method: b.flash_method.clone(),
+            firmware_version: b.firmware_version.clone(),
+            default_hz: b.default_hz,
+            default_max: b.default_max,
+            default_want: b.default_want.clone(),
+            faces: b.faces.clone(),
+            source: match b.source_dir.as_deref() {
+                Some(dir) => format!("overlay ({})", dir.display()),
+                None => "embedded".into(),
+            },
+        })
+        .collect();
+
+    let overlay_dirs = BoardManifest::default_overlay_dirs()
+        .into_iter()
+        .filter(|d| d.is_dir())
+        .map(|d| d.display().to_string())
+        .collect();
+
+    Json(ServiceInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        host_name: snap.host_name.clone(),
+        listen,
+        started_at_unix_ms: state.started_at_unix_ms,
+        sample_ms,
+        overlay_secs,
+        auto_update,
+        config_path,
+        config_exists,
+        alerts,
+        boards,
+        overlay_dirs,
+    })
 }
 
 fn check_origin(headers: &HeaderMap) -> Result<(), Response> {
@@ -377,7 +488,26 @@ mod tests {
             config: Arc::new(Mutex::new((Config::default(), None))),
             firmware_dir: None,
             shutdown: rx,
+            started_at_unix_ms: 1_700_000_000_000,
         })
+    }
+
+    #[tokio::test]
+    async fn info_endpoint_returns_service_and_board_metadata() {
+        let app = test_app();
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/info")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 32768).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(json["host_name"], "nas-01");
+        assert_eq!(json["sample_ms"], 1000);
+        assert!(json["boards"].as_array().unwrap().len() >= 3);
     }
 
     #[tokio::test]

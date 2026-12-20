@@ -1,23 +1,23 @@
 (() => {
-  const hostNameEl = document.getElementById("host-name");
-  const connBadge = document.getElementById("conn-badge");
-  const quietBtn = document.getElementById("quiet-btn");
-  const previewMode = document.getElementById("preview-mode");
-  const virtualScreen = document.getElementById("virtual-screen");
-  const vSpine = document.getElementById("v-spine");
-  const vBody = document.getElementById("v-body");
-  const overlayBar = document.getElementById("overlay-bar");
-  const metricsGrid = document.getElementById("metrics-grid");
-  const devicesList = document.getElementById("devices-list");
-  const eventLog = document.getElementById("event-log");
-  const cmdReply = document.getElementById("cmd-reply");
+  const $ = (id) => document.getElementById(id);
 
-  const history = new Map();
-  const deviceFeedback = new Map();
-  let lastState = null;
-  let lastInventory = null;
-  let rememberedHost = null;
-  let connected = false;
+  const state = {
+    view: "glance",
+    settingsSection: "screen",
+    previewFace: "slate",
+    connected: false,
+    rememberedHost: null,
+    snapshot: null,
+    inventory: { devices: [], ports: [] },
+    log: [],
+    info: null,
+    history: new Map(),
+    selectedDisplayKey: null,
+    boardsExpanded: false,
+    displayFilter: "",
+    feedback: new Map(),
+    pendingFlash: null,
+  };
 
   function esc(val) {
     return String(val ?? "")
@@ -28,12 +28,415 @@
       .replace(/'/g, "&#39;");
   }
 
-  previewMode.addEventListener("change", () => {
-    virtualScreen.className = `virtual-screen mode-${previewMode.value}`;
-    renderVirtual();
+  let toastTimer = null;
+  function showToast(text) {
+    const el = $("toast");
+    el.textContent = text;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 2800);
+  }
+
+  async function copyText(text, label) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(label || "Copied to clipboard");
+    } catch {
+      showToast("Could not access clipboard");
+    }
+  }
+
+  function relAge(unixMs) {
+    if (!unixMs) return "";
+    const diff = Math.max(0, Math.floor((Date.now() - unixMs) / 1000));
+    if (diff < 60) return `${diff}s`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+    return `${Math.floor(diff / 86400)}d`;
+  }
+
+  function deviceCfg(id, key, fallback) {
+    const val = state.snapshot?.metrics?.[`@${id}/cfg.${key}`];
+    return val !== undefined ? val : fallback;
+  }
+
+  // ----------------------- screen preferences -----------------------
+  const PREFS_KEY = "suzu.ui.prefs.v1";
+  const prefs = (() => {
+    try {
+      return Object.assign(
+        { density: "comfortable", text: "standard", motion: "system" },
+        JSON.parse(localStorage.getItem(PREFS_KEY) || "{}")
+      );
+    } catch {
+      return { density: "comfortable", text: "standard", motion: "system" };
+    }
+  })();
+
+  function applyPrefs() {
+    document.body.classList.toggle("density-compact", prefs.density === "compact");
+    document.body.classList.toggle("text-large", prefs.text === "large");
+    document.body.classList.toggle("motion-reduced", prefs.motion === "reduced");
+    document.querySelectorAll("[data-pref]").forEach((btn) => {
+      const chosen = prefs[btn.dataset.pref] === btn.dataset.value;
+      btn.classList.toggle("chosen", chosen);
+      btn.setAttribute("aria-pressed", chosen ? "true" : "false");
+    });
+    const dWord = prefs.density === "compact" ? "Compact" : "Comfortable";
+    const tWord = prefs.text === "large" ? "large text" : "standard text";
+    const mWord = prefs.motion === "reduced" ? "reduced motion" : "motion follows the system";
+    $("rail-screen-state").textContent = `${dWord}, ${tWord}, ${mWord}`;
+  }
+
+  document.querySelectorAll("[data-pref]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      prefs[btn.dataset.pref] = btn.dataset.value;
+      try { localStorage.setItem(PREFS_KEY, JSON.stringify(prefs)); } catch {}
+      applyPrefs();
+    });
+  });
+  applyPrefs();
+
+  // --------------------------- navigation ---------------------------
+  function navigate(view) {
+    state.view = view;
+    document.querySelectorAll(".tab[data-view]").forEach((t) => {
+      const active = t.dataset.view === view;
+      t.classList.toggle("active", active);
+      if (active) t.setAttribute("aria-current", "page");
+      else t.removeAttribute("aria-current");
+    });
+    document.querySelectorAll("section.view[data-page]").forEach((s) => {
+      s.classList.toggle("active", s.dataset.page === view);
+    });
+    if (view === "displays") renderDisplays();
+    if (view === "status") renderStatus();
+    if (view === "settings") renderSettings();
+    if (view === "about") renderAbout();
+  }
+
+  document.querySelectorAll(".tab[data-view]").forEach((tab) => {
+    tab.addEventListener("click", () => navigate(tab.dataset.view));
   });
 
+  document.querySelectorAll("[data-settings-section]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.settingsSection = btn.dataset.settingsSection;
+      document.querySelectorAll("[data-settings-section]").forEach((b) => {
+        const active = b.dataset.settingsSection === state.settingsSection;
+        b.classList.toggle("active", active);
+        if (active) b.setAttribute("aria-current", "true");
+        else b.removeAttribute("aria-current");
+      });
+      document.querySelectorAll(".settings-section[data-section]").forEach((sec) => {
+        sec.hidden = sec.dataset.section !== state.settingsSection;
+      });
+    });
+  });
+
+  // ------------------------- holographic card -----------------------
+  function armHoloCard() {
+    const card = $("about-card");
+    if (!card) return;
+    card.addEventListener("pointermove", (ev) => {
+      const box = card.getBoundingClientRect();
+      const x = ((ev.clientX - box.left) / box.width) * 100;
+      const y = ((ev.clientY - box.top) / box.height) * 100;
+      card.style.setProperty("--mx", `${x.toFixed(1)}%`);
+      card.style.setProperty("--my", `${y.toFixed(1)}%`);
+      card.style.setProperty("--gx", `${((50 - x) / 6).toFixed(1)}px`);
+      card.style.setProperty("--gy", `${((50 - y) / 6).toFixed(1)}px`);
+      card.style.setProperty("--holo", "1");
+    });
+    card.addEventListener("pointerleave", () => {
+      card.style.setProperty("--holo", "0");
+    });
+  }
+  armHoloCard();
+
+  // ------------------- native dialog light-dismiss ------------------
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const outside = (e, dlg) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    document.querySelectorAll('dialog[closedby="any"]').forEach((dlg) => {
+      let downOut = false;
+      dlg.addEventListener("pointerdown", (e) => { downOut = outside(e, dlg); });
+      dlg.addEventListener("pointerup", (e) => { if (downOut && outside(e, dlg)) dlg.close(); });
+    });
+  }
+
+  // -------------------------- top ribbon ----------------------------
+  function serialDevices() {
+    return (state.inventory.devices || []).filter((d) => d.kind === "serial");
+  }
+
+  function renderTopRibbon() {
+    const snap = state.snapshot;
+    const hw = serialDevices();
+    const ports = state.inventory.ports || [];
+    const updating = ports.some((p) => p.status === "updating");
+    const hasOverlay = Boolean(snap && snap.overlay);
+    const quiet = Boolean(snap && snap.quiet);
+
+    document.body.classList.remove("runtime-ready", "runtime-active", "runtime-quiet", "runtime-attention", "runtime-offline");
+    let word = "Connecting";
+    if (!state.connected) {
+      document.body.classList.add("runtime-offline");
+      word = state.rememberedHost ? "Reconnecting" : "Connecting";
+    } else if (snap?.overlay?.level === "error") {
+      document.body.classList.add("runtime-attention");
+      word = "Alert";
+    } else if (updating) {
+      document.body.classList.add("runtime-active");
+      word = "Updating";
+    } else if (hasOverlay) {
+      document.body.classList.add("runtime-active");
+      word = "Ringing";
+    } else if (quiet) {
+      document.body.classList.add("runtime-quiet");
+      word = "Quiet";
+    } else {
+      document.body.classList.add("runtime-ready");
+      word = "Ready";
+    }
+    $("state-word").textContent = word;
+
+    const metricCount = snap
+      ? Object.keys(snap.metrics || {}).filter((k) => !k.startsWith("cfg.") && k !== "host.name" && !k.startsWith("@")).length
+      : 0;
+    const host = snap?.host_name || state.rememberedHost || "—";
+    const facts = [
+      `<b>${hw.length}</b> ${hw.length === 1 ? "display" : "displays"}`,
+      `<b>${metricCount}</b> ${metricCount === 1 ? "metric" : "metrics"}`,
+      `<b>${state.log.length}</b> recorded`,
+      esc(host),
+    ];
+    $("state-facts").innerHTML = facts
+      .map((f, i) => `<span class="fact">${i > 0 ? " · " : ""}${f}</span>`)
+      .join("");
+
+    const qBtn = $("quiet-toggle");
+    qBtn.disabled = !state.connected;
+    qBtn.setAttribute("aria-pressed", quiet ? "true" : "false");
+    $("quiet-label").textContent = quiet ? "Resume bright" : "Quiet mode";
+  }
+
+  // ------------------------- at a glance ----------------------------
+  function pushSample(key, val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return;
+    let arr = state.history.get(key);
+    if (!arr) { arr = []; state.history.set(key, arr); }
+    arr.push(Math.max(0, Math.min(100, n)));
+    if (arr.length > 60) arr.shift();
+  }
+
+  function sparkSvg(values, stroke) {
+    if (!values || values.length < 2) return "";
+    const pts = values.map((v, i) => {
+      const x = (i / (values.length - 1)) * 100;
+      const y = 20 - (v / 100) * 18;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    return `<svg class="spark" viewBox="0 0 100 22" preserveAspectRatio="none"><polyline fill="none" stroke="${stroke}" stroke-width="1.5" points="${pts}"/></svg>`;
+  }
+
+  function pctClass(n) {
+    if (n >= 90) return "crit";
+    if (n >= 75) return "warn";
+    return "";
+  }
+
+  function renderGlanceShelf() {
+    const snap = state.snapshot;
+    const hw = serialDevices();
+    const ports = (state.inventory.ports || []).filter((p) => p.status !== "live");
+    $("glance-host-dot").className = `dot ${state.connected ? "on" : ""}`;
+    $("glance-host-label").textContent = snap?.host_name || state.rememberedHost || "connecting";
+    $("glance-dev-dot").className = `dot ${hw.length ? "live" : ""}`;
+    $("glance-dev-label").textContent = `${hw.length} ${hw.length === 1 ? "display" : "displays"}`;
+
+    const chips = [];
+    for (const d of hw) {
+      chips.push(`<button class="chip" type="button" data-jump-display="dev:${esc(d.id)}"><span class="dot on"></span>${esc(d.id)} <small>${esc(d.board)} ${esc(d.fw_version)}</small></button>`);
+    }
+    for (const p of ports) {
+      chips.push(`<button class="chip" type="button" data-jump-display="port:${esc(p.port)}"><span class="dot warn"></span>${esc(p.port)} <small>${esc(p.status)}</small></button>`);
+    }
+    if (!chips.length) {
+      chips.push(`<span class="chip"><span class="dot"></span>No USB displays plugged in — virtual &amp; pulse active</span>`);
+    }
+    $("glance-shelves").innerHTML = chips.join("");
+    $("glance-shelves").querySelectorAll("[data-jump-display]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedDisplayKey = btn.dataset.jumpDisplay;
+        navigate("displays");
+      });
+    });
+  }
+
+  function renderVirtualScreen() {
+    const vscreen = $("vscreen");
+    const vbar = $("v-bar");
+    const vbody = $("v-body");
+    vscreen.className = `vscreen mode-${state.previewFace}`;
+
+    if (!state.connected || !state.snapshot) {
+      vbar.textContent = state.rememberedHost ? `${state.rememberedHost} · IDLE` : "SUZU";
+      vbody.innerHTML = `<div class="v-idle">· ✦ • ✧ ·</div>`;
+      return;
+    }
+
+    const snap = state.snapshot;
+    vbar.textContent = (snap.host_name || "SUZU") + (snap.quiet ? "  · QUIET" : "");
+
+    if (snap.overlay) {
+      const ov = snap.overlay;
+      vbody.innerHTML = `
+        <div class="v-ov-badge row-lvl lvl-${esc(ov.level)}">${esc(ov.level)} · ${esc(ov.key)}</div>
+        <div class="v-ov-text">${esc(ov.text || ov.key)}</div>
+      `;
+      return;
+    }
+
+    const items = [
+      ["sys.cpu", "CPU"],
+      ["sys.mem", "MEM"],
+      ["sys.disk", "DISK"],
+      ["sys.gpu", "GPU"],
+    ]
+      .filter(([k]) => snap.metrics[k] !== undefined)
+      .map(([k, label]) => ({ key: k, label, raw: snap.metrics[k], num: Number(snap.metrics[k]) }));
+
+    if (!items.length) {
+      vbody.innerHTML = `<div class="v-idle">· ✦ ·</div>`;
+      return;
+    }
+
+    if (state.previewFace === "slate") {
+      vbody.innerHTML = items.map((m) =>
+        `<div class="v-row"><span>${m.label}</span><strong>${esc(m.raw)}%</strong></div>`
+      ).join("");
+    } else if (state.previewFace === "aurora") {
+      vbody.innerHTML = `<div class="v-grid">${items.map((m) =>
+        `<div class="v-card"><div class="v-card-head"><span>${m.label}</span></div><div class="v-card-val ${pctClass(m.num)}">${esc(m.raw)}%</div></div>`
+      ).join("")}</div>`;
+    } else if (state.previewFace === "spark") {
+      vbody.innerHTML = `<div class="v-grid">${items.map((m) => {
+        const stroke = m.num >= 90 ? "#f87171" : m.num >= 75 ? "#fbbf24" : "#5eead4";
+        return `<div class="v-card"><div class="v-card-head"><span>${m.label}</span><span class="${pctClass(m.num)}">${esc(m.raw)}%</span></div>${sparkSvg(state.history.get(m.key) || [m.num, m.num], stroke)}</div>`;
+      }).join("")}</div>`;
+    } else {
+      const hero = items.reduce((best, cur) => (cur.num > best.num ? cur : best), items[0]);
+      const rest = items.filter((m) => m !== hero);
+      vbody.innerHTML = `
+        <div class="v-focus-hero"><span>${hero.label}</span><strong class="${pctClass(hero.num)}">${esc(hero.raw)}%</strong></div>
+        <div class="v-focus-pills">${rest.map((m) => `<div class="v-pill"><span>${m.label}</span><span class="${pctClass(m.num)}">${esc(m.raw)}%</span></div>`).join("")}</div>
+      `;
+    }
+  }
+
+  function renderHeroAndMetrics() {
+    const hero = $("hero");
+    const snap = state.snapshot;
+    hero.classList.remove("has-overlay", "lvl-info", "lvl-ok", "lvl-warn", "lvl-error");
+
+    if (!state.connected || !snap) {
+      $("hero-kicker").textContent = "Disconnected";
+      $("hero-title").textContent = "Waiting for Suzu service";
+      $("hero-stat").textContent = "—";
+      $("hero-outcome").textContent = "OFFLINE";
+      $("overlay-strip").hidden = true;
+      $("metrics-grid").innerHTML = "";
+      $("hero-meta").innerHTML = "";
+      renderVirtualScreen();
+      return;
+    }
+
+    if (snap.overlay) {
+      const ov = snap.overlay;
+      hero.classList.add("has-overlay", `lvl-${ov.level}`);
+      $("hero-kicker").textContent = "Active overlay";
+      $("hero-title").textContent = ov.key;
+      $("hero-stat").textContent = `${Math.max(1, Math.ceil((ov.remaining_ms || 0) / 1000))}s`;
+      $("hero-outcome").textContent = ov.level.toUpperCase();
+      const strip = $("overlay-strip");
+      strip.hidden = false;
+      strip.className = `overlay-strip lvl-${ov.level}`;
+      strip.innerHTML = `<span><b class="row-lvl lvl-${esc(ov.level)}">${esc(ov.level)}</b> · <code>${esc(ov.key)}</code> ${esc(ov.text)}</span><span class="row-age">timed overlay</span>`;
+    } else {
+      $("hero-kicker").textContent = "Live snapshot";
+      $("hero-title").textContent = snap.host_name || "suzuhome";
+      const cpu = snap.metrics["sys.cpu"];
+      $("hero-stat").textContent = cpu !== undefined ? `${cpu}%` : "OK";
+      $("hero-outcome").textContent = snap.quiet ? "QUIET" : "MONITORING";
+      $("overlay-strip").hidden = true;
+    }
+
+    const entries = Object.entries(snap.metrics || {})
+      .filter(([k]) => !k.startsWith("cfg.") && k !== "host.name" && !k.startsWith("@"));
+
+    if (!entries.length) {
+      $("metrics-grid").innerHTML = `<div class="empty">Waiting for host metrics…</div>`;
+    } else {
+      $("metrics-grid").innerHTML = entries.map(([k, v]) => {
+        const num = Number(v);
+        const isPct = k.startsWith("sys.") && Number.isFinite(num);
+        const cls = isPct ? pctClass(num) : "";
+        const stroke = num >= 90 ? "#f87171" : num >= 75 ? "#fbbf24" : "#a1a1aa";
+        return `<div class="metric-cell">
+          <div class="metric-head"><span class="metric-key">${esc(k.replace(/^sys\./, ""))}</span></div>
+          <div class="metric-val ${cls}">${esc(isPct ? `${v}%` : v)}</div>
+          ${isPct ? `<div class="metric-bar"><div class="${cls}" style="width:${Math.min(100, Math.max(0, num))}%"></div></div>${sparkSvg(state.history.get(k), stroke)}` : ""}
+        </div>`;
+      }).join("");
+    }
+
+    const hz = state.info ? `${(1000 / Math.max(250, state.info.sample_ms)).toFixed(state.info.sample_ms < 1000 ? 1 : 0)} Hz` : "1 Hz";
+    const hw = serialDevices().length;
+    $("hero-meta").innerHTML = [
+      `<span>${esc(state.info?.listen || "127.0.0.1:7899")}</span>`,
+      `<span><i></i>${hz} telemetry</span>`,
+      `<span><i></i>${hw} hardware ${hw === 1 ? "display" : "displays"}</span>`,
+      `<span><i></i>RAM-only state</span>`,
+    ].join("");
+
+    renderVirtualScreen();
+  }
+
+  function renderLog() {
+    const el = $("event-log");
+    const entries = state.log || [];
+    $("queue-count").textContent = `${entries.length} ${entries.length === 1 ? "event" : "events"}`;
+    if (!entries.length) {
+      el.innerHTML = `<div class="empty">No events in this session yet. Ring the bell above or run <code>suzu ok test "hello"</code>.</div>`;
+      return;
+    }
+    el.innerHTML = [...entries].reverse().map((e) => `
+      <div class="row lvl-${esc(e.level)}">
+        <span class="row-lvl lvl-${esc(e.level)}">${esc(e.level)}</span>
+        <span class="row-key" title="${esc(e.key)}">${esc(e.key)}</span>
+        <span class="row-text" title="${esc(e.text)}">${esc(e.text || "—")}</span>
+        <span class="row-age">${esc(relAge(e.at_unix_ms))}</span>
+      </div>
+    `).join("");
+  }
+
+  document.querySelectorAll("[data-preview]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.previewFace = btn.dataset.preview;
+      document.querySelectorAll("[data-preview]").forEach((b) => {
+        b.classList.toggle("chosen", b.dataset.preview === state.previewFace);
+      });
+      renderVirtualScreen();
+    });
+  });
+
+  // ----------------------- commands & actions -----------------------
   async function sendCmd(lines) {
+    const replyEl = $("cmd-reply");
     try {
       const res = await fetch("/api/v1/cmd", {
         method: "POST",
@@ -41,141 +444,381 @@
         body: lines,
       });
       const text = (await res.text()).trim();
-      cmdReply.textContent = text || (res.ok ? "ok" : "error");
+      replyEl.className = `cmd-reply ${res.ok ? "ok" : "err"}`;
+      replyEl.textContent = text || (res.ok ? "ok" : "error");
+      if (res.ok) showToast(text || "Command accepted");
     } catch (err) {
-      cmdReply.textContent = `err ${err.message}`;
+      replyEl.className = "cmd-reply err";
+      replyEl.textContent = `err ${err.message}`;
     }
   }
 
-  quietBtn.addEventListener("click", () => {
-    const next = lastState && lastState.quiet ? "off" : "on";
+  $("quiet-toggle").addEventListener("click", () => {
+    const next = state.snapshot?.quiet ? "off" : "on";
     sendCmd(`quiet ${next}`);
   });
 
-  document.getElementById("evt-form").addEventListener("submit", (e) => {
+  $("evt-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    const level = document.getElementById("evt-level").value;
-    const key = document.getElementById("evt-key").value.trim();
-    const text = document.getElementById("evt-text").value.trim();
+    const level = $("evt-level").value;
+    const key = $("evt-key").value.trim();
+    const text = $("evt-text").value.trim();
     if (!key) return;
     sendCmd(text ? `${level} ${key} ${text}` : `${level} ${key}`);
   });
 
-  document.getElementById("raw-form").addEventListener("submit", (e) => {
+  $("raw-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    const input = document.getElementById("raw-cmd");
+    const input = $("raw-cmd");
     if (!input.value.trim()) return;
     sendCmd(input.value.trim());
     input.value = "";
   });
 
-  function pushSample(key, val) {
-    const n = Number(val);
-    if (!Number.isFinite(n)) return;
-    let arr = history.get(key);
-    if (!arr) { arr = []; history.set(key, arr); }
-    arr.push(Math.max(0, Math.min(100, n)));
-    if (arr.length > 60) arr.shift();
+  // ---------------------------- displays ----------------------------
+  function hwIconSvg(board) {
+    if (String(board).includes("matrix")) {
+      return `<svg viewBox="0 0 24 24"><rect x="4" y="4" width="4" height="4" rx="1"/><rect x="10" y="4" width="4" height="4" rx="1"/><rect x="16" y="4" width="4" height="4" rx="1"/><rect x="4" y="10" width="4" height="4" rx="1"/><rect x="10" y="10" width="4" height="4" rx="1"/><rect x="16" y="10" width="4" height="4" rx="1"/><rect x="4" y="16" width="4" height="4" rx="1"/><rect x="10" y="16" width="4" height="4" rx="1"/><rect x="16" y="16" width="4" height="4" rx="1"/></svg>`;
+    }
+    return `<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M8 21h8m-4-4v4"/></svg>`;
   }
 
-  function sparkSvg(values) {
-    if (!values || values.length < 2) return "";
-    const pts = values.map((v, i) => {
-      const x = (i / (values.length - 1)) * 100;
-      const y = 22 - (v / 100) * 20;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    }).join(" ");
-    return `<svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none"><polyline fill="none" stroke="#4ecdc4" stroke-width="1.6" points="${pts}"/></svg>`;
+  function allDisplayItems() {
+    const live = serialDevices().map((d) => ({
+      key: `dev:${d.id}`,
+      group: "live",
+      name: d.id,
+      sub: `${d.board} · ${d.fw_version}`,
+      dot: d.update_available ? "updating" : "live",
+      data: d,
+    }));
+    const ports = (state.inventory.ports || [])
+      .filter((p) => p.status !== "live")
+      .map((p) => ({
+        key: `port:${p.port}`,
+        group: "ports",
+        name: p.port,
+        sub: `${p.status}${p.vid_pid ? ` · ${p.vid_pid}` : ""}`,
+        dot: p.status === "updating" ? "updating" : p.status === "busy" ? "busy" : "candidate",
+        data: p,
+      }));
+    const boards = (state.info?.boards || []).map((b) => ({
+      key: `board:${b.id}`,
+      group: "boards",
+      name: b.name,
+      sub: `${b.id} · ${b.firmware_version}`,
+      dot: "board",
+      data: b,
+    }));
+    return { live, ports, boards };
   }
 
-  function renderVirtual() {
-    if (!connected || !lastState) {
-      vSpine.textContent = rememberedHost ? `${rememberedHost} · IDLE` : "SUZU";
-      vBody.innerHTML = `<div class="idle-stars">· ✦ • ✧ ·</div>`;
-      overlayBar.hidden = true;
+  function renderDisplays() {
+    const rail = $("displays-rail");
+    const pane = $("displays-pane");
+    const { live, ports, boards } = allDisplayItems();
+    const q = state.displayFilter.trim().toLowerCase();
+    const match = (it) => !q || it.name.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q);
+
+    const fLive = live.filter(match);
+    const fPorts = ports.filter(match);
+    const fBoards = boards.filter(match);
+    const all = [...fLive, ...fPorts, ...fBoards];
+
+    if (!state.selectedDisplayKey || !all.some((it) => it.key === state.selectedDisplayKey)) {
+      state.selectedDisplayKey = (all[0] && all[0].key) || null;
+    }
+
+    const parts = [];
+    if (fLive.length) {
+      parts.push(`<div class="rail-group">
+        <div class="rail-group-head"><span>Connected</span><span>${fLive.length}</span></div>
+        ${fLive.map((it) => railButtonHtml(it)).join("")}
+      </div>`);
+    }
+    if (fPorts.length) {
+      parts.push(`<div class="rail-group">
+        <div class="rail-group-head"><span>Ports</span><span>${fPorts.length}</span></div>
+        ${fPorts.map((it) => railButtonHtml(it)).join("")}
+      </div>`);
+    }
+    if (!fLive.length && !fPorts.length) {
+      parts.push(`<div class="empty">No USB displays detected right now.</div>`);
+    }
+    if (fBoards.length) {
+      const open = state.boardsExpanded || Boolean(q);
+      parts.push(`
+        <button class="rail-fold" type="button" id="toggle-boards" aria-expanded="${open ? "true" : "false"}">
+          <span class="status-dot board"></span>
+          <span><b>${fBoards.length}</b> supported boards in catalog</span>
+          <svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div ${open ? "" : "hidden"}>${fBoards.map((it) => railButtonHtml(it)).join("")}</div>
+      `);
+    }
+
+    rail.innerHTML = parts.join("");
+    rail.querySelectorAll("[data-select-key]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedDisplayKey = btn.dataset.selectKey;
+        renderDisplays();
+      });
+    });
+    const fold = $("toggle-boards");
+    if (fold) {
+      fold.addEventListener("click", () => {
+        state.boardsExpanded = !state.boardsExpanded;
+        renderDisplays();
+      });
+    }
+
+    const picked = all.find((it) => it.key === state.selectedDisplayKey);
+    if (!picked) {
+      pane.innerHTML = `<div class="pane-in"><div class="empty">Plug in a supported USB display or pick a board from the catalog to inspect it.</div></div>`;
       return;
     }
-    vSpine.textContent = lastState.host_name || "SUZU";
-    if (lastState.overlay) {
-      const ov = lastState.overlay;
-      vBody.innerHTML = `
-        <div class="v-row"><span>${ov.level.toUpperCase()}</span><span>${ov.key}</span></div>
-        <div class="v-row"><strong>${ov.text || ov.key}</strong></div>
-      `;
-      overlayBar.hidden = false;
-      overlayBar.className = `overlay-bar ${ov.level}`;
-      overlayBar.textContent = `[${ov.level.toUpperCase()}] ${ov.key} ${ov.text}`.trim();
-      return;
-    }
-    overlayBar.hidden = true;
-    const rows = ["sys.cpu", "sys.mem", "sys.disk", "sys.gpu"]
-      .filter((k) => lastState.metrics[k] !== undefined)
-      .slice(0, 3);
-    if (!rows.length) {
-      vBody.innerHTML = `<div class="idle-stars">· ✦ ·</div>`;
-      return;
-    }
-    vBody.innerHTML = rows.map((k) => {
-      const label = k.replace("sys.", "").toUpperCase();
-      return `<div class="v-row"><span>${label}</span><strong>${lastState.metrics[k]}%</strong></div>`;
-    }).join("");
+    if (picked.group === "live") renderLiveDevicePane(pane, picked.data);
+    else if (picked.group === "ports") renderPortPane(pane, picked.data);
+    else renderBoardPane(pane, picked.data);
   }
 
-  function renderMetrics() {
-    if (!lastState) return;
-    const entries = Object.entries(lastState.metrics)
-      .filter(([k]) => !k.startsWith("cfg.") && k !== "host.name" && !k.startsWith("@"));
-    if (!entries.length) {
-      metricsGrid.innerHTML = `<div class="muted">No metrics yet</div>`;
-      return;
+  function railButtonHtml(it) {
+    const active = it.key === state.selectedDisplayKey;
+    return `<button class="rail-item" type="button" data-select-key="${esc(it.key)}"${active ? ' aria-current="true"' : ""}>
+      <span class="status-dot ${esc(it.dot)}"></span>
+      <span class="hw-tile">${hwIconSvg(it.sub)}</span>
+      <span class="rail-item-text">
+        <span class="rail-item-name">${esc(it.name)}</span>
+        <span class="rail-item-sub ${it.dot === "updating" ? "upd" : ""}">${esc(it.sub)}</span>
+      </span>
+    </button>`;
+  }
+
+  function renderLiveDevicePane(pane, d) {
+    const rot = String(deviceCfg(d.id, "rotation", "0"));
+    const brightRaw = Number(deviceCfg(d.id, "brightness", "100"));
+    const bright = Number.isFinite(brightRaw) ? Math.min(100, Math.max(0, brightRaw)) : 100;
+    const quietOn = deviceCfg(d.id, "quiet", "0") === "1";
+    const faces = (d.capabilities?.faces && d.capabilities.faces.length) ? d.capabilities.faces : ["default"];
+    const activeFace = String(deviceCfg(d.id, "face", faces[0]));
+    const fb = state.feedback.get(d.id);
+    const busy = Boolean(fb && fb.busy);
+
+    pane.innerHTML = `<div class="pane-in">
+      <div class="pane-hero">
+        <div class="pane-hero-left">
+          <div class="hw-tile lg">${hwIconSvg(d.board)}</div>
+          <div>
+            <h2>${esc(d.id)}</h2>
+            <div class="pane-state-line">
+              <span class="status-dot live"></span>
+              <span class="pane-state-word live">Connected</span>
+              ${d.update_available ? `<span class="chip">Update ${esc(d.update_available)} available</span>` : ""}
+            </div>
+            <p class="pane-sub">${esc(d.board)} · firmware ${esc(d.fw_version)} · ${esc(d.endpoint)}</p>
+          </div>
+        </div>
+        <div class="pane-actions">
+          <button class="ghost-button" type="button" id="act-identify">Identify (3s)</button>
+          <button class="${d.update_available ? "primary-button" : "ghost-button"}" type="button" id="act-flash" ${busy ? "disabled" : ""}>${d.update_available ? `Update to ${esc(d.update_available)}` : "Re-flash"}</button>
+        </div>
+      </div>
+
+      ${fb && fb.text ? `<div class="pane-feedback ${esc(fb.kind || "")}">${esc(fb.text)}</div>` : ""}
+
+      <div class="pane-controls">
+        <div class="pane-row">
+          <div class="pane-label">Rotation<small>Persisted in suzu.toml</small></div>
+          <div class="settings-choices" role="group" aria-label="Rotation">
+            ${["0", "90", "180", "270"].map((r) => `<button class="choice${rot === r ? " chosen" : ""}" type="button" data-dev-rot="${r}">${r}°</button>`).join("")}
+          </div>
+          <span></span>
+        </div>
+
+        ${faces.length > 1 ? `<div class="pane-row">
+          <div class="pane-label">Face<small>Also cycles via physical button</small></div>
+          <div class="settings-choices" role="group" aria-label="Face">
+            ${faces.map((f) => `<button class="choice${activeFace === f ? " chosen" : ""}" type="button" data-dev-face="${esc(f)}">${esc(f)}</button>`).join("")}
+          </div>
+          <span></span>
+        </div>` : ""}
+
+        <div class="pane-row">
+          <div class="pane-label">Brightness<small>0% turns OLED panels off</small></div>
+          <div class="range-wrap">
+            <input id="act-bright" type="range" min="0" max="100" step="1" value="${bright}" aria-label="Brightness">
+            <span class="range-readout" id="act-bright-val">${bright}%</span>
+          </div>
+          <span></span>
+        </div>
+
+        <div class="pane-row">
+          <div class="pane-label">Quiet mode<small>Dims panel and pauses idle motion</small></div>
+          <label class="toggle">
+            <input id="act-quiet" type="checkbox" ${quietOn ? "checked" : ""}>
+            <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            <span class="pane-val">${quietOn ? "On" : "Off"}</span>
+          </label>
+          <span></span>
+        </div>
+
+        <div class="pane-row">
+          <div class="pane-label">Capabilities<small>Negotiated from hi + board.toml</small></div>
+          <div class="pane-val">hz=${esc(d.capabilities?.hz)} · max=${esc(d.capabilities?.max_line)}B · want=${esc((d.capabilities?.want || []).join(", "))}</div>
+          <span></span>
+        </div>
+      </div>
+    </div>`;
+
+    $("act-identify").addEventListener("click", async () => {
+      try {
+        const res = await fetch(`/api/v1/devices/${encodeURIComponent(d.id)}/identify`, { method: "POST" });
+        const text = (await res.text()).trim();
+        setDeviceFeedback(d.id, res.ok ? "Identify pulse sent (3s)" : (text || "Identify failed"), res.ok ? "ok" : "err", false);
+      } catch (err) {
+        setDeviceFeedback(d.id, `err ${err.message}`, "err", false);
+      }
+    });
+
+    $("act-flash").addEventListener("click", () => flashTarget(d.id, false, ""));
+
+    pane.querySelectorAll("[data-dev-rot]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const r = Number(btn.dataset.devRot);
+        postDeviceConfig(d.id, { rotation: r }, `Rotation set to ${r}°`);
+      });
+    });
+
+    pane.querySelectorAll("[data-dev-face]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const face = btn.dataset.devFace;
+        postDeviceConfig(d.id, { face }, `Face set to ${face}`);
+      });
+    });
+
+    const brightInput = $("act-bright");
+    const brightOut = $("act-bright-val");
+    brightInput.addEventListener("input", () => { brightOut.textContent = `${brightInput.value}%`; });
+    brightInput.addEventListener("change", () => {
+      const b = Number(brightInput.value);
+      postDeviceConfig(d.id, { brightness: b }, `Brightness set to ${b}%`);
+    });
+
+    $("act-quiet").addEventListener("change", (e) => {
+      const q = Boolean(e.target.checked);
+      postDeviceConfig(d.id, { quiet: q }, `Quiet mode ${q ? "enabled" : "disabled"}`);
+    });
+  }
+
+  function renderPortPane(pane, p) {
+    const fb = state.feedback.get(p.port);
+    const busy = Boolean(fb && fb.busy);
+    const boards = (p.matching_boards || []).join(", ");
+    const dotCls = p.status === "updating" ? "updating" : p.status === "busy" ? "busy" : "candidate";
+
+    pane.innerHTML = `<div class="pane-in">
+      <div class="pane-hero">
+        <div class="pane-hero-left">
+          <div class="hw-tile lg">${hwIconSvg("usb")}</div>
+          <div>
+            <h2>${esc(p.port)}</h2>
+            <div class="pane-state-line">
+              <span class="status-dot ${dotCls}"></span>
+              <span class="pane-state-word ${dotCls}">${esc(p.status)}</span>
+            </div>
+            <p class="pane-sub">${esc([p.vid_pid, p.detail].filter(Boolean).join(" · ") || "USB serial port")}</p>
+          </div>
+        </div>
+        ${p.status === "candidate" ? `<div class="pane-actions"><button class="primary-button" type="button" id="act-flash-port" ${busy ? "disabled" : ""}>Flash firmware</button></div>` : ""}
+      </div>
+
+      <p class="pane-lead">${
+        p.status === "candidate"
+          ? "This USB bridge matches a supported Suzu board but has not spoken Suzu yet. Suzu will fingerprint the silicon before writing a single byte."
+          : p.status === "updating"
+            ? "Firmware update is currently in progress. Do not unplug until the board reboots."
+            : "This port is currently busy or held by another process. Run suzu doctor to inspect port locks."
+      }</p>
+
+      ${fb && fb.text ? `<div class="pane-feedback ${esc(fb.kind || "")}">${esc(fb.text)}</div>` : ""}
+
+      <div class="pane-controls">
+        <div class="pane-row">
+          <div class="pane-label">USB VID:PID</div>
+          <div class="pane-val">${esc(p.vid_pid || "—")}</div>
+          <span></span>
+        </div>
+        <div class="pane-row">
+          <div class="pane-label">Matching boards</div>
+          <div class="pane-val">${esc(boards || "None")}</div>
+          <span></span>
+        </div>
+        <div class="pane-row">
+          <div class="pane-label">CLI onboarding</div>
+          <pre class="code-block">suzu setup --port ${esc(p.port)}</pre>
+          <button class="ghost-button" type="button" id="copy-port-cmd">Copy</button>
+        </div>
+      </div>
+    </div>`;
+
+    const flashBtn = $("act-flash-port");
+    if (flashBtn) {
+      flashBtn.addEventListener("click", () => requestFlashConfirm(p.port, boards));
     }
-    metricsGrid.innerHTML = entries.map(([k, v]) => {
-      const num = Number(v);
-      const isPct = k.startsWith("sys.") && Number.isFinite(num);
-      return `<div class="metric-box">
-        <div class="metric-label">${k}</div>
-        <div class="metric-val">${isPct ? `${v}%` : v}</div>
-        ${isPct ? `<div class="metric-bar"><div style="width:${Math.min(100, Math.max(0, num))}%"></div></div>${sparkSvg(history.get(k))}` : ""}
-      </div>`;
-    }).join("");
+    const copyBtn = $("copy-port-cmd");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", () => copyText(`suzu setup --port ${p.port}`, "Copied setup command"));
+    }
   }
 
-  function deviceCfg(id, key, fallback) {
-    const val = lastState?.metrics?.[`@${id}/cfg.${key}`];
-    return val !== undefined ? val : fallback;
-  }
+  function renderBoardPane(pane, b) {
+    pane.innerHTML = `<div class="pane-in">
+      <div class="pane-hero">
+        <div class="pane-hero-left">
+          <div class="hw-tile lg">${hwIconSvg(b.id)}</div>
+          <div>
+            <h2>${esc(b.name)}</h2>
+            <div class="pane-state-line">
+              <span class="status-dot board"></span>
+              <span class="pane-state-word">Supported board</span>
+            </div>
+            <p class="pane-sub">${esc(b.id)} · firmware ${esc(b.firmware_version)} · ${esc(b.source)}</p>
+          </div>
+        </div>
+      </div>
 
-  function renderFeedbackHtml(target) {
-    const fb = deviceFeedback.get(target);
-    if (!fb || !fb.text) return "";
-    const cls = fb.kind === "ok" ? "ok" : fb.kind === "err" ? "err" : "";
-    return `<div class="device-status ${cls}" data-status-for="${esc(target)}">${esc(fb.text)}</div>`;
+      <div class="pane-controls">
+        <div class="pane-row">
+          <div class="pane-label">USB VID:PID</div>
+          <div class="pane-val">${esc((b.vid_pid || []).join(", "))}</div>
+          <span></span>
+        </div>
+        <div class="pane-row">
+          <div class="pane-label">Flash method</div>
+          <div class="pane-val">${esc(b.flash_method)}</div>
+          <span></span>
+        </div>
+        <div class="pane-row">
+          <div class="pane-label">Faces</div>
+          <div class="pane-val">${esc((b.faces || []).join(", "))}</div>
+          <span></span>
+        </div>
+        <div class="pane-row">
+          <div class="pane-label">Defaults</div>
+          <div class="pane-val">hz=${esc(b.default_hz)} · max=${esc(b.default_max)}B · want=${esc((b.default_want || []).join(", "))}</div>
+          <span></span>
+        </div>
+      </div>
+    </div>`;
   }
 
   function setDeviceFeedback(target, text, kind, busy) {
-    deviceFeedback.set(target, { text, kind, busy: Boolean(busy) });
-    if (lastInventory) {
-      // Update feedback line and flash button disabled state in-place if present to avoid
-      // interrupting an active slider drag or select menu.
-      const item = Array.from(devicesList.querySelectorAll(".device-item"))
-        .find((el) => el.dataset.target === target);
-      if (item) {
-        const flashBtn = item.querySelector('[data-action="flash-device"], [data-action="flash-port"]');
-        if (flashBtn) flashBtn.disabled = Boolean(busy);
-        let statusEl = item.querySelector(".device-status");
-        if (!statusEl) {
-          statusEl = document.createElement("div");
-          item.appendChild(statusEl);
-        }
-        statusEl.className = `device-status ${kind === "ok" ? "ok" : kind === "err" ? "err" : ""}`;
-        statusEl.textContent = text;
-        return;
-      }
-      renderDevices(lastInventory);
-    }
+    state.feedback.set(target, { text, kind, busy: Boolean(busy) });
+    if (state.view === "displays") renderDisplays();
+    if (kind === "ok" || kind === "err") showToast(text);
   }
 
-  async function postDeviceConfig(id, patch, statusMsg) {
+  async function postDeviceConfig(id, patch, okMsg) {
     try {
       const res = await fetch(`/api/v1/devices/${encodeURIComponent(id)}/config`, {
         method: "POST",
@@ -183,21 +826,36 @@
         body: JSON.stringify(patch),
       });
       const text = (await res.text()).trim();
-      setDeviceFeedback(id, res.ok ? statusMsg : (text || "config failed"), res.ok ? "ok" : "err", false);
+      setDeviceFeedback(id, res.ok ? okMsg : (text || "Config update failed"), res.ok ? "ok" : "err", false);
     } catch (err) {
       setDeviceFeedback(id, `err ${err.message}`, "err", false);
     }
   }
 
-  async function flashTarget(target, needsConfirm, matchingBoards) {
-    if (needsConfirm) {
-      const hint = matchingBoards ? ` (${matchingBoards})` : "";
-      const ok = window.confirm(
-        `Flash Suzu firmware onto ${target}${hint}?\n\nOnly proceed if this is a supported Suzu USB display.`
-      );
-      if (!ok) return;
+  function requestFlashConfirm(port, boards) {
+    state.pendingFlash = { target: port };
+    const dlg = $("confirm-dialog");
+    $("confirm-title").textContent = `Flash Suzu onto ${port}?`;
+    $("confirm-detail").textContent = boards
+      ? `Matches ${boards}. Suzu will fingerprint the chip via ROM bootloader before writing.`
+      : "Suzu will fingerprint the chip via ROM bootloader before writing.";
+    dlg.returnValue = "";
+    dlg.showModal();
+  }
+
+  $("confirm-dialog").addEventListener("close", () => {
+    const dlg = $("confirm-dialog");
+    const choice = dlg.returnValue;
+    dlg.returnValue = "";
+    const req = state.pendingFlash;
+    state.pendingFlash = null;
+    if (choice === "flash" && req) {
+      flashTarget(req.target, false, "");
     }
-    setDeviceFeedback(target, "Flashing…", "pending", true);
+  });
+
+  async function flashTarget(target) {
+    setDeviceFeedback(target, "Fingerprinting and flashing firmware…", "", true);
     try {
       const res = await fetch(`/api/v1/devices/${encodeURIComponent(target)}/flash`, {
         method: "POST",
@@ -205,210 +863,352 @@
         body: "{}",
       });
       const text = (await res.text()).trim();
-      setDeviceFeedback(
-        target,
-        text || (res.ok ? "Flashed" : "Flash failed"),
-        res.ok ? "ok" : "err",
-        false
-      );
+      setDeviceFeedback(target, text || (res.ok ? "Flashed" : "Flash failed"), res.ok ? "ok" : "err", false);
     } catch (err) {
       setDeviceFeedback(target, `err ${err.message}`, "err", false);
     }
   }
 
-  function syncDeviceControlsFromState() {
-    if (!lastState) return;
-    devicesList.querySelectorAll(".device-item[data-device-id]").forEach((item) => {
-      const id = item.dataset.deviceId;
-      const rotSel = item.querySelector('[data-action="rotation"]');
-      if (rotSel && document.activeElement !== rotSel) {
-        const rot = String(deviceCfg(id, "rotation", "0"));
-        if (["0", "90", "180", "270"].includes(rot)) rotSel.value = rot;
-      }
-      const brightEl = item.querySelector('[data-action="brightness"]');
-      const brightVal = item.querySelector(".brightness-val");
-      if (brightEl && document.activeElement !== brightEl) {
-        const b = Math.min(100, Math.max(0, Number(deviceCfg(id, "brightness", "100")) || 0));
-        brightEl.value = String(b);
-        if (brightVal) brightVal.textContent = `${b}%`;
-      }
-      const quietToggle = item.querySelector('[data-action="quiet"]');
-      if (quietToggle) {
-        const q = deviceCfg(id, "quiet", "0") === "1";
-        quietToggle.dataset.quiet = q ? "1" : "0";
-        quietToggle.textContent = `Quiet: ${q ? "On" : "Off"}`;
-        quietToggle.classList.toggle("is-active", q);
-        quietToggle.setAttribute("aria-pressed", q ? "true" : "false");
-      }
-    });
+  $("displays-find").addEventListener("input", (e) => {
+    state.displayFilter = e.target.value;
+    renderDisplays();
+  });
+  $("refresh-displays").addEventListener("click", async () => {
+    await fetchInfo();
+    renderDisplays();
+    showToast("Refreshed device inventory");
+  });
+  $("copy-setup-cmd").addEventListener("click", () => copyText("suzu setup", "Copied `suzu setup`"));
+
+  // ----------------------------- status -----------------------------
+  function renderStatus() {
+    const info = state.info;
+    const hw = serialDevices();
+    const ports = state.inventory.ports || [];
+    const busy = ports.filter((p) => p.status === "busy").length;
+    const candidates = ports.filter((p) => p.status === "candidate").length;
+    const hasMetrics = Boolean(state.snapshot && Object.keys(state.snapshot.metrics || {}).some((k) => k.startsWith("sys.")));
+    const hasGpu = Boolean(state.snapshot?.metrics?.["sys.gpu"] !== undefined);
+
+    $("status-summary").textContent = state.connected
+      ? `Suzu is running on ${info?.listen || "127.0.0.1:7899"}; ${hw.length} hardware ${hw.length === 1 ? "display" : "displays"} connected.`
+      : "Unable to reach the Suzu loopback service.";
+
+    const cards = [
+      {
+        sev: state.connected ? "passing" : "failing",
+        word: state.connected ? "Passing" : "Offline",
+        title: "Service",
+        body: state.connected
+          ? `Listening on ${info?.listen || "127.0.0.1:7899"} for ${state.snapshot?.host_name || "host"}.`
+          : "Start `suzu serve` to resume live updates.",
+      },
+      {
+        sev: busy > 0 ? "warning" : "passing",
+        word: busy > 0 ? "Attention" : "Passing",
+        title: "Displays",
+        body: busy > 0
+          ? `${hw.length} live, ${busy} busy port(s). Run suzu doctor to inspect locks.`
+          : hw.length
+            ? `${hw.length} live display(s)${candidates ? `, ${candidates} candidate port(s) ready for setup` : ""}.`
+            : candidates
+              ? `${candidates} candidate USB port(s) detected. Open Displays to flash.`
+              : "No USB hardware plugged in; virtual and pulse displays active.",
+      },
+      {
+        sev: hasMetrics ? "passing" : "warning",
+        word: hasMetrics ? "Passing" : "Waiting",
+        title: "Telemetry",
+        body: hasMetrics
+          ? `Sampling every ${info?.sample_ms || 1000} ms (CPU, RAM, disk${hasGpu ? ", GPU" : ""}).`
+          : "Waiting for first host sample.",
+      },
+      {
+        sev: "passing",
+        word: "Passing",
+        title: "Config & Boards",
+        body: info
+          ? `${info.boards.length} board(s) loaded. ${info.config_exists ? "suzu.toml active." : "Zero-config defaults (suzu.toml created on first change)."}`
+          : "Loading manifest metadata…",
+      },
+    ];
+
+    $("status-grid").innerHTML = cards.map((c) => `
+      <article class="diag-card">
+        <span class="severity ${c.sev}"><span class="dot"></span>${c.word}</span>
+        <h2>${c.title}</h2>
+        <p>${esc(c.body)}</p>
+      </article>
+    `).join("");
+
+    const since = info?.started_at_unix_ms ? new Date(info.started_at_unix_ms).toLocaleString() : "startup";
+    $("status-colophon").textContent = `Suzu ${info?.version || "0.3.0"} — running since ${since} — loopback only, everything on this page stays on this device.`;
   }
 
-  function renderDevices(inv) {
-    lastInventory = inv;
-    const parts = [];
-    for (const d of inv.devices || []) {
-      const fb = deviceFeedback.get(d.id);
-      const isBusy = Boolean(fb && fb.busy);
-      if (d.kind === "serial") {
-        const rot = String(deviceCfg(d.id, "rotation", "0"));
-        const brightRaw = Number(deviceCfg(d.id, "brightness", "100"));
-        const bright = Number.isFinite(brightRaw) ? Math.min(100, Math.max(0, brightRaw)) : 100;
-        const quietOn = deviceCfg(d.id, "quiet", "0") === "1";
-        const updBadge = d.update_available
-          ? `<span class="badge update">Update ${esc(d.update_available)}</span>`
-          : "";
-        const flashCls = d.update_available ? "update-btn btn-sm" : "ghost-btn btn-sm";
-        const flashLabel = d.update_available ? "Update" : "Flash";
-        parts.push(`<div class="item device-item" data-target="${esc(d.id)}" data-device-id="${esc(d.id)}">
-          <div class="device-head">
-            <div class="device-meta">
-              <strong>${esc(d.id)}</strong>
-              <span class="muted">${esc(d.board)} · ${esc(d.fw_version)} · ${esc(d.endpoint)}</span>
-              ${updBadge}
-            </div>
-            <button class="ghost-btn btn-sm" type="button" data-action="identify" data-id="${esc(d.id)}">Identify</button>
-          </div>
-          <div class="device-controls">
-            <label class="ctrl-group">
-              <span>Rot</span>
-              <select aria-label="Rotation for ${esc(d.id)}" data-action="rotation" data-id="${esc(d.id)}">
-                <option value="0"${rot === "0" ? " selected" : ""}>0°</option>
-                <option value="90"${rot === "90" ? " selected" : ""}>90°</option>
-                <option value="180"${rot === "180" ? " selected" : ""}>180°</option>
-                <option value="270"${rot === "270" ? " selected" : ""}>270°</option>
-              </select>
-            </label>
-            <label class="ctrl-group">
-              <span>Bright</span>
-              <input type="range" min="0" max="100" step="1" value="${bright}" aria-label="Brightness for ${esc(d.id)}" data-action="brightness" data-id="${esc(d.id)}">
-              <span class="brightness-val">${bright}%</span>
-            </label>
-            <button class="ghost-btn btn-sm${quietOn ? " is-active" : ""}" type="button" data-action="quiet" data-id="${esc(d.id)}" data-quiet="${quietOn ? "1" : "0"}" aria-pressed="${quietOn ? "true" : "false"}">Quiet: ${quietOn ? "On" : "Off"}</button>
-            <button class="${flashCls}" type="button" data-action="flash-device" data-id="${esc(d.id)}"${isBusy ? " disabled" : ""}>${flashLabel}</button>
-          </div>
-          ${renderFeedbackHtml(d.id)}
-        </div>`);
-      } else {
-        parts.push(`<div class="item">
-          <div><strong>${esc(d.id)}</strong> <span class="muted">${esc(d.board)} · ${esc(d.kind)} · ${esc(d.fw_version)}</span></div>
-          <span class="muted">${esc(d.endpoint)}</span>
-        </div>`);
-      }
-    }
-    for (const p of inv.ports || []) {
-      const fb = deviceFeedback.get(p.port);
-      const isBusy = Boolean(fb && fb.busy);
-      const boards = (p.matching_boards || []).join(", ");
-      const meta = [p.vid_pid, p.detail || boards].filter(Boolean).join(" · ");
-      const statusCls = `status-${String(p.status || "ignored").toLowerCase()}`;
-      const flashBtn = p.status === "candidate"
-        ? `<button class="ghost-btn btn-sm" type="button" data-action="flash-port" data-port="${esc(p.port)}" data-boards="${esc(boards)}"${isBusy ? " disabled" : ""}>Flash</button>`
-        : "";
-      parts.push(`<div class="item device-item" data-target="${esc(p.port)}">
-        <div class="device-head">
-          <div class="device-meta">
-            <strong>${esc(p.port)}</strong>
-            <span class="badge ${esc(statusCls)}">${esc(p.status)}</span>
-            ${meta ? `<span class="muted">${esc(meta)}</span>` : ""}
-          </div>
-          ${flashBtn}
+  $("refresh-status").addEventListener("click", async () => {
+    await fetchInfo();
+    renderStatus();
+    showToast("Status refreshed");
+  });
+
+  // ---------------------------- settings ----------------------------
+  function renderSettings() {
+    const info = state.info;
+    const alerts = info?.alerts;
+    $("rail-service-state").textContent = info
+      ? `${info.sample_ms} ms sampling · alerts ${alerts?.enabled ? "on" : "off"}`
+      : "Loading…";
+
+    if (info) {
+      const thresh = [
+        alerts.cpu_warn != null ? `CPU ≥ ${alerts.cpu_warn}%` : null,
+        alerts.mem_warn != null ? `RAM ≥ ${alerts.mem_warn}%` : null,
+        alerts.disk_warn != null ? `Disk ≥ ${alerts.disk_warn}%` : null,
+        alerts.gpu_warn != null ? `GPU ≥ ${alerts.gpu_warn}%` : "GPU off",
+      ].filter(Boolean).join(" · ");
+
+      $("settings-service-rows").innerHTML = `
+        <div class="settings-row">
+          <span class="settings-label">Telemetry cadence</span>
+          <span class="settings-state"><b>Every ${esc(info.sample_ms)} ms</b><small>Configured via sample_ms in suzu.toml (250–60000 ms)</small></span>
+          <span></span>
         </div>
-        ${renderFeedbackHtml(p.port)}
-      </div>`);
+        <div class="settings-row">
+          <span class="settings-label">Threshold nudges</span>
+          <span class="settings-state"><b>${alerts.enabled ? "Enabled (zero-config)" : "Disabled"}</b><small>${esc(thresh)} · hold ${esc(alerts.hold_secs)}s · cooldown ${esc(alerts.cooldown_secs)}s</small></span>
+          <span></span>
+        </div>
+        <div class="settings-row">
+          <span class="settings-label">Auto-update firmware</span>
+          <span class="settings-state"><b>${info.auto_update ? "Enabled" : "Disabled"}</b><small>Confirmed Suzu displays update hands-free on newer builds</small></span>
+          <span></span>
+        </div>
+        <div class="settings-row">
+          <span class="settings-label">Config file</span>
+          <span class="settings-state"><b>${info.config_exists ? "Saved locally" : "Defaults (not yet written)"}</b><small>${esc(info.config_path || "in-memory defaults")}</small></span>
+          ${info.config_path ? `<button class="ghost-button" type="button" id="copy-cfg-path">Copy path</button>` : "<span></span>"}
+        </div>
+      `;
+      const copyCfg = $("copy-cfg-path");
+      if (copyCfg) copyCfg.addEventListener("click", () => copyText(info.config_path, "Copied config path"));
     }
-    devicesList.innerHTML = parts.length ? parts.join("") : `<div class="muted">No hardware devices connected</div>`;
 
-    devicesList.querySelectorAll('[data-action="identify"]').forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const id = btn.dataset.id;
-        try {
-          const res = await fetch(`/api/v1/devices/${encodeURIComponent(id)}/identify`, { method: "POST" });
-          const text = (await res.text()).trim();
-          setDeviceFeedback(id, res.ok ? "Identify sent" : (text || "identify failed"), res.ok ? "ok" : "err", false);
-        } catch (err) {
-          setDeviceFeedback(id, `err ${err.message}`, "err", false);
-        }
-      });
-    });
+    const mcpSnippet = JSON.stringify({
+      mcpServers: {
+        suzu: { command: "suzu", args: ["mcp"] },
+      },
+    }, null, 2);
 
-    devicesList.querySelectorAll('[data-action="rotation"]').forEach((sel) => {
-      sel.addEventListener("change", () => {
-        const id = sel.dataset.id;
-        const rot = Number(sel.value);
-        postDeviceConfig(id, { rotation: rot }, `Rotation -> ${rot}°`);
-      });
-    });
-
-    devicesList.querySelectorAll('[data-action="brightness"]').forEach((range) => {
-      const label = range.parentElement.querySelector(".brightness-val");
-      range.addEventListener("input", () => {
-        if (label) label.textContent = `${range.value}%`;
-      });
-      range.addEventListener("change", () => {
-        const id = range.dataset.id;
-        const b = Number(range.value);
-        postDeviceConfig(id, { brightness: b }, `Brightness -> ${b}%`);
-      });
-    });
-
-    devicesList.querySelectorAll('[data-action="quiet"]').forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const id = btn.dataset.id;
-        const nextQuiet = btn.dataset.quiet !== "1";
-        postDeviceConfig(id, { quiet: nextQuiet }, `Quiet -> ${nextQuiet ? "On" : "Off"}`);
-      });
-    });
-
-    devicesList.querySelectorAll('[data-action="flash-device"]').forEach((btn) => {
-      btn.addEventListener("click", () => flashTarget(btn.dataset.id, false, ""));
-    });
-
-    devicesList.querySelectorAll('[data-action="flash-port"]').forEach((btn) => {
-      btn.addEventListener("click", () => flashTarget(btn.dataset.port, true, btn.dataset.boards || ""));
-    });
+    $("settings-connect-rows").innerHTML = `
+      <div class="settings-row">
+        <span class="settings-label">MCP client config</span>
+        <pre class="code-block">${esc(mcpSnippet)}</pre>
+        <button class="ghost-button" type="button" id="copy-mcp-json">Copy setup</button>
+      </div>
+      <div class="settings-row">
+        <span class="settings-label">Terminal display</span>
+        <span class="settings-state"><b>suzu pulse</b><small>Local console monitor, or suzu pulse &lt;ssh-host&gt; over loopback SSH</small></span>
+        <button class="ghost-button" type="button" id="copy-pulse-cmd">Copy</button>
+      </div>
+      <div class="settings-row">
+        <span class="settings-label">Diagnostics</span>
+        <span class="settings-state"><b>suzu doctor</b><small>Verifies PATH, daemon health, board overlays, and serial permissions</small></span>
+        <button class="ghost-button" type="button" id="copy-doc-cmd">Copy</button>
+      </div>
+    `;
+    $("copy-mcp-json").addEventListener("click", () => copyText(mcpSnippet, "Copied MCP JSON"));
+    $("copy-pulse-cmd").addEventListener("click", () => copyText("suzu pulse", "Copied `suzu pulse`"));
+    $("copy-doc-cmd").addEventListener("click", () => copyText("suzu doctor", "Copied `suzu doctor`"));
   }
 
-  function renderLog(entries) {
-    if (!entries || !entries.length) {
-      eventLog.innerHTML = `<div class="muted">No recent events</div>`;
+  // ----------------------------- about ------------------------------
+  function renderAbout() {
+    const info = state.info;
+    const ver = info?.version || "0.3.0";
+    $("about-disc-ver").textContent = ver.split(".").slice(0, 2).join(".");
+    const hw = serialDevices().length;
+    const facts = [
+      ["Version", ver],
+      ["Host", state.snapshot?.host_name || info?.host_name || "—"],
+      ["Displays", `${hw} connected`],
+      ["Boards", `${info?.boards?.length || 3} in catalog`],
+      ["License", "MIT"],
+    ];
+    $("about-facts").innerHTML = facts.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+  }
+
+  // ------------------------ command palette -------------------------
+  function openPalette() {
+    const dlg = $("palette-dialog");
+    const input = $("palette-query");
+    input.value = "";
+    renderPaletteResults("");
+    dlg.showModal();
+    input.focus();
+  }
+
+  function renderPaletteResults(query) {
+    const q = query.trim().toLowerCase();
+    const hits = [];
+    const pages = [
+      { kind: "Page", title: "At a glance", sub: "Virtual display, telemetry, bell, and recent events", act: () => navigate("glance") },
+      { kind: "Page", title: "Displays", sub: "Connected USB boards, controls, and flashing", act: () => navigate("displays") },
+      { kind: "Page", title: "Status", sub: "Live diagnostics and board inventory", act: () => navigate("status") },
+      { kind: "Page", title: "Settings", sub: "Display density, alerts, and MCP setup", act: () => navigate("settings") },
+      { kind: "Page", title: "About", sub: "Suzu · the bell, version, and docs", act: () => navigate("about") },
+    ];
+    for (const p of pages) {
+      if (!q || p.title.toLowerCase().includes(q) || p.sub.toLowerCase().includes(q)) hits.push(p);
+    }
+    for (const d of serialDevices()) {
+      const sub = `${d.board} · ${d.fw_version} · ${d.endpoint}`;
+      if (!q || d.id.toLowerCase().includes(q) || sub.toLowerCase().includes(q)) {
+        hits.push({
+          kind: "Display",
+          title: d.id,
+          sub,
+          meta: d.endpoint,
+          act: () => { state.selectedDisplayKey = `dev:${d.id}`; navigate("displays"); },
+        });
+      }
+    }
+    for (const e of [...(state.log || [])].reverse().slice(0, 20)) {
+      if (!q || e.key.toLowerCase().includes(q) || (e.text || "").toLowerCase().includes(q) || e.level.includes(q)) {
+        hits.push({
+          kind: e.level,
+          title: e.key,
+          sub: e.text || "—",
+          meta: relAge(e.at_unix_ms),
+          act: () => navigate("glance"),
+        });
+      }
+    }
+
+    const box = $("palette-results");
+    if (!hits.length) {
+      box.innerHTML = `<div class="empty">No matches for "${esc(query)}".</div>`;
       return;
     }
-    eventLog.innerHTML = [...entries].reverse().map((e) =>
-      `<div class="log-row"><span class="lvl-${e.level}">${e.level.toUpperCase()}</span><span>${e.key}</span><span class="muted">${e.text}</span></div>`
-    ).join("");
+    box.innerHTML = hits.slice(0, 14).map((h, i) => `
+      <button class="hit" type="button" data-hit="${i}">
+        <span class="hit-kind">${esc(h.kind)}</span>
+        <span><strong>${esc(h.title)}</strong><small>${esc(h.sub)}</small></span>
+        <span class="hit-meta">${esc(h.meta || "")}</span>
+      </button>
+    `).join("");
+    box.querySelectorAll("[data-hit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hit = hits[Number(btn.dataset.hit)];
+        $("palette-dialog").close();
+        if (hit) hit.act();
+      });
+    });
+  }
+
+  $("open-palette").addEventListener("click", openPalette);
+  $("palette-query").addEventListener("input", (e) => renderPaletteResults(e.target.value));
+
+  document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openPalette();
+    } else if (e.key === "/" && state.view === "displays" && document.activeElement?.tagName !== "INPUT") {
+      e.preventDefault();
+      $("displays-find").focus();
+    }
+  });
+
+  // ------------------------- data & SSE -----------------------------
+  async function fetchInfo() {
+    try {
+      const res = await fetch("/api/v1/info");
+      if (res.ok) state.info = await res.json();
+    } catch {}
+  }
+
+  function syncDisplaysControlsInPlace() {
+    if (state.view !== "displays" || !state.selectedDisplayKey?.startsWith("dev:")) return;
+    const id = state.selectedDisplayKey.slice(4);
+    const pane = $("displays-pane");
+    const rot = String(deviceCfg(id, "rotation", "0"));
+    pane.querySelectorAll("[data-dev-rot]").forEach((b) => {
+      b.classList.toggle("chosen", b.dataset.devRot === rot);
+    });
+    const face = deviceCfg(id, "face", null);
+    if (face !== null) {
+      pane.querySelectorAll("[data-dev-face]").forEach((b) => {
+        b.classList.toggle("chosen", b.dataset.devFace === String(face));
+      });
+    }
+    const brightEl = $("act-bright");
+    const brightOut = $("act-bright-val");
+    if (brightEl && document.activeElement !== brightEl) {
+      const b = Math.min(100, Math.max(0, Number(deviceCfg(id, "brightness", "100")) || 0));
+      brightEl.value = String(b);
+      if (brightOut) brightOut.textContent = `${b}%`;
+    }
+    const quietEl = $("act-quiet");
+    if (quietEl && document.activeElement !== quietEl) {
+      const q = deviceCfg(id, "quiet", "0") === "1";
+      quietEl.checked = q;
+      const valSpan = quietEl.parentElement?.querySelector(".pane-val");
+      if (valSpan) valSpan.textContent = q ? "On" : "Off";
+    }
+  }
+
+  function renderActiveView() {
+    renderTopRibbon();
+    renderGlanceShelf();
+    renderHeroAndMetrics();
+    renderLog();
+    if (state.view === "displays") renderDisplays();
+    if (state.view === "status") renderStatus();
+    if (state.view === "settings") renderSettings();
+    if (state.view === "about") renderAbout();
   }
 
   function connect() {
+    fetchInfo().then(renderActiveView);
     const es = new EventSource("/api/v1/events?client=web");
+
     es.addEventListener("state", (ev) => {
-      connected = true;
-      lastState = JSON.parse(ev.data);
-      if (lastState.host_name) rememberedHost = lastState.host_name;
-      hostNameEl.textContent = lastState.host_name;
-      connBadge.textContent = "Live";
-      connBadge.className = "badge live";
-      quietBtn.textContent = `Quiet: ${lastState.quiet ? "On" : "Off"}`;
+      state.connected = true;
+      state.snapshot = JSON.parse(ev.data);
+      if (state.snapshot.host_name) state.rememberedHost = state.snapshot.host_name;
       for (const k of ["sys.cpu", "sys.mem", "sys.disk", "sys.gpu"]) {
-        if (lastState.metrics[k] !== undefined) pushSample(k, lastState.metrics[k]);
+        if (state.snapshot.metrics[k] !== undefined) pushSample(k, state.snapshot.metrics[k]);
       }
-      renderVirtual();
-      renderMetrics();
-      syncDeviceControlsFromState();
+      renderTopRibbon();
+      renderGlanceShelf();
+      renderHeroAndMetrics();
+      syncDisplaysControlsInPlace();
+      if (state.view === "status") renderStatus();
+      if (state.view === "about") renderAbout();
     });
-    es.addEventListener("log", (ev) => renderLog(JSON.parse(ev.data)));
-    es.addEventListener("devices", (ev) => renderDevices(JSON.parse(ev.data)));
-    es.addEventListener("bye", () => {
-      connected = false;
-      connBadge.textContent = "Idle";
-      connBadge.className = "badge idle";
-      renderVirtual();
+
+    es.addEventListener("log", (ev) => {
+      state.log = JSON.parse(ev.data);
+      renderTopRibbon();
+      renderLog();
     });
-    es.onerror = () => {
-      connected = false;
-      connBadge.textContent = "Idle";
-      connBadge.className = "badge idle";
-      renderVirtual();
+
+    es.addEventListener("devices", (ev) => {
+      state.inventory = JSON.parse(ev.data);
+      renderTopRibbon();
+      renderGlanceShelf();
+      if (state.view === "displays") renderDisplays();
+      if (state.view === "status") renderStatus();
+      if (state.view === "about") renderAbout();
+    });
+
+    const markOffline = () => {
+      state.connected = false;
+      renderTopRibbon();
+      renderHeroAndMetrics();
+      if (state.view === "status") renderStatus();
     };
+    es.addEventListener("bye", markOffline);
+    es.onerror = markOffline;
   }
 
   connect();

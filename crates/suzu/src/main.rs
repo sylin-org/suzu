@@ -462,6 +462,7 @@ async fn run_serve(
         config: shared_config,
         firmware_dir,
         shutdown: shutdown_rx.clone(),
+        started_at_unix_ms: http_api::unix_now_ms(),
     });
     let app = if no_ui {
         api_router.merge(http_app::favicon_only())
