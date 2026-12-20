@@ -7,6 +7,7 @@ const https = require("node:https");
 const path = require("node:path");
 
 const pkg = require("../package.json");
+const checksums = require("../checksums.json");
 
 const REPO = process.env.SUZU_RELEASE_REPO || "sylin-org/suzu";
 const VENDOR_DIR = path.join(__dirname, "..", "vendor");
@@ -18,8 +19,8 @@ const TARGET_MAP = {
   "linux-arm64": { asset: "suzu-linux-aarch64", bin: "suzu" },
 };
 
-function resolveTarget() {
-  const key = `${process.platform}-${process.arch}`;
+function resolveTarget(platform = process.platform, arch = process.arch) {
+  const key = `${platform}-${arch}`;
   const entry = TARGET_MAP[key];
   if (!entry) {
     throw new Error(
@@ -29,8 +30,37 @@ function resolveTarget() {
   return entry;
 }
 
-function binaryPath() {
-  return path.join(VENDOR_DIR, resolveTarget().bin);
+function binaryPath(platform = process.platform, arch = process.arch) {
+  return path.join(VENDOR_DIR, resolveTarget(platform, arch).bin);
+}
+
+function sha256Hex(buffer) {
+  return crypto.createHash("sha256").update(buffer).digest("hex");
+}
+
+function verifyChecksum(buffer, expectedHash, label) {
+  if (!/^[0-9a-f]{64}$/i.test(expectedHash || "")) {
+    throw new Error(`Invalid expected SHA-256 hash for ${label}`);
+  }
+  const actual = sha256Hex(buffer);
+  if (actual !== expectedHash.toLowerCase()) {
+    throw new Error(
+      `SHA-256 mismatch for ${label}: expected ${expectedHash.toLowerCase()}, got ${actual}`
+    );
+  }
+  return actual;
+}
+
+function pinnedChecksumFor(asset, manifest = checksums) {
+  if (
+    manifest &&
+    manifest.binaries &&
+    typeof manifest.binaries[asset] === "string" &&
+    manifest.binaries[asset].length === 64
+  ) {
+    return manifest.binaries[asset].toLowerCase();
+  }
+  return null;
 }
 
 function downloadBuffer(url, redirects = 0) {
@@ -77,25 +107,29 @@ async function ensureBinary() {
   const tag = process.env.SUZU_RELEASE_TAG || `v${pkg.version}`;
   const baseUrl = `https://github.com/${REPO}/releases/download/${tag}`;
 
-  const [binData, sumsRaw] = await Promise.all([
-    downloadBuffer(`${baseUrl}/${target.asset}`),
-    downloadBuffer(`${baseUrl}/SHA256SUMS.txt`),
-  ]);
+  let expected = pinnedChecksumFor(target.asset);
+  let binData;
+  if (expected) {
+    binData = await downloadBuffer(`${baseUrl}/${target.asset}`);
+  } else {
+    const [downloaded, sumsRaw] = await Promise.all([
+      downloadBuffer(`${baseUrl}/${target.asset}`),
+      downloadBuffer(`${baseUrl}/SHA256SUMS.txt`),
+    ]);
+    binData = downloaded;
+    const expectedLine = sumsRaw
+      .toString("utf8")
+      .split(/\r?\n/)
+      .find((line) => line.trim().endsWith(` ${target.asset}`));
+    if (!expectedLine) {
+      throw new Error(
+        `Checksum for ${target.asset} not found in SHA256SUMS.txt`
+      );
+    }
+    expected = expectedLine.trim().split(/\s+/)[0].toLowerCase();
+  }
 
-  const sumsText = sumsRaw.toString("utf8");
-  const expectedLine = sumsText
-    .split(/\r?\n/)
-    .find((line) => line.trim().endsWith(` ${target.asset}`));
-  if (!expectedLine) {
-    throw new Error(`Checksum for ${target.asset} not found in SHA256SUMS.txt`);
-  }
-  const expected = expectedLine.trim().split(/\s+/)[0].toLowerCase();
-  const actual = crypto.createHash("sha256").update(binData).digest("hex");
-  if (actual !== expected) {
-    throw new Error(
-      `SHA-256 mismatch for ${target.asset}: expected ${expected}, got ${actual}`
-    );
-  }
+  verifyChecksum(binData, expected, target.asset);
 
   fs.mkdirSync(VENDOR_DIR, { recursive: true });
   const tmp = `${dest}.tmp-${process.pid}`;
@@ -107,7 +141,15 @@ async function ensureBinary() {
   return dest;
 }
 
-module.exports = { ensureBinary, binaryPath, resolveTarget };
+module.exports = {
+  ensureBinary,
+  binaryPath,
+  resolveTarget,
+  pinnedChecksumFor,
+  verifyChecksum,
+  sha256Hex,
+  TARGET_MAP,
+};
 
 if (require.main === module) {
   if (process.env.SUZU_SKIP_DOWNLOAD === "1") {

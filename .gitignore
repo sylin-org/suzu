@@ -1,6 +1,7 @@
 /target
 /dist
 /harvest
+/local
 __pycache__/
 firmware/.pio/
 *.log

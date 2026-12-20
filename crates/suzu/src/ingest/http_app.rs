@@ -9,7 +9,7 @@ use axum::routing::get;
 const INDEX_HTML: &str = include_str!("../../ui/index.html");
 const APP_JS: &str = include_str!("../../ui/app.js");
 const STYLE_CSS: &str = include_str!("../../ui/style.css");
-const MASCOT_PNG: &[u8] = include_bytes!("../../../../res/suzu-mascot.png");
+const MASCOT_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/suzu-mascot.png"));
 
 pub fn router() -> Router {
     Router::new()

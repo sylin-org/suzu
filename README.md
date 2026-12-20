@@ -99,6 +99,30 @@ All build scripts stage stripped binaries, release archives, and `SHA256SUMS.txt
 
 Linux targets are built inside `rust:slim-bookworm` (Debian 12, glibc 2.36), so a single `linux-x86_64` binary runs on Debian 12/13, Ubuntu 22.04+, and Arch/CachyOS, and `linux-i686` targets 32-bit x86 machines (like Intel Atom thin clients and laptops).
 
+### 3. Publish a Release (GitHub, crates.io, npm)
+
+All publish commands run in **Plan (dry-run) mode by default** and require `--execute` to make remote changes:
+
+```powershell
+# 1. Build all targets into dist/
+.\scripts\build.ps1 -Target all
+
+# 2. Bake dist/ SHA-256 hashes into npm checksums.json, run launcher tests, and pack .tgz
+.\scripts\publish.ps1 prepare-npm
+
+# 3. Verify crates.io package (stages boards.toml + firmware/dist/* automatically, cleans up after)
+.\scripts\publish.ps1 crate                # dry-run
+.\scripts\publish.ps1 crate --execute      # publish to crates.io
+
+# 4. Create draft GitHub Release, inspect, then publish
+.\scripts\publish.ps1 github               # plan
+.\scripts\publish.ps1 github --execute     # create draft release
+
+# 5. Publish checksum-bound @sylin-org/suzu to npm (verifies GitHub Release exists first)
+.\scripts\publish.ps1 npm                  # plan (supports repo-local local/.npmrc)
+.\scripts\publish.ps1 npm --execute --otp 123456
+```
+
 ## Commands
 
 | Command | Purpose |

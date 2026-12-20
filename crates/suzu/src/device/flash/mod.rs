@@ -12,12 +12,11 @@ use sha2::{Digest, Sha256};
 
 use crate::device::manifest::BoardSpec;
 
-const EMBEDDED_ESP8266_OLED: &[u8] =
-    include_bytes!("../../../../../firmware/dist/esp8266-oled.bin");
+const EMBEDDED_ESP8266_OLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/esp8266-oled.bin"));
 const EMBEDDED_RP2040_MATRIX: &[u8] =
-    include_bytes!("../../../../../firmware/dist/rp2040-matrix.uf2");
+    include_bytes!(concat!(env!("OUT_DIR"), "/rp2040-matrix.uf2"));
 const EMBEDDED_ESP32_TDISPLAY: &[u8] =
-    include_bytes!("../../../../../firmware/dist/esp32-tdisplay.bin");
+    include_bytes!(concat!(env!("OUT_DIR"), "/esp32-tdisplay.bin"));
 
 /// Return compiled-in firmware bytes for supported manifest firmware filenames.
 pub fn embedded_firmware_bytes(filename: &str) -> Option<&'static [u8]> {

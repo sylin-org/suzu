@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-const EMBEDDED_MANIFEST: &str = include_str!("../../../../boards.toml");
+const EMBEDDED_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/boards.toml"));
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {

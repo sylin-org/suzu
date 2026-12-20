@@ -3,10 +3,14 @@ name = "suzu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version = "1.88"
+authors = ["Leo Botinelly <hello@sylin.org>"]
 description = "Tiny, plug-and-play presence display service for computers"
 homepage = "https://sylin.org/suzu"
 repository = "https://github.com/sylin-org/suzu"
 readme = "../../README.md"
+keywords = ["usb", "oled", "embedded", "monitoring", "cli"]
+categories = ["command-line-utilities", "hardware-support"]
 
 [dependencies]
 anyhow = "1"
