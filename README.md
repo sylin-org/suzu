@@ -20,7 +20,7 @@ Plug a cheap USB display into a server or workstation — or open a console moni
 
 1. **Install and run the service:** `suzu serve` binds `127.0.0.1:7899` with zero config.
 2. **Plug in a supported USB display:** `suzu list` shows live and candidate ports. New or non-Suzu boards are never flashed blindly — confirm once via `suzu setup`, `suzu setup auto`, or the **Flash** button in `/app/`. Confirmed Suzu devices auto-update hands-free whenever newer firmware is embedded.
-3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU (Windows PDH, Linux AMD/DRM sysfs, Linux NVIDIA `nvidia-smi`), and any custom metrics.
+3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU (Windows PDH, Linux AMD/DRM sysfs, Linux NVIDIA `nvidia-smi`), and any custom metrics — with calm, zero-config threshold nudges (sustained CPU/RAM ≥ 95% or disk ≥ 90%, configurable or disableable via `[alerts]` in `suzu.toml`).
 4. **Idle mode:** When the host powers down or `suzu serve` stops while USB power remains, displays glide into an ambient idle animation while retaining the server name in RAM until power is lost or the board is unplugged. Fresh power-on starts in unnamed idle.
 5. **Timed event overlays:** Any script, cron job, service, or AI agent can emit an alert that overrides monitor mode for a few seconds and returns cleanly:
    ```sh
@@ -28,7 +28,7 @@ Plug a cheap USB display into a server or workstation — or open a console moni
    suzu ok backup "Finished in 42s"
    suzu run backup -- restic backup /data
    ```
-6. **Zero-hardware displays:** Run `suzu pulse` for a full-screen responsive terminal monitor, or open `http://127.0.0.1:7899/app/` for the live web app, virtual display, and device controls.
+6. **Zero-hardware displays:** Run `suzu pulse` (or `suzu pulse <ssh-host>` to watch a remote machine over loopback SSH), or run `suzu launch` to open `http://127.0.0.1:7899/app/` in your default browser.
 
 ## Supported Displays
 
@@ -37,9 +37,9 @@ All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only
 | Board ID | Hardware | Built-in Face | Highlights |
 | --- | --- | --- | --- |
 | `esp8266-oled` | ESP8266 + 128×64 dual-color SSD1306 OLED | **Slate** | Adaptive 3↔4 row GPU layout, pixel-exact ProFont 12 spine with smooth 1 px marquee & 5 s end holds, ±1 px burn-in orbit, runtime rotation |
-| `esp32-tdisplay` | LilyGO T-Display ESP32 (240×135 ST7789 TFT) | **Aurora** | 2×2 color metric cards, ProFont 12/15/22 typography, midnight aurora idle, WiFi/BT stripped |
+| `esp32-tdisplay` | LilyGO T-Display ESP32 (240×135 ST7789 TFT) | **Aurora**, **Spark**, **Focus** | Physical buttons cycle rotation (`0°/90°/180°/270°` landscape & portrait) and faces (metric cards, live sparklines, hero focus), midnight aurora idle, WiFi/BT stripped |
 | `rp2040-matrix` | Waveshare RP2040 5×5 WS2812 RGB Matrix | **Lake** | Load-reactive fireflies (speed & color track `sys.*`), dynamic water glow, expanding overlay ripples, hands-free UF2 updates |
-| *(no hardware)* | Any terminal or browser | **Pulse** / **`/app/`** | Full-screen `suzu pulse` TUI with sparklines; zero-build `/app/` web app with virtual display & inline controls |
+| *(no hardware)* | Any terminal or browser | **Pulse** / **`/app/`** | Full-screen `suzu pulse` TUI (local or over SSH); zero-build `/app/` web app with virtual display & inline controls |
 
 ## Install
 
@@ -71,7 +71,7 @@ Or from a downloaded release zip / repo checkout (pass `-AutoStart` to register 
 .\packaging\windows\install.ps1 -AutoStart
 ```
 
-Installs `suzu.exe` into `%LOCALAPPDATA%\Programs\Suzu` and adds it to your user `PATH`.
+Installs `suzu.exe` into `%LOCALAPPDATA%\Programs\Suzu`, adds it to your user `PATH` immediately, and creates a **Suzu Dashboard** Start Menu shortcut (`suzu launch`; pass `-NoShortcut` to skip).
 
 ### Cargo (`crates.io`)
 
@@ -97,7 +97,8 @@ npx @sylin-org/suzu pulse
 | --- | --- |
 | `suzu serve [--no-ui] [--no-auto-update] [--config PATH] [--devices-dir DIR] [--firmware-dir DIR]` | Run the loopback daemon on `127.0.0.1:7899` |
 | `suzu launch [--host URL]` | Open the Suzu web UI (`/app/`) in your default browser when available |
-| `suzu pulse [--host URL]` | Full-screen responsive terminal monitor |
+| `suzu pulse [this \| <ssh-host>]` | Full-screen responsive terminal monitor (local or over loopback SSH tunnel) |
+| `suzu doctor [--devices-dir DIR]` | Check daemon health, `PATH`, board overlays, and serial permissions/conflicts |
 | `suzu list` | List live Suzu devices and candidate/busy ports |
 | `suzu boards [--devices-dir DIR]` | List all supported boards (built-in + local overlay directories) |
 | `suzu setup` / `suzu setup auto` / `suzu setup --probe-only` | Safe silicon-verified onboarding, flashing, and tuning |

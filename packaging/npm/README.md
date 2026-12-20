@@ -8,8 +8,10 @@ Tiny, plug-and-play USB presence display service — zero-dependency npm launche
 npm install -g @sylin-org/suzu
 
 suzu serve                 # Start loopback presence service (127.0.0.1:7899)
+suzu launch                # Open the live web dashboard (/app/) in your browser
 suzu setup                 # Safely fingerprint & flash a plugged-in USB display
-suzu pulse                 # Full-screen terminal monitor (no hardware required)
+suzu pulse                 # Full-screen terminal monitor (`suzu pulse <ssh-host>` for remote)
+suzu doctor                # Check daemon health, PATH, board overlays, and serial access
 suzu warn cpu.load 96      # Show a timed alert overlay on connected displays
 ```
 

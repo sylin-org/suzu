@@ -21,6 +21,7 @@ param(
     [string]$Binary = '',
     [string]$Version = 'latest',
     [switch]$AutoStart,
+    [switch]$NoShortcut,
     [switch]$Uninstall
 )
 
@@ -29,12 +30,33 @@ $Repo = 'sylin-org/suzu'
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Suzu'
 $DestExe = Join-Path $InstallDir 'suzu.exe'
 $TaskName = 'SuzuServe'
+$ShortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'Suzu Dashboard.lnk'
+
+function Broadcast-EnvChange {
+    try {
+        if (-not ('SuzuNative.Methods' -as [type])) {
+            Add-Type -Namespace SuzuNative -Name Methods -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(
+    IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@ -ErrorAction SilentlyContinue | Out-Null
+        }
+        $result = [UIntPtr]::Zero
+        [SuzuNative.Methods]::SendMessageTimeout(
+            [IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 1000, [ref]$result
+        ) | Out-Null
+    } catch {
+        # Best-effort notification; new shells still read the registry PATH.
+    }
+}
 
 function Remove-FromUserPath([string]$Dir) {
     $cur = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not $cur) { return }
     $parts = $cur -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ine $Dir.TrimEnd('\')) }
     [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+    Broadcast-EnvChange
 }
 
 function Add-ToUserPath([string]$Dir) {
@@ -46,7 +68,24 @@ function Add-ToUserPath([string]$Dir) {
         $newPath = (($parts + $Dir) -join ';')
         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
         $env:Path = "$Dir;$env:Path"
+        Broadcast-EnvChange
         Write-Host "  Added $Dir to user PATH"
+    }
+}
+
+function Install-StartMenuShortcut([string]$ExePath, [string]$LinkPath) {
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $sc = $shell.CreateShortcut($LinkPath)
+        $sc.TargetPath = $ExePath
+        $sc.Arguments = 'launch'
+        $sc.WorkingDirectory = Split-Path -Parent $ExePath
+        $sc.Description = 'Open the Suzu presence display dashboard'
+        $sc.WindowStyle = 7 # Minimized console while launching default browser
+        $sc.Save()
+        Write-Host "  Added Start Menu shortcut: Suzu Dashboard"
+    } catch {
+        Write-Warning "Could not create Start Menu shortcut: $_"
     }
 }
 
@@ -56,6 +95,10 @@ if ($Uninstall) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
         Write-Host "  Removed scheduled task '$TaskName'"
+    }
+    if (Test-Path $ShortcutPath) {
+        Remove-Item -Force $ShortcutPath -ErrorAction SilentlyContinue
+        Write-Host "  Removed Start Menu shortcut"
     }
     Get-Process -Name suzu -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     if (Test-Path $InstallDir) {
@@ -103,6 +146,9 @@ try {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Copy-Item -Force $srcExe $DestExe
     Add-ToUserPath $InstallDir
+    if (-not $NoShortcut) {
+        Install-StartMenuShortcut $DestExe $ShortcutPath
+    }
 
     if ($AutoStart) {
         $action = New-ScheduledTaskAction -Execute $DestExe -Argument 'serve'
@@ -115,7 +161,7 @@ try {
 
     $ver = & $DestExe --version
     Write-Host "==> Installed $ver to $DestExe"
-    Write-Host "    Open a new terminal and run: suzu serve   (or: suzu pulse)"
+    Write-Host "    Open a new terminal and run: suzu serve   (or: suzu launch / suzu pulse)"
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir
 }
