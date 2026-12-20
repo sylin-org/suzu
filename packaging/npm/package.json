@@ -1,6 +1,6 @@
 {
   "name": "@sylin-org/suzu",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Tiny, plug-and-play USB presence display service (Windows x86_64, Linux x86_64 / i686 / aarch64)",
   "author": "sylin-org",
   "license": "MIT",
