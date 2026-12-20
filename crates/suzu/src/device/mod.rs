@@ -78,6 +78,14 @@ pub struct ActiveDevice {
     pub tx: mpsc::Sender<DeviceFrame>,
 }
 
+/// Device-initiated config preference reported over serial (e.g. physical button press).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceConfigEvent {
+    pub chip_id: String,
+    pub key: String,
+    pub value: String,
+}
+
 struct RegisteredDevice {
     summary: DeviceSummary,
     handle: ActiveDevice,
@@ -153,12 +161,14 @@ pub struct DeviceManager {
     flash_lock: Arc<Semaphore>,
     attached_tx: broadcast::Sender<ActiveDevice>,
     inventory_tx: broadcast::Sender<()>,
+    device_cfg_tx: broadcast::Sender<DeviceConfigEvent>,
 }
 
 impl DeviceManager {
     pub fn new(manifest: BoardManifest) -> Self {
         let (attached_tx, _) = broadcast::channel(64);
         let (inventory_tx, _) = broadcast::channel(64);
+        let (device_cfg_tx, _) = broadcast::channel(64);
         Self {
             manifest: Arc::new(manifest),
             inner: Arc::new(Mutex::new(Inner {
@@ -173,6 +183,7 @@ impl DeviceManager {
             flash_lock: Arc::new(Semaphore::new(1)),
             attached_tx,
             inventory_tx,
+            device_cfg_tx,
         }
     }
 
@@ -188,6 +199,20 @@ impl DeviceManager {
     /// Subscribe to inventory changes (live device attach/detach or port scan updates).
     pub fn subscribe_inventory(&self) -> broadcast::Receiver<()> {
         self.inventory_tx.subscribe()
+    }
+
+    /// Subscribe to device-initiated config changes (e.g. physical button presses).
+    pub fn subscribe_device_config(&self) -> broadcast::Receiver<DeviceConfigEvent> {
+        self.device_cfg_tx.subscribe()
+    }
+
+    /// Broadcast a device-initiated config preference (`cfg.rotation`, `cfg.face`, etc.).
+    pub fn report_device_config(&self, chip_id: String, key: String, value: String) {
+        let _ = self.device_cfg_tx.send(DeviceConfigEvent {
+            chip_id,
+            key,
+            value,
+        });
     }
 
     /// Register an active device handler and return the receiver where `composer`

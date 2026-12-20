@@ -83,18 +83,46 @@ fn default_true() -> bool {
 }
 
 impl Config {
+    /// Default user-scoped `suzu.toml` path used when `--config` is not passed:
+    /// `%APPDATA%\suzu\suzu.toml` on Windows, `$XDG_CONFIG_HOME/suzu/suzu.toml` or
+    /// `~/.config/suzu/suzu.toml` on Unix. Created lazily only when a user choice is saved.
+    pub fn default_path() -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("suzu").join("suzu.toml"))
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+                && !xdg.is_empty()
+            {
+                return Some(PathBuf::from(xdg).join("suzu").join("suzu.toml"));
+            }
+            std::env::var_os("HOME").map(|h| {
+                PathBuf::from(h)
+                    .join(".config")
+                    .join("suzu")
+                    .join("suzu.toml")
+            })
+        }
+    }
+
     pub fn load(path: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
-        let Some(path) = path else {
+        let resolved = match path {
+            Some(p) => Some(p.to_path_buf()),
+            None => Self::default_path(),
+        };
+        let Some(path) = resolved else {
             return Ok((Self::default(), None));
         };
         if !path.exists() {
-            return Ok((Self::default(), Some(path.to_path_buf())));
+            return Ok((Self::default(), Some(path)));
         }
-        let raw = std::fs::read_to_string(path)
+        let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("reading config {}", path.display()))?;
         let cfg: Self =
             toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
-        Ok((cfg, Some(path.to_path_buf())))
+        Ok((cfg, Some(path)))
     }
 
     pub fn listen_addr(&self) -> Result<SocketAddr> {

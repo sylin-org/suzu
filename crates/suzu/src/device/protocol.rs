@@ -14,6 +14,50 @@ pub struct HiMessage {
     pub faces: Option<Vec<String>>,
 }
 
+/// Parsed `cfg <field> <value>` report emitted by a live device (e.g. physical button press).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceConfigReport {
+    /// Normalized snapshot config key (`cfg.rotation`, `cfg.face`, or `cfg.brightness`).
+    pub key: String,
+    pub value: String,
+}
+
+/// Parse an upstream device-initiated config report (`cfg rotation 90`, `cfg face spark`,
+/// `cfg brightness 80`). Rejects unknown fields or invalid values cleanly.
+pub fn parse_device_cfg(line: &str) -> Option<DeviceConfigReport> {
+    let mut parts = line.trim().split_ascii_whitespace();
+    if parts.next()? != "cfg" {
+        return None;
+    }
+    let field = parts.next()?;
+    let val = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    match field {
+        "rotation" => match val {
+            "0" | "90" | "180" | "270" => Some(DeviceConfigReport {
+                key: "cfg.rotation".into(),
+                value: val.into(),
+            }),
+            _ => None,
+        },
+        "face" => (val.len() <= 32 && is_valid_token(val)).then(|| DeviceConfigReport {
+            key: "cfg.face".into(),
+            value: val.into(),
+        }),
+        "brightness" => val
+            .parse::<u8>()
+            .ok()
+            .filter(|b| *b <= 100)
+            .map(|b| DeviceConfigReport {
+                key: "cfg.brightness".into(),
+                value: b.to_string(),
+            }),
+        _ => None,
+    }
+}
+
 /// Logical frame dispatched from `composer` to a `device` handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceFrame {
@@ -214,6 +258,35 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].len() <= 24);
         assert!(lines[0].ends_with('\n'));
+    }
+
+    #[test]
+    fn parses_device_config_reports_and_rejects_invalid_values() {
+        assert_eq!(
+            parse_device_cfg("cfg rotation 90\r\n"),
+            Some(DeviceConfigReport {
+                key: "cfg.rotation".into(),
+                value: "90".into(),
+            })
+        );
+        assert_eq!(
+            parse_device_cfg("cfg face spark"),
+            Some(DeviceConfigReport {
+                key: "cfg.face".into(),
+                value: "spark".into(),
+            })
+        );
+        assert_eq!(
+            parse_device_cfg("cfg brightness 75"),
+            Some(DeviceConfigReport {
+                key: "cfg.brightness".into(),
+                value: "75".into(),
+            })
+        );
+        assert_eq!(parse_device_cfg("cfg rotation 45"), None);
+        assert_eq!(parse_device_cfg("cfg brightness 150"), None);
+        assert_eq!(parse_device_cfg("cfg unknown foo"), None);
+        assert_eq!(parse_device_cfg("cfg face bad/name"), None);
     }
 
     #[test]

@@ -28,9 +28,10 @@ inline constexpr uint8_t PIN_BTN_FACE = 35; // Left/top button (active LOW, inpu
 
 inline constexpr uint8_t DEFAULT_DUTY     = 191; // 75% of 255
 inline constexpr uint8_t QUIET_MAX_DUTY   = 51;  // 20% of 255
-inline constexpr uint32_t DEBOUNCE_MS     = 35;
-inline constexpr uint32_t HUD_DURATION_MS = 1200;
-inline constexpr uint32_t HISTORY_STEP_MS = 2000;
+inline constexpr uint32_t DEBOUNCE_MS      = 35;
+inline constexpr uint32_t HUD_DURATION_MS  = 1200;
+inline constexpr uint32_t HISTORY_STEP_MS  = 2000;
+inline constexpr uint32_t ECHO_SETTLE_MS   = 600;
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
 void init_backlight_pwm() {
@@ -106,9 +107,13 @@ uint8_t active_rot = 0;        // logical 0..3 -> 0/90/180/270 deg
 uint8_t last_host_rot = 0;     // last rotation received from host cfg.rotation
 uint8_t applied_st_rot = 0xFF; // last rotation applied to ST7789
 uint8_t last_duty = DEFAULT_DUTY;
+uint32_t last_btn_rot_ms = 0;
+bool has_btn_rot = false;
 
 size_t active_face_idx = 0;
 char last_host_face[24] = {};
+uint32_t last_btn_face_ms = 0;
+bool has_btn_face = false;
 
 char hud_text[20] = {};
 uint32_t hud_until_ms = 0;
@@ -235,12 +240,17 @@ uint32_t render_cadence_ms(const suzu::Core& c) {
 }
 
 void sync_buttons_and_config(uint32_t now) {
-    // 1. Adopt host-driven cfg.rotation changes immediately when they differ from last seen.
+    // 1. Adopt host-driven cfg.rotation changes when they differ from last seen,
+    //    ignoring stale echoes during the brief settle window after a physical click.
     const uint8_t host_rot = static_cast<uint8_t>(core.rotation() & 3u);
     if (host_rot != last_host_rot) {
         last_host_rot = host_rot;
-        active_rot = host_rot;
-        local_dirty = true;
+        const bool settling = has_btn_rot &&
+                              static_cast<uint32_t>(now - last_btn_rot_ms) < ECHO_SETTLE_MS;
+        if (!settling) {
+            active_rot = host_rot;
+            local_dirty = true;
+        }
     }
 
     // 2. Adopt host-driven cfg.face changes when they differ from last seen.
@@ -248,24 +258,35 @@ void sync_buttons_and_config(uint32_t now) {
     const char* face_str = (host_face != nullptr) ? host_face : "";
     if (std::strcmp(face_str, last_host_face) != 0) {
         std::snprintf(last_host_face, sizeof(last_host_face), "%s", face_str);
+        const bool settling = has_btn_face &&
+                              static_cast<uint32_t>(now - last_btn_face_ms) < ECHO_SETTLE_MS;
         size_t idx = 0;
-        if (find_face_index(face_str, idx)) {
+        if (!settling && find_face_index(face_str, idx)) {
             active_face_idx = idx;
             local_dirty = true;
         }
     }
 
-    // 3. Physical Button 1 (GPIO 0): cycle rotation 0 -> 90 -> 180 -> 270 -> 0.
+    // 3. Physical Button 1 (GPIO 0): cycle rotation 0 -> 90 -> 180 -> 270 -> 0
+    //    and report upstream so the host persists it in suzu.toml.
     if (btn_rot.poll_pressed(now)) {
         active_rot = static_cast<uint8_t>((active_rot + 1u) & 3u);
+        last_btn_rot_ms = now;
+        has_btn_rot = true;
         static constexpr const char* ROT_LABELS[4] = {"ROT 0", "ROT 90", "ROT 180", "ROT 270"};
         show_hud(ROT_LABELS[active_rot], now);
+        Serial.printf("cfg rotation %u\n", static_cast<unsigned>(active_rot) * 90u);
     }
 
-    // 4. Physical Button 2 (GPIO 35): cycle face aurora -> spark -> focus -> aurora.
+    // 4. Physical Button 2 (GPIO 35): cycle face aurora -> spark -> focus -> aurora
+    //    and report upstream so the host persists it in suzu.toml.
     if (btn_face.poll_pressed(now)) {
         active_face_idx = (active_face_idx + 1u) % FACE_COUNT;
-        show_hud(FACES[active_face_idx]->name(), now);
+        last_btn_face_ms = now;
+        has_btn_face = true;
+        const char* face_name = FACES[active_face_idx]->name();
+        show_hud(face_name, now);
+        Serial.printf("cfg face %s\n", face_name);
     }
 
     // 5. Apply ST7789 orientation & resize canvas if portrait <-> landscape flipped.
@@ -335,7 +356,7 @@ void loop() {
     }
 
     if (core.tick(now)) {
-        Serial.printf("hi %s esp32-tdisplay 0.1.2 faces=aurora,spark,focus\n", chip_id);
+        Serial.printf("hi %s esp32-tdisplay 0.1.3 faces=aurora,spark,focus\n", chip_id);
     }
 
     sample_history(now);

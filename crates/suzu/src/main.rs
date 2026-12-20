@@ -411,11 +411,55 @@ async fn run_serve(
         shutdown_rx.clone(),
     ));
 
+    let shared_config = Arc::new(Mutex::new((cfg, resolved_path)));
+
+    // 4b. Persist device-initiated button choices (rotation/face) into snapshot & suzu.toml
+    let dev_cfg_task = {
+        let store = store.clone();
+        let config = shared_config.clone();
+        let mut cfg_rx = devices.subscribe_device_config();
+        let mut cfg_shut = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = cfg_shut.changed() => {
+                        if changed.is_err() || *cfg_shut.borrow() {
+                            break;
+                        }
+                    }
+                    evt = cfg_rx.recv() => {
+                        match evt {
+                            Ok(ev) => {
+                                let scoped_key = format!("@{}/{}", ev.chip_id, ev.key);
+                                if store.set(&scoped_key, &ev.value).is_ok()
+                                    && let Ok(mut guard) = config.lock()
+                                {
+                                    guard.0.keys.insert(scoped_key, ev.value);
+                                    if let Some(path) = guard.1.clone()
+                                        && let Err(err) = guard.0.save_atomic(&path)
+                                    {
+                                        eprintln!(
+                                            "suzu: failed to save {}: {err:#}",
+                                            path.display()
+                                        );
+                                    }
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        })
+    };
+
     // 5. Ingest HTTP router: /api/v1/* + optional static /app/*
     let api_router = http_api::router(ApiState {
         store: store.clone(),
         devices: devices.clone(),
-        config: Arc::new(Mutex::new((cfg, resolved_path))),
+        config: shared_config,
         firmware_dir,
         shutdown: shutdown_rx.clone(),
     });
@@ -441,7 +485,13 @@ async fn run_serve(
         })
         .await?;
 
-    let _ = tokio::join!(sweep_task, sensor_task, composer_task, discovery_task);
+    let _ = tokio::join!(
+        sweep_task,
+        sensor_task,
+        composer_task,
+        discovery_task,
+        dev_cfg_task
+    );
     Ok(())
 }
 

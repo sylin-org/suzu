@@ -6,10 +6,12 @@ Plain UTF-8 lines terminated by `\n` (`\r` ignored). Unknown verbs, empty lines,
 
 ```text
 hi <chip-id> <board> <fw-ver> [hz=<n>] [max=<bytes>] [want=<p1,p2,...>] [faces=<f1,f2,...>]
+cfg <rotation|face|brightness> <value>
 log <text…>
 ```
 
 - `hi` is emitted every **2 s** while in Idle (unnamed or named) and may be sent on boot or reconnect.
+- `cfg` is optionally emitted by a live device when the user changes a preference directly on hardware (e.g. physical buttons cycling `cfg rotation 90` or `cfg face spark`). The host applies it as `@<chip-id>/cfg.<field>` and persists it atomically to `suzu.toml` so devices stay 100% RAM-only.
 - `chip-id` is derived from silicon (e.g. `esp8266-a1b2c3`, `esp32-d4e5f6`, `rp2040-1234abcd`).
 - `board` matches a `boards.toml` entry (`esp8266-oled`, `esp32-tdisplay`, `rp2040-matrix`) or `custom`.
 - Optional `key=value` fields override `boards.toml` defaults (`hz`, `max`, `want`, `faces`). Unknown fields are ignored.

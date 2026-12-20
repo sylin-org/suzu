@@ -195,10 +195,19 @@ pub(crate) async fn run_stream_with_auto_update<R, W>(
                             continue;
                         }
                         let line = String::from_utf8_lossy(&buf);
-                        let re_hi = protocol::parse_hi(line.trim()).is_some();
+                        let trimmed = line.trim();
+                        let re_hi = protocol::parse_hi(trimmed).is_some();
+                        let dev_cfg = if re_hi {
+                            None
+                        } else {
+                            protocol::parse_device_cfg(trimmed)
+                        };
                         buf.clear();
                         if re_hi {
                             break;
+                        }
+                        if let Some(cfg) = dev_cfg {
+                            devices.report_device_config(chip_id.clone(), cfg.key, cfg.value);
                         }
                     }
                 }
@@ -929,6 +938,64 @@ mod tests {
         // `run_stream_with_auto_update` already claimed `(esp8266-auto, target_ver)` synchronously after attach.
         assert!(!devices.try_claim_auto_update("esp8266-auto", &target_ver));
         tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = cancel_tx.send(true);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn forwards_live_device_cfg_reports_without_detaching() {
+        let devices = DeviceManager::new(BoardManifest::embedded());
+        let mut cfg_rx = devices.subscribe_device_config();
+        let (host_side, dev_side) = tokio::io::duplex(4096);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (_dev_read, mut dev_write) = tokio::io::split(dev_side);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_stream(
+            host_read,
+            host_write,
+            "COM-VIRT-CFG".into(),
+            devices.clone(),
+            cancel_rx,
+        ));
+
+        dev_write
+            .write_all(b"hi esp32-btn esp32-tdisplay 0.1.3 faces=aurora,spark,focus\n")
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while devices.inventory().devices.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(devices.inventory().devices.len(), 1);
+
+        dev_write
+            .write_all(b"cfg rotation 90\ncfg face spark\ncfg invalid nope\n")
+            .await
+            .unwrap();
+
+        let ev1 = timeout(Duration::from_secs(1), cfg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev1.chip_id, "esp32-btn");
+        assert_eq!(ev1.key, "cfg.rotation");
+        assert_eq!(ev1.value, "90");
+
+        let ev2 = timeout(Duration::from_secs(1), cfg_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev2.chip_id, "esp32-btn");
+        assert_eq!(ev2.key, "cfg.face");
+        assert_eq!(ev2.value, "spark");
+
+        // Device stays live after config reports.
+        assert_eq!(devices.inventory().devices.len(), 1);
+
         let _ = cancel_tx.send(true);
         timeout(Duration::from_secs(1), task)
             .await
