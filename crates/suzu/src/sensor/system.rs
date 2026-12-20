@@ -268,10 +268,7 @@ mod gpu {
         ] {
             let path = PathBuf::from(candidate);
             if let Some(val) = query_nvidia(&path) {
-                return LinuxGpuSource::Nvidia(
-                    path,
-                    Mutex::new(Some((Instant::now(), Some(val)))),
-                );
+                return LinuxGpuSource::Nvidia(path, Mutex::new(Some((Instant::now(), Some(val)))));
             }
         }
 
