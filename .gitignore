@@ -1,4 +1,5 @@
 /target
+/dist
 /harvest
 __pycache__/
 firmware/.pio/

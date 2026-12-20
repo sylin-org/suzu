@@ -13,8 +13,8 @@ Plug a cheap USB display into a server or workstation — or open a console moni
 ## How it works
 
 1. **Install and run the service:** `suzu serve` (loopback `127.0.0.1:7899`, zero config).
-2. **Plug in a supported USB display:** `suzu list` shows live and candidate devices; `suzu setup` fingerprints and flashes new or outdated boards safely (or `suzu setup auto`).
-3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU, and any custom metrics.
+2. **Plug in a supported USB display:** `suzu list` shows live and candidate devices; `suzu setup` fingerprints and flashes new or outdated boards safely (or `suzu setup auto`). Confirmed Suzu devices auto-update hands-free when newer firmware is embedded.
+3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU (Windows PDH, Linux AMD/DRM sysfs, Linux NVIDIA `nvidia-smi`), and any custom metrics.
 4. **Idle mode:** When the host powers down or `suzu serve` stops while USB power remains, displays glide into a quiet ambient idle animation while keeping the server name in RAM until power is lost or the device is unplugged. Fresh power-on starts in unnamed idle.
 5. **Timed event overlays:** Any script, cron job, service, or AI agent can emit an event that briefly overrides monitor mode and returns cleanly:
    ```sh
@@ -23,6 +23,81 @@ Plug a cheap USB display into a server or workstation — or open a console moni
    suzu run backup -- restic backup /data
    ```
 6. **Zero-hardware displays:** Run `suzu pulse` for a dynamically resizing full-screen console monitor, or open `http://127.0.0.1:7899/app/` for the live web app and virtual display.
+
+## Install
+
+### Linux (`x86_64`, 32-bit `i686`, `aarch64` — Debian, Ubuntu, Arch/CachyOS, Alpine)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/linux/install.sh | sh
+```
+
+Or from a downloaded release tarball (installs `/usr/local/bin/suzu`, udev rules, `suzu-hw` group, and enables `suzu@<user>.service`):
+
+```sh
+tar -xzf suzu-linux-x86_64.tar.gz && cd suzu-linux-x86_64 && ./install.sh
+```
+
+Uninstall cleanly with `./install.sh --uninstall`.
+
+### Windows (`x86_64`)
+
+```powershell
+.\packaging\windows\install.ps1 -AutoStart
+```
+
+Installs `suzu.exe` into `%LOCALAPPDATA%\Programs\Suzu`, adds it to your user `PATH`, and (with `-AutoStart`) registers a login task. Uninstall with `-Uninstall`.
+
+### npm (`@sylin-org/suzu`)
+
+```sh
+npm install -g @sylin-org/suzu
+suzu serve
+```
+
+## Build from Source & Cross-Compile
+
+Prebuilt C++ board firmwares are already committed under `firmware/dist/` and embedded into the `suzu` binary, so you only need Rust (plus Docker if cross-building Linux targets).
+
+### 1. Set up the dev environment
+
+```powershell
+# Windows (pass -WithFirmware to also install PlatformIO)
+.\scripts\setup-dev.ps1
+```
+
+```sh
+# Linux (pass --with-firmware for PlatformIO, --with-i686 for 32-bit cross deps)
+./scripts/setup-dev.sh
+```
+
+### 2. Build release binaries & clean `target/`
+
+All build scripts stage stripped binaries, release archives, and `SHA256SUMS.txt` into `dist/` and **automatically clean up Rust's `target/` directory** so it doesn't leave gigabytes of build artifacts behind (pass `-KeepTarget` / `--keep-target` to retain it):
+
+```powershell
+# Windows: build host binary & clean target/
+.\scripts\build.ps1
+
+# Windows: build the full fleet (windows-x86_64 + linux-x86_64 + 32-bit linux-i686)
+.\scripts\build.ps1 -Target fleet
+
+# Windows: build all targets (adds linux-aarch64)
+.\scripts\build.ps1 -Target all
+
+# Reclaim target/ (and Docker/PlatformIO build caches with -PurgeCaches)
+.\scripts\build.ps1 -CleanOnly -PurgeCaches
+```
+
+```sh
+# Linux: build host release, fleet (x86_64 + i686), or all targets
+./scripts/build.sh
+./scripts/build.sh --target fleet
+./scripts/build.sh --target all
+./scripts/build.sh --clean-only --purge-caches
+```
+
+Linux targets are built inside `rust:slim-bookworm` (Debian 12, glibc 2.36), so a single `linux-x86_64` binary runs on Debian 12/13, Ubuntu 22.04+, and Arch/CachyOS, and `linux-i686` targets 32-bit x86 machines (like Intel Atom thin clients and laptops).
 
 ## Commands
 

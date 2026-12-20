@@ -1,0 +1,33 @@
+{
+  "name": "@sylin-org/suzu",
+  "version": "0.2.0",
+  "description": "Tiny, plug-and-play USB presence display service (Windows x86_64, Linux x86_64 / i686 / aarch64)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sylin-org/suzu.git",
+    "directory": "packaging/npm"
+  },
+  "bin": {
+    "suzu": "bin/suzu.js"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "scripts": {
+    "postinstall": "node bin/install.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "win32",
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "ia32",
+    "arm64"
+  ]
+}
