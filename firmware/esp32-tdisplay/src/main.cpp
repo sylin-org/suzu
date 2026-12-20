@@ -7,21 +7,30 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 #include "face_aurora.hpp"
+#include "face_focus.hpp"
+#include "face_spark.hpp"
 #include "suzu_core.hpp"
+#include "tdisplay_ui.hpp"
 
 namespace {
 
-inline constexpr uint8_t PIN_BL  = 4;
-inline constexpr uint8_t PIN_CS  = 5;
-inline constexpr uint8_t PIN_DC  = 16;
-inline constexpr uint8_t PIN_SCK = 18;
-inline constexpr uint8_t PIN_MOSI = 19;
-inline constexpr uint8_t PIN_RST = 23;
+inline constexpr uint8_t PIN_BL       = 4;
+inline constexpr uint8_t PIN_CS       = 5;
+inline constexpr uint8_t PIN_DC       = 16;
+inline constexpr uint8_t PIN_SCK      = 18;
+inline constexpr uint8_t PIN_MOSI     = 19;
+inline constexpr uint8_t PIN_RST      = 23;
+inline constexpr uint8_t PIN_BTN_ROT  = 0;  // Right/bottom button (active LOW, internal pull-up)
+inline constexpr uint8_t PIN_BTN_FACE = 35; // Left/top button (active LOW, input-only with external pull-up)
 
-inline constexpr uint8_t DEFAULT_DUTY = 191; // 75% of 255
-inline constexpr uint8_t QUIET_MAX_DUTY = 51; // 20% of 255
+inline constexpr uint8_t DEFAULT_DUTY     = 191; // 75% of 255
+inline constexpr uint8_t QUIET_MAX_DUTY   = 51;  // 20% of 255
+inline constexpr uint32_t DEBOUNCE_MS     = 35;
+inline constexpr uint32_t HUD_DURATION_MS = 1200;
+inline constexpr uint32_t HISTORY_STEP_MS = 2000;
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
 void init_backlight_pwm() {
@@ -41,17 +50,73 @@ void set_backlight_duty(uint8_t duty) {
 }
 #endif
 
+struct DebouncedButton {
+    uint8_t pin = 0;
+    bool stable_pressed = false;
+    bool last_raw = false;
+    uint32_t changed_at = 0;
+
+    void init(uint8_t gpio, uint8_t mode) {
+        pin = gpio;
+        pinMode(pin, mode);
+        const bool raw = (digitalRead(pin) == LOW);
+        stable_pressed = raw;
+        last_raw = raw;
+        changed_at = millis();
+    }
+
+    /// Returns true once on each debounced press (falling edge).
+    bool poll_pressed(uint32_t now) {
+        const bool raw = (digitalRead(pin) == LOW);
+        if (raw != last_raw) {
+            last_raw = raw;
+            changed_at = now;
+        }
+        if (raw != stable_pressed && static_cast<uint32_t>(now - changed_at) >= DEBOUNCE_MS) {
+            stable_pressed = raw;
+            return stable_pressed;
+        }
+        return false;
+    }
+};
+
 SPIClass spi(VSPI);
 Adafruit_ST7789 tft(&spi, PIN_CS, PIN_DC, PIN_RST);
-GFXcanvas16 canvas(suzu::tdisplay::SCREEN_W, suzu::tdisplay::SCREEN_H);
+std::unique_ptr<GFXcanvas16> canvas;
 
 suzu::Core core;
+suzu::tdisplay::MetricHistory history;
 suzu::tdisplay::FaceAurora face_aurora;
+suzu::tdisplay::FaceSpark face_spark(&history);
+suzu::tdisplay::FaceFocus face_focus;
+
+suzu::tdisplay::Face* const FACES[] = {
+    &face_aurora,
+    &face_spark,
+    &face_focus,
+};
+inline constexpr size_t FACE_COUNT = sizeof(FACES) / sizeof(FACES[0]);
+
+DebouncedButton btn_rot;
+DebouncedButton btn_face;
+
 char chip_id[24] = {};
 
-uint8_t last_rot = 1;
+uint8_t active_rot = 0;        // logical 0..3 -> 0/90/180/270 deg
+uint8_t last_host_rot = 0;     // last rotation received from host cfg.rotation
+uint8_t applied_st_rot = 0xFF; // last rotation applied to ST7789
 uint8_t last_duty = DEFAULT_DUTY;
+
+size_t active_face_idx = 0;
+char last_host_face[24] = {};
+
+char hud_text[20] = {};
+uint32_t hud_until_ms = 0;
+bool hud_was_visible = false;
+
+bool local_dirty = true;
 uint32_t last_draw_ms = 0;
+suzu::State last_state = suzu::State::UnnamedIdle;
 
 void format_chip_id() {
     const uint64_t mac = ESP.getEfuseMac();
@@ -59,6 +124,40 @@ void format_chip_id() {
     const uint8_t b4 = static_cast<uint8_t>((mac >> 32) & 0xFFu);
     const uint8_t b5 = static_cast<uint8_t>((mac >> 40) & 0xFFu);
     std::snprintf(chip_id, sizeof(chip_id), "esp32-%02x%02x%02x", b3, b4, b5);
+}
+
+void show_hud(const char* label, uint32_t now) {
+    std::snprintf(hud_text, sizeof(hud_text), "%s", label);
+    hud_until_ms = now + HUD_DURATION_MS;
+    hud_was_visible = true;
+    local_dirty = true;
+}
+
+bool hud_active(uint32_t now) {
+    return hud_text[0] != '\0' && static_cast<int32_t>(hud_until_ms - now) > 0;
+}
+
+bool find_face_index(const char* name, size_t& out_idx) {
+    if (name == nullptr || name[0] == '\0') {
+        return false;
+    }
+    for (size_t i = 0; i < FACE_COUNT; ++i) {
+        if (std::strcmp(FACES[i]->name(), name) == 0) {
+            out_idx = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ensure_canvas_for_rotation(uint8_t st_rot) {
+    const bool landscape = (st_rot == 1u || st_rot == 3u);
+    const int16_t want_w = landscape ? suzu::tdisplay::SCREEN_W : suzu::tdisplay::SCREEN_H;
+    const int16_t want_h = landscape ? suzu::tdisplay::SCREEN_H : suzu::tdisplay::SCREEN_W;
+    if (!canvas || canvas->width() != want_w || canvas->height() != want_h) {
+        canvas.reset();
+        canvas = std::make_unique<GFXcanvas16>(want_w, want_h);
+    }
 }
 
 bool has_monitor_metrics(const suzu::Core& c) {
@@ -77,6 +176,42 @@ bool has_monitor_metrics(const suzu::Core& c) {
     return false;
 }
 
+void sample_history(uint32_t now) {
+    const suzu::State st = core.state();
+    if (st != suzu::State::Monitor) {
+        if (last_state == suzu::State::Monitor) {
+            history.clear();
+        }
+        last_state = st;
+        return;
+    }
+    last_state = st;
+
+    if (history.last_sample_ms != 0 &&
+        static_cast<uint32_t>(now - history.last_sample_ms) < HISTORY_STEP_MS) {
+        return;
+    }
+    history.last_sample_ms = now;
+
+    static constexpr const char* KEYS[4] = {
+        "sys.cpu",
+        "sys.mem",
+        "sys.disk",
+        "sys.gpu",
+    };
+    bool any = false;
+    for (size_t i = 0; i < 4; ++i) {
+        uint8_t pct = 0;
+        if (suzu::tdisplay::ui::parse_percent(core.get(KEYS[i]), pct)) {
+            history.push(i, pct);
+            any = true;
+        }
+    }
+    if (any && active_face_idx == 1u) {
+        local_dirty = true;
+    }
+}
+
 uint32_t render_cadence_ms(const suzu::Core& c) {
     if (c.identifying()) {
         return 250u;
@@ -88,24 +223,61 @@ uint32_t render_cadence_ms(const suzu::Core& c) {
     if (st == suzu::State::UnnamedIdle || st == suzu::State::NamedIdle) {
         return 60u;
     }
-    // Monitor mode: animate aurora sky when no sys metrics are present yet,
-    // or bounce-scroll when hostname exceeds 30 characters.
     if (!c.overlay().active && !has_monitor_metrics(c)) {
         return 60u;
     }
-    if (c.has_host_name() && std::strlen(c.host_name()) > 30u) {
+    const int16_t cur_w = canvas ? canvas->width() : suzu::tdisplay::SCREEN_W;
+    const size_t view_chars = suzu::tdisplay::ui::header_view_chars(cur_w, c.quiet());
+    if (c.has_host_name() && std::strlen(c.host_name()) > view_chars) {
         return 60u;
     }
     return 0u;
 }
 
-void sync_hardware_config() {
-    const uint8_t st_rot = static_cast<uint8_t>((core.rotation() + 1u) & 3u);
-    if (st_rot != last_rot) {
-        tft.setRotation(st_rot);
-        last_rot = st_rot;
+void sync_buttons_and_config(uint32_t now) {
+    // 1. Adopt host-driven cfg.rotation changes immediately when they differ from last seen.
+    const uint8_t host_rot = static_cast<uint8_t>(core.rotation() & 3u);
+    if (host_rot != last_host_rot) {
+        last_host_rot = host_rot;
+        active_rot = host_rot;
+        local_dirty = true;
     }
 
+    // 2. Adopt host-driven cfg.face changes when they differ from last seen.
+    const char* host_face = core.face();
+    const char* face_str = (host_face != nullptr) ? host_face : "";
+    if (std::strcmp(face_str, last_host_face) != 0) {
+        std::snprintf(last_host_face, sizeof(last_host_face), "%s", face_str);
+        size_t idx = 0;
+        if (find_face_index(face_str, idx)) {
+            active_face_idx = idx;
+            local_dirty = true;
+        }
+    }
+
+    // 3. Physical Button 1 (GPIO 0): cycle rotation 0 -> 90 -> 180 -> 270 -> 0.
+    if (btn_rot.poll_pressed(now)) {
+        active_rot = static_cast<uint8_t>((active_rot + 1u) & 3u);
+        static constexpr const char* ROT_LABELS[4] = {"ROT 0", "ROT 90", "ROT 180", "ROT 270"};
+        show_hud(ROT_LABELS[active_rot], now);
+    }
+
+    // 4. Physical Button 2 (GPIO 35): cycle face aurora -> spark -> focus -> aurora.
+    if (btn_face.poll_pressed(now)) {
+        active_face_idx = (active_face_idx + 1u) % FACE_COUNT;
+        show_hud(FACES[active_face_idx]->name(), now);
+    }
+
+    // 5. Apply ST7789 orientation & resize canvas if portrait <-> landscape flipped.
+    const uint8_t st_rot = static_cast<uint8_t>((active_rot + 1u) & 3u);
+    if (st_rot != applied_st_rot) {
+        tft.setRotation(st_rot);
+        ensure_canvas_for_rotation(st_rot);
+        applied_st_rot = st_rot;
+        local_dirty = true;
+    }
+
+    // 6. Backlight PWM
     uint8_t duty = (core.get("cfg.brightness") != nullptr)
                        ? core.brightness()
                        : DEFAULT_DUTY;
@@ -115,6 +287,13 @@ void sync_hardware_config() {
     if (duty != last_duty) {
         set_backlight_duty(duty);
         last_duty = duty;
+    }
+
+    // 7. Clear HUD pill cleanly when its timer expires.
+    if (hud_was_visible && !hud_active(now)) {
+        hud_text[0] = '\0';
+        hud_was_visible = false;
+        local_dirty = true;
     }
 }
 
@@ -134,12 +313,15 @@ void setup() {
     init_backlight_pwm();
     set_backlight_duty(DEFAULT_DUTY);
 
+    btn_rot.init(PIN_BTN_ROT, INPUT_PULLUP);
+    btn_face.init(PIN_BTN_FACE, INPUT);
+
     spi.begin(PIN_SCK, -1, PIN_MOSI, PIN_CS);
     tft.init(135, 240);
     tft.setSPISpeed(40000000);
-    tft.setRotation(last_rot);
 
     core.reset(millis());
+    sync_buttons_and_config(millis());
 }
 
 void loop() {
@@ -153,21 +335,23 @@ void loop() {
     }
 
     if (core.tick(now)) {
-        Serial.printf("hi %s esp32-tdisplay 0.1.1 faces=aurora\n", chip_id);
+        Serial.printf("hi %s esp32-tdisplay 0.1.2 faces=aurora,spark,focus\n", chip_id);
     }
 
-    sync_hardware_config();
+    sample_history(now);
+    sync_buttons_and_config(now);
 
-    const bool dirty = core.consume_dirty();
+    const bool dirty = core.consume_dirty() || local_dirty;
+    local_dirty = false;
     const uint32_t cadence = render_cadence_ms(core);
     const bool due = (cadence > 0u) && (static_cast<uint32_t>(now - last_draw_ms) >= cadence);
 
-    if (dirty || due) {
-        face_aurora.render(canvas, core, chip_id, now);
-        if (canvas.getBuffer() != nullptr) {
-            tft.drawRGBBitmap(0, 0, canvas.getBuffer(),
-                              suzu::tdisplay::SCREEN_W, suzu::tdisplay::SCREEN_H);
+    if ((dirty || due) && canvas && canvas->getBuffer() != nullptr) {
+        FACES[active_face_idx]->render(*canvas, core, chip_id, now);
+        if (hud_active(now)) {
+            suzu::tdisplay::ui::render_hud_badge(*canvas, hud_text);
         }
+        tft.drawRGBBitmap(0, 0, canvas->getBuffer(), canvas->width(), canvas->height());
         last_draw_ms = now;
     }
 
