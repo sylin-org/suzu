@@ -1,0 +1,58 @@
+# 04_bounds_and_malformed.txt — Bounds, malformed lines, boot flag, and scroll symmetry
+
+expect dirty true
+tick 0 -> hi
+
+# Empty, unknown, and malformed lines are silently ignored
+rx 500 
+rx 500 ping
+rx 500 unknown verb here
+rx 500 snap extra
+rx 500 end extra
+rx 500 bye extra
+rx 500 id extra
+rx 500 boot extra
+rx 500 put
+rx 500 put onlykey
+rx 500 put onlykey 
+rx 500 del
+rx 500 del two words
+rx 500 evt
+rx 500 evt bogus key text
+rx 500 evt info
+
+expect state UnnamedIdle
+expect count 0
+expect dirty false
+
+# Overlong line (> MAX_LINE_BYTES = 128) is dropped cleanly
+rx 1000 put sys.note aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+expect state UnnamedIdle
+expect missing sys.note
+expect dirty false
+
+# Next valid line succeeds immediately
+rx 1100 put sys.ok yes
+expect state Monitor
+expect metric sys.ok yes
+expect dirty true
+
+# RP2040 boot flag is one-shot
+expect boot false
+rx 1200 boot
+expect boot true
+expect boot false
+
+# bounce_scroll_offset: fits -> 0, quiet -> 0, ping-pong symmetry
+expect scroll 6 10 1000 250 false -> 0
+expect scroll 14 10 1000 250 true -> 0
+
+expect scroll 14 10 0 100 false -> 0
+expect scroll 14 10 100 100 false -> 1
+expect scroll 14 10 200 100 false -> 2
+expect scroll 14 10 300 100 false -> 3
+expect scroll 14 10 400 100 false -> 4
+expect scroll 14 10 500 100 false -> 3
+expect scroll 14 10 600 100 false -> 2
+expect scroll 14 10 700 100 false -> 1
+expect scroll 14 10 800 100 false -> 0

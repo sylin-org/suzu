@@ -1,7 +1,0 @@
-{
-  "proto": "suzu/1",
-  "companion": "firefly",
-  "family": "esp32-tdisplay",
-  "variant": "tdisplay",
-  "device_id": "assigned during provisioning (preserved when already present)"
-}

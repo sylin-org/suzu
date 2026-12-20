@@ -1,0 +1,524 @@
+//! Pure-Rust silicon-verified RP2040 UF2 bootloader discovery and flashing.
+//!
+//! Mandatory safety gate: `<root>/INFO_UF2.TXT` must exist and report a
+//! `Board-ID` matching or starting with `spec.uf2_board_id` (e.g. `RPI-RP2`)
+//! before a single byte of firmware is copied.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use crate::device::flash::FlashProgress;
+use crate::device::manifest::BoardSpec;
+
+/// Standard UF2 block size in bytes.
+pub const UF2_BLOCK_SIZE: usize = 512;
+/// UF2 `magicStart0` (`"UF2\n"`, little-endian).
+pub const UF2_MAGIC_START0: u32 = 0x0A32_4655;
+/// UF2 `magicStart1` (little-endian).
+pub const UF2_MAGIC_START1: u32 = 0x9E5D_5157;
+/// Default expected UF2 `Board-ID` for RP2040 boards.
+pub const DEFAULT_UF2_BOARD_ID: &str = "RPI-RP2";
+/// Poll interval while waiting for `RPI-RP2` USB mass-storage mount.
+pub const UF2_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Metadata extracted from a mounted UF2 bootloader volume (`INFO_UF2.TXT`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uf2VolumeInfo {
+    pub root: PathBuf,
+    pub model: Option<String>,
+    pub board_id: Option<String>,
+}
+
+/// Parse `Model:` and `Board-ID:` fields from `INFO_UF2.TXT`.
+pub fn parse_info_uf2(content: &str) -> (Option<String>, Option<String>) {
+    let mut model = None;
+    let mut board_id = None;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if val.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("Model") && model.is_none() {
+            model = Some(val.to_string());
+        } else if key.eq_ignore_ascii_case("Board-ID") && board_id.is_none() {
+            board_id = Some(val.to_string());
+        }
+    }
+    (model, board_id)
+}
+
+/// Mandatory silicon gate: read `<root>/INFO_UF2.TXT` and verify `Board-ID`
+/// matches or starts with `expected_board_id` before writing any bytes.
+pub fn verify_uf2_volume(root: &Path, expected_board_id: &str) -> Result<Uf2VolumeInfo> {
+    let expected = expected_board_id.trim();
+    if expected.is_empty() {
+        bail!("expected UF2 Board-ID cannot be empty");
+    }
+
+    let info_path = root.join("INFO_UF2.TXT");
+    let content = std::fs::read_to_string(&info_path).with_context(|| {
+        format!(
+            "missing or unreadable '{}' — aborting before writing any bytes",
+            info_path.display()
+        )
+    })?;
+    let (model, board_id) = parse_info_uf2(&content);
+    let Some(actual) = board_id.as_deref() else {
+        bail!(
+            "'{}' is missing a Board-ID line (expected '{expected}') — aborting before writing any bytes",
+            info_path.display()
+        );
+    };
+
+    if actual != expected && !actual.starts_with(expected) {
+        bail!(
+            "UF2 Board-ID mismatch at '{}': expected '{expected}', detected '{actual}' — aborting before writing any bytes",
+            root.display()
+        );
+    }
+
+    Ok(Uf2VolumeInfo {
+        root: root.to_path_buf(),
+        model,
+        board_id,
+    })
+}
+
+/// Scan mounted volumes for UF2 bootloaders matching `expected_board_id`.
+pub fn find_uf2_volumes(expected_board_id: &str) -> Vec<Uf2VolumeInfo> {
+    find_uf2_volumes_in_roots(candidate_uf2_roots(), expected_board_id)
+}
+
+fn find_uf2_volumes_in_roots(
+    roots: impl IntoIterator<Item = PathBuf>,
+    expected_board_id: &str,
+) -> Vec<Uf2VolumeInfo> {
+    let mut volumes = Vec::new();
+    for root in roots {
+        if !root.join("INFO_UF2.TXT").is_file() {
+            continue;
+        }
+        if let Ok(info) = verify_uf2_volume(&root, expected_board_id) {
+            volumes.push(info);
+        }
+    }
+    volumes
+}
+
+#[cfg(windows)]
+fn candidate_uf2_roots() -> Vec<PathBuf> {
+    // Never probe C:\ system drive; check D:\..Z:\ only.
+    ('D'..='Z')
+        .map(|letter| PathBuf::from(format!("{letter}:\\")))
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn candidate_uf2_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    collect_grandchild_dirs(Path::new("/media"), &mut roots);
+    collect_grandchild_dirs(Path::new("/run/media"), &mut roots);
+    collect_child_dirs(Path::new("/mnt"), &mut roots);
+    collect_child_dirs(Path::new("/Volumes"), &mut roots);
+    roots
+}
+
+#[cfg(not(windows))]
+fn collect_child_dirs(parent: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn collect_grandchild_dirs(parent: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_child_dirs(&path, out);
+        }
+    }
+}
+
+/// Trigger hands-free entry into the `RPI-RP2` bootloader via USB serial:
+/// 1. Send `boot\n` at 115200 baud (supported by Suzu native RP2040 firmware).
+/// 2. Perform a 1200-baud open-then-close touch (Arduino/Pico/CircuitPython).
+pub fn trigger_bootloader_serial(port_name: &str) -> Result<()> {
+    let port_name = port_name.trim();
+    if port_name.is_empty() {
+        bail!("serial port name cannot be empty");
+    }
+
+    // Step 1: Suzu native firmware reboots into BOOTSEL upon receiving `boot\n`.
+    {
+        let mut port = serialport::new(port_name, 115_200)
+            .timeout(Duration::from_millis(500))
+            .open()
+            .with_context(|| format!("failed to open '{port_name}' at 115200 baud"))?;
+        let _ = port.write_data_terminal_ready(true);
+        let _ = port.write_all(b"boot\n");
+        let _ = port.flush();
+    }
+
+    // Allow USB CDC device to enumerate into RPI-RP2 if `boot\n` triggered a reboot.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Step 2: 1200-baud touch for non-Suzu RP2040 sketches (Arduino-Pico / CircuitPython).
+    // If `boot\n` already caused the COM port to vanish, opening at 1200 baud will fail
+    // harmlessly and we proceed to wait for `RPI-RP2`.
+    if let Ok(mut port) = serialport::new(port_name, 1_200)
+        .timeout(Duration::from_millis(500))
+        .open()
+    {
+        let _ = port.write_data_terminal_ready(true);
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = port.write_data_terminal_ready(false);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    Ok(())
+}
+
+/// Validate that `image` starts with UF2 magic bytes (`UF2\n`, `0x9E5D5157`)
+/// and has a non-zero length divisible by 512 bytes.
+pub fn validate_uf2_image(image: &[u8]) -> Result<()> {
+    if image.is_empty() || !image.len().is_multiple_of(UF2_BLOCK_SIZE) {
+        bail!(
+            "invalid UF2 image length {} bytes (must be a non-zero multiple of {UF2_BLOCK_SIZE} bytes)",
+            image.len()
+        );
+    }
+    let magic0 = u32::from_le_bytes([image[0], image[1], image[2], image[3]]);
+    let magic1 = u32::from_le_bytes([image[4], image[5], image[6], image[7]]);
+    if magic0 != UF2_MAGIC_START0 || magic1 != UF2_MAGIC_START1 {
+        bail!(
+            "invalid UF2 magic ({magic0:#010x}, {magic1:#010x}; expected {UF2_MAGIC_START0:#010x}, {UF2_MAGIC_START1:#010x}) — refusing to copy corrupt or non-UF2 binary"
+        );
+    }
+    Ok(())
+}
+
+/// Verify `INFO_UF2.TXT`, validate `image`, and write `<root>/<spec.firmware>`.
+///
+/// RP2040 auto-reboots as soon as the final UF2 block lands, so disconnect errors
+/// on the final write, flush, or sync are treated as clean completion.
+pub fn flash_volume(
+    root: &Path,
+    spec: &BoardSpec,
+    image: &[u8],
+    progress: &mut dyn FnMut(FlashProgress),
+) -> Result<Uf2VolumeInfo> {
+    let Some(expected_board_id) = spec.uf2_board_id.as_deref() else {
+        bail!(
+            "board '{}' ({}) does not define uf2_board_id (flash_method: '{}')",
+            spec.id,
+            spec.name,
+            spec.flash_method
+        );
+    };
+
+    // Mandatory silicon gate BEFORE writing a single byte.
+    let info = verify_uf2_volume(root, expected_board_id)?;
+    validate_uf2_image(image)?;
+
+    let total_blocks = (image.len() / UF2_BLOCK_SIZE) as u32;
+    progress(FlashProgress::ErasingAndWriting {
+        total_bytes: image.len(),
+    });
+
+    let dest_path = root.join(&spec.firmware);
+    let mut file = std::fs::File::create(&dest_path)
+        .with_context(|| format!("failed to create UF2 target '{}'", dest_path.display()))?;
+
+    const CHUNK_BLOCKS: usize = 16;
+    let chunk_bytes = UF2_BLOCK_SIZE * CHUNK_BLOCKS;
+    let total_chunks = image.len().div_ceil(chunk_bytes);
+    let mut written_blocks: u32 = 0;
+
+    for (idx, chunk) in image.chunks(chunk_bytes).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        match file.write_all(chunk) {
+            Ok(()) => {
+                written_blocks += (chunk.len() / UF2_BLOCK_SIZE) as u32;
+                progress(FlashProgress::WritingBlock {
+                    written_blocks,
+                    total_blocks,
+                });
+            }
+            Err(err)
+                if is_last
+                    && (is_volume_disconnected_error(&err)
+                        || !root.join("INFO_UF2.TXT").exists()) =>
+            {
+                progress(FlashProgress::WritingBlock {
+                    written_blocks: total_blocks,
+                    total_blocks,
+                });
+                progress(FlashProgress::ResettingBoard);
+                return Ok(info);
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed writing UF2 payload to '{}'", dest_path.display())
+                });
+            }
+        }
+    }
+
+    if let Err(err) = file.flush() {
+        if !is_volume_disconnected_error(&err) && root.join("INFO_UF2.TXT").exists() {
+            return Err(err).with_context(|| {
+                format!("failed flushing UF2 payload to '{}'", dest_path.display())
+            });
+        }
+        progress(FlashProgress::ResettingBoard);
+        return Ok(info);
+    }
+
+    if let Err(err) = file.sync_all()
+        && !is_volume_disconnected_error(&err)
+        && root.join("INFO_UF2.TXT").exists()
+    {
+        return Err(err)
+            .with_context(|| format!("failed syncing UF2 payload to '{}'", dest_path.display()));
+    }
+
+    progress(FlashProgress::ResettingBoard);
+    Ok(info)
+}
+
+fn is_volume_disconnected_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        err.kind(),
+        ErrorKind::NotFound | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof
+    ) {
+        return true;
+    }
+    match err.raw_os_error() {
+        // Windows: ERROR_NOT_READY(21), ERROR_WRITE_FAULT(29), ERROR_GEN_FAILURE(31),
+        // ERROR_DEV_NOT_EXIST(55), ERROR_NO_SUCH_DEVICE(433), ERROR_INVALID_HANDLE(6)
+        #[cfg(windows)]
+        Some(2 | 3 | 6 | 20 | 21 | 29 | 31 | 55 | 433) => true,
+        // Unix: EIO(5), ENXIO(6), ENODEV(19), ESHUTDOWN(108)
+        #[cfg(not(windows))]
+        Some(5 | 6 | 19 | 108) => true,
+        _ => false,
+    }
+}
+
+/// Poll `find_uf2_volumes` every 250 ms until `expected_board_id` mounts or `timeout` expires.
+pub fn wait_for_uf2_volume(expected_board_id: &str, timeout: Duration) -> Result<Uf2VolumeInfo> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(vol) = find_uf2_volumes(expected_board_id).into_iter().next() {
+            return Ok(vol);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            bail!(
+                "timed out after {}s waiting for UF2 volume '{}' to mount (hold BOOTSEL while plugging in the board and retry)",
+                timeout.as_secs(),
+                expected_board_id
+            );
+        }
+        let sleep_for = UF2_POLL_INTERVAL.min(deadline - now);
+        std::thread::sleep(sleep_for);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::manifest::BoardManifest;
+
+    fn make_valid_uf2(blocks: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; blocks * UF2_BLOCK_SIZE];
+        for i in 0..blocks {
+            let off = i * UF2_BLOCK_SIZE;
+            buf[off..off + 4].copy_from_slice(&UF2_MAGIC_START0.to_le_bytes());
+            buf[off + 4..off + 8].copy_from_slice(&UF2_MAGIC_START1.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_info_uf2_extracts_model_and_board_id() {
+        let sample = "\
+UF2 Bootloader v3.0\r\n\
+Model: Raspberry Pi RP2\r\n\
+Board-ID: RPI-RP2\r\n";
+        let (model, board_id) = parse_info_uf2(sample);
+        assert_eq!(model.as_deref(), Some("Raspberry Pi RP2"));
+        assert_eq!(board_id.as_deref(), Some("RPI-RP2"));
+
+        let partial = "UF2 Bootloader v2.0\nBoard-ID: RPI-RP2-Custom\n";
+        let (model2, board_id2) = parse_info_uf2(partial);
+        assert_eq!(model2, None);
+        assert_eq!(board_id2.as_deref(), Some("RPI-RP2-Custom"));
+
+        let empty = "UF2 Bootloader v1.0\nModel:   \n";
+        assert_eq!(parse_info_uf2(empty), (None, None));
+    }
+
+    #[test]
+    fn verify_uf2_volume_rejects_missing_and_mismatched_info() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing INFO_UF2.TXT
+        let err_missing = verify_uf2_volume(dir.path(), "RPI-RP2").unwrap_err();
+        assert!(err_missing.to_string().contains("INFO_UF2.TXT"));
+
+        // Missing Board-ID line
+        std::fs::write(
+            dir.path().join("INFO_UF2.TXT"),
+            "UF2 Bootloader v3.0\nModel: Unknown\n",
+        )
+        .unwrap();
+        let err_no_id = verify_uf2_volume(dir.path(), "RPI-RP2").unwrap_err();
+        assert!(err_no_id.to_string().contains("missing a Board-ID"));
+
+        // Mismatched Board-ID
+        std::fs::write(
+            dir.path().join("INFO_UF2.TXT"),
+            "UF2 Bootloader v3.0\nModel: Feather M0\nBoard-ID: SAMD21-XPRO\n",
+        )
+        .unwrap();
+        let err_mismatch = verify_uf2_volume(dir.path(), "RPI-RP2").unwrap_err();
+        let msg = err_mismatch.to_string();
+        assert!(msg.contains("mismatch"));
+        assert!(msg.contains("SAMD21-XPRO"));
+
+        // Valid Board-ID
+        std::fs::write(
+            dir.path().join("INFO_UF2.TXT"),
+            "UF2 Bootloader v3.0\nModel: Raspberry Pi RP2\nBoard-ID: RPI-RP2\n",
+        )
+        .unwrap();
+        let info = verify_uf2_volume(dir.path(), "RPI-RP2").unwrap();
+        assert_eq!(info.model.as_deref(), Some("Raspberry Pi RP2"));
+        assert_eq!(info.board_id.as_deref(), Some("RPI-RP2"));
+    }
+
+    #[test]
+    fn flash_volume_rejects_non_uf2_bytes_before_any_write() {
+        let manifest = BoardManifest::embedded();
+        let spec = manifest.by_id("rp2040-matrix").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("INFO_UF2.TXT"),
+            "UF2 Bootloader v3.0\nModel: Raspberry Pi RP2\nBoard-ID: RPI-RP2\n",
+        )
+        .unwrap();
+
+        let dest = dir.path().join(&spec.firmware);
+        let mut events = Vec::new();
+
+        // Non-512-byte multiple
+        let err_len =
+            flash_volume(dir.path(), spec, &[0u8; 100], &mut |e| events.push(e)).unwrap_err();
+        assert!(err_len.to_string().contains("512"));
+        assert!(!dest.exists());
+        assert!(events.is_empty());
+
+        // Bad magic header (even when 512 bytes)
+        let err_magic =
+            flash_volume(dir.path(), spec, &[0xAAu8; 512], &mut |e| events.push(e)).unwrap_err();
+        assert!(err_magic.to_string().contains("invalid UF2 magic"));
+        assert!(!dest.exists());
+        assert!(events.is_empty());
+
+        // Mismatched INFO_UF2.TXT blocks write even when UF2 bytes are valid
+        std::fs::write(
+            dir.path().join("INFO_UF2.TXT"),
+            "UF2 Bootloader v3.0\nBoard-ID: ESP32-S2\n",
+        )
+        .unwrap();
+        let valid = make_valid_uf2(1);
+        let err_board =
+            flash_volume(dir.path(), spec, &valid, &mut |e| events.push(e)).unwrap_err();
+        assert!(err_board.to_string().contains("mismatch"));
+        assert!(!dest.exists());
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn flash_volume_writes_valid_512_byte_uf2_payload_cleanly() {
+        let manifest = BoardManifest::embedded();
+        let spec = manifest.by_id("rp2040-matrix").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("INFO_UF2.TXT"),
+            "UF2 Bootloader v3.0\nModel: Raspberry Pi RP2\nBoard-ID: RPI-RP2\n",
+        )
+        .unwrap();
+
+        let payload = make_valid_uf2(2);
+        let mut events = Vec::new();
+        let info = flash_volume(dir.path(), spec, &payload, &mut |e| events.push(e)).unwrap();
+
+        assert_eq!(info.board_id.as_deref(), Some("RPI-RP2"));
+        assert_eq!(info.model.as_deref(), Some("Raspberry Pi RP2"));
+
+        let written = std::fs::read(dir.path().join(&spec.firmware)).unwrap();
+        assert_eq!(written, payload);
+        assert_eq!(
+            events,
+            vec![
+                FlashProgress::ErasingAndWriting { total_bytes: 1024 },
+                FlashProgress::WritingBlock {
+                    written_blocks: 2,
+                    total_blocks: 2,
+                },
+                FlashProgress::ResettingBoard,
+            ]
+        );
+    }
+
+    #[test]
+    fn find_uf2_volumes_in_roots_filters_by_board_id() {
+        let rp2_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            rp2_dir.path().join("INFO_UF2.TXT"),
+            "Model: Raspberry Pi RP2\nBoard-ID: RPI-RP2\n",
+        )
+        .unwrap();
+
+        let other_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            other_dir.path().join("INFO_UF2.TXT"),
+            "Model: Other Board\nBoard-ID: OTHER-1\n",
+        )
+        .unwrap();
+
+        let empty_dir = tempfile::tempdir().unwrap();
+
+        let found = find_uf2_volumes_in_roots(
+            [
+                empty_dir.path().to_path_buf(),
+                other_dir.path().to_path_buf(),
+                rp2_dir.path().to_path_buf(),
+            ],
+            "RPI-RP2",
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].root, rp2_dir.path());
+    }
+}

@@ -1,7 +1,0 @@
-{
-  "proto": "suzu/1",
-  "companion": "firefly",
-  "family": "rp2040-matrix",
-  "variant": "matrix",
-  "device_id": "assigned during provisioning (preserved when already present)"
-}

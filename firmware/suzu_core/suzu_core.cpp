@@ -1,0 +1,559 @@
+#include "suzu_core.hpp"
+
+#include <cstring>
+
+namespace suzu {
+
+namespace {
+
+bool parse_uint(const char* s, uint32_t& out) {
+    if (s == nullptr || s[0] == '\0') {
+        return false;
+    }
+    uint32_t val = 0;
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        const char c = s[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const uint32_t digit = static_cast<uint32_t>(c - '0');
+        if (val > 1000000u) {
+            val = 1000000u;
+        } else {
+            val = val * 10u + digit;
+        }
+    }
+    out = val;
+    return true;
+}
+
+bool parse_level(const char* s, size_t len, Level& out) {
+    if (len == 4 && std::memcmp(s, "info", 4) == 0) {
+        out = Level::Info;
+        return true;
+    }
+    if (len == 2 && std::memcmp(s, "ok", 2) == 0) {
+        out = Level::Ok;
+        return true;
+    }
+    if (len == 4 && std::memcmp(s, "warn", 4) == 0) {
+        out = Level::Warn;
+        return true;
+    }
+    if (len == 5 && std::memcmp(s, "error", 5) == 0) {
+        out = Level::Error;
+        return true;
+    }
+    return false;
+}
+
+bool verb_eq(const char* verb, size_t verb_len, const char* literal) {
+    const size_t lit_len = std::strlen(literal);
+    return verb_len == lit_len && std::memcmp(verb, literal, lit_len) == 0;
+}
+
+} // namespace
+
+size_t bounce_scroll_offset(size_t text_len,
+                            size_t view_chars,
+                            uint32_t now_ms,
+                            uint32_t step_ms,
+                            bool quiet) {
+    if (quiet || view_chars == 0 || step_ms == 0 || text_len <= view_chars) {
+        return 0;
+    }
+    const size_t max_offset = text_len - view_chars;
+    const size_t period = 2u * max_offset;
+    const uint32_t step = now_ms / step_ms;
+    const size_t phase = static_cast<size_t>(step % static_cast<uint32_t>(period));
+    return (phase <= max_offset) ? phase : (period - phase);
+}
+
+Core::Core() {
+    reset(0);
+}
+
+void Core::reset(uint32_t now_ms) {
+    state_ = State::UnnamedIdle;
+    entries_ = Table{};
+    staging_ = Table{};
+    in_snap_ = false;
+    snap_start_ms_ = 0;
+
+    has_host_name_ = false;
+    std::memset(host_name_, 0, sizeof(host_name_));
+
+    overlay_ = Overlay{};
+    identifying_ = false;
+    identify_start_ms_ = 0;
+
+    last_host_ms_ = now_ms;
+    last_hi_ms_ = now_ms;
+    hi_pending_ = true;
+
+    dirty_ = true;
+    boot_requested_ = false;
+
+    std::memset(line_buf_, 0, sizeof(line_buf_));
+    line_len_ = 0;
+    line_overflow_ = false;
+}
+
+bool Core::feed_byte(uint8_t b, uint32_t now_ms) {
+    if (b == '\r') {
+        return false;
+    }
+    if (b == '\n') {
+        if (line_overflow_) {
+            line_overflow_ = false;
+            line_len_ = 0;
+            return false;
+        }
+        line_buf_[line_len_] = '\0';
+        const size_t len = line_len_;
+        line_len_ = 0;
+        return process_line(line_buf_, len, now_ms);
+    }
+    if (line_overflow_) {
+        return false;
+    }
+    if (b == '\0' || line_len_ >= MAX_LINE_BYTES) {
+        line_overflow_ = true;
+        line_len_ = 0;
+        return false;
+    }
+    line_buf_[line_len_++] = static_cast<char>(b);
+    return false;
+}
+
+bool Core::feed_line(const char* line, uint32_t now_ms) {
+    if (line == nullptr) {
+        return false;
+    }
+    char buf[MAX_LINE_BYTES + 1];
+    size_t len = 0;
+    for (size_t i = 0; line[i] != '\0'; ++i) {
+        const char c = line[i];
+        if (c == '\r') {
+            continue;
+        }
+        if (c == '\n') {
+            break;
+        }
+        if (len >= MAX_LINE_BYTES) {
+            return false;
+        }
+        buf[len++] = c;
+    }
+    buf[len] = '\0';
+    return process_line(buf, len, now_ms);
+}
+
+bool Core::process_line(const char* line, size_t len, uint32_t now_ms) {
+    if (len == 0) {
+        return false;
+    }
+
+    size_t verb_len = 0;
+    while (verb_len < len && line[verb_len] != ' ') {
+        ++verb_len;
+    }
+    if (verb_len == 0) {
+        return false;
+    }
+
+    // Parameterless verbs
+    if (verb_len == len) {
+        if (verb_eq(line, verb_len, "snap")) {
+            enter_monitor(now_ms);
+            staging_ = Table{};
+            in_snap_ = true;
+            snap_start_ms_ = now_ms;
+            return true;
+        }
+        if (verb_eq(line, verb_len, "end")) {
+            const State prev_state = state_;
+            enter_monitor(now_ms);
+            if (in_snap_) {
+                if (!tables_equal(entries_, staging_)) {
+                    entries_ = staging_;
+                    dirty_ = true;
+                }
+                abandon_snap();
+                const char* hn = find_key(entries_, "host.name");
+                if (hn != nullptr && hn[0] != '\0') {
+                    if (!has_host_name_ || std::strcmp(host_name_, hn) != 0) {
+                        const size_t hn_len = std::strlen(hn);
+                        std::memcpy(host_name_, hn, hn_len + 1);
+                        has_host_name_ = true;
+                        dirty_ = true;
+                    }
+                }
+            } else if (prev_state != State::Monitor) {
+                dirty_ = true;
+            }
+            return true;
+        }
+        if (verb_eq(line, verb_len, "id")) {
+            enter_monitor(now_ms);
+            identifying_ = true;
+            identify_start_ms_ = now_ms;
+            dirty_ = true;
+            return true;
+        }
+        if (verb_eq(line, verb_len, "bye")) {
+            abandon_snap();
+            enter_idle(now_ms);
+            return true;
+        }
+        if (verb_eq(line, verb_len, "boot")) {
+            boot_requested_ = true;
+            return true;
+        }
+        return false;
+    }
+
+    // Verbs with arguments (line[verb_len] == ' ')
+    const size_t arg_start = verb_len + 1;
+
+    if (verb_eq(line, verb_len, "put")) {
+        size_t key_end = arg_start;
+        while (key_end < len && line[key_end] != ' ') {
+            ++key_end;
+        }
+        const size_t key_len = key_end - arg_start;
+        if (key_len == 0 || key_len > MAX_KEY || key_end >= len) {
+            return false;
+        }
+        const size_t val_start = key_end + 1;
+        const size_t raw_val_len = len - val_start;
+        if (raw_val_len == 0) {
+            return false;
+        }
+        const size_t val_len = utf8_clamp_len(line + val_start, raw_val_len, MAX_VAL);
+
+        enter_monitor(now_ms);
+
+        if (in_snap_) {
+            upsert(staging_, line + arg_start, key_len, line + val_start, val_len);
+            return true;
+        }
+
+        if (upsert(entries_, line + arg_start, key_len, line + val_start, val_len)) {
+            dirty_ = true;
+        }
+        if (key_len == 9 && std::memcmp(line + arg_start, "host.name", 9) == 0) {
+            const char* hn = find_key(entries_, "host.name");
+            if (hn != nullptr && hn[0] != '\0') {
+                if (!has_host_name_ || std::strcmp(host_name_, hn) != 0) {
+                    const size_t hn_len = std::strlen(hn);
+                    std::memcpy(host_name_, hn, hn_len + 1);
+                    has_host_name_ = true;
+                    dirty_ = true;
+                }
+            }
+        }
+        return true;
+    }
+
+    if (verb_eq(line, verb_len, "del")) {
+        size_t key_end = arg_start;
+        while (key_end < len && line[key_end] != ' ') {
+            ++key_end;
+        }
+        const size_t key_len = key_end - arg_start;
+        if (key_len == 0 || key_len > MAX_KEY || key_end != len) {
+            return false;
+        }
+        char key_buf[MAX_KEY + 1];
+        std::memcpy(key_buf, line + arg_start, key_len);
+        key_buf[key_len] = '\0';
+
+        abandon_snap();
+        enter_monitor(now_ms);
+
+        if (remove_key(entries_, key_buf)) {
+            dirty_ = true;
+        }
+        if (std::strcmp(key_buf, "host.name") == 0 && has_host_name_) {
+            has_host_name_ = false;
+            host_name_[0] = '\0';
+            dirty_ = true;
+        }
+        return true;
+    }
+
+    if (verb_eq(line, verb_len, "evt")) {
+        size_t lvl_end = arg_start;
+        while (lvl_end < len && line[lvl_end] != ' ') {
+            ++lvl_end;
+        }
+        if (lvl_end >= len) {
+            return false;
+        }
+        Level new_level = Level::Info;
+        if (!parse_level(line + arg_start, lvl_end - arg_start, new_level)) {
+            return false;
+        }
+
+        const size_t key_start = lvl_end + 1;
+        size_t key_end = key_start;
+        while (key_end < len && line[key_end] != ' ') {
+            ++key_end;
+        }
+        const size_t key_len = key_end - key_start;
+        if (key_len == 0 || key_len > MAX_KEY) {
+            return false;
+        }
+
+        const char* text_ptr = "";
+        size_t text_len = 0;
+        if (key_end < len) {
+            const size_t text_start = key_end + 1;
+            const size_t raw_text_len = len - text_start;
+            text_ptr = line + text_start;
+            text_len = utf8_clamp_len(text_ptr, raw_text_len, MAX_VAL);
+        }
+
+        abandon_snap();
+        enter_monitor(now_ms);
+
+        const bool active_unexpired =
+            overlay_.active &&
+            static_cast<uint32_t>(now_ms - overlay_.start_ms) < OVERLAY_MS;
+
+        if (!active_unexpired ||
+            static_cast<uint8_t>(new_level) >= static_cast<uint8_t>(overlay_.level)) {
+            overlay_.active = true;
+            overlay_.level = new_level;
+            std::memcpy(overlay_.key, line + key_start, key_len);
+            overlay_.key[key_len] = '\0';
+            if (text_len > 0) {
+                std::memcpy(overlay_.text, text_ptr, text_len);
+            }
+            overlay_.text[text_len] = '\0';
+            overlay_.start_ms = now_ms;
+            dirty_ = true;
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool Core::tick(uint32_t now_ms) {
+    if (in_snap_ && static_cast<uint32_t>(now_ms - snap_start_ms_) >= SNAP_TIMEOUT_MS) {
+        abandon_snap();
+    }
+
+    if (overlay_.active && static_cast<uint32_t>(now_ms - overlay_.start_ms) >= OVERLAY_MS) {
+        overlay_.active = false;
+        dirty_ = true;
+    }
+
+    if (identifying_ && static_cast<uint32_t>(now_ms - identify_start_ms_) >= IDENTIFY_MS) {
+        identifying_ = false;
+        dirty_ = true;
+    }
+
+    if (state_ == State::Monitor &&
+        static_cast<uint32_t>(now_ms - last_host_ms_) >= SILENCE_TIMEOUT_MS) {
+        abandon_snap();
+        enter_idle(now_ms);
+    }
+
+    if (state_ == State::UnnamedIdle || state_ == State::NamedIdle) {
+        if (hi_pending_ || static_cast<uint32_t>(now_ms - last_hi_ms_) >= HI_INTERVAL_MS) {
+            hi_pending_ = false;
+            last_hi_ms_ = now_ms;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void Core::enter_monitor(uint32_t now_ms) {
+    last_host_ms_ = now_ms;
+    if (state_ != State::Monitor) {
+        state_ = State::Monitor;
+        hi_pending_ = false;
+        dirty_ = true;
+    }
+}
+
+void Core::enter_idle(uint32_t now_ms) {
+    const State target = has_host_name_ ? State::NamedIdle : State::UnnamedIdle;
+    const bool had_visible = (state_ != target) || (entries_.count > 0) ||
+                             overlay_.active || identifying_;
+
+    entries_ = Table{};
+    overlay_ = Overlay{};
+    identifying_ = false;
+    state_ = target;
+
+    if (had_visible) {
+        dirty_ = true;
+        hi_pending_ = true;
+        last_hi_ms_ = now_ms;
+    }
+}
+
+void Core::abandon_snap() {
+    in_snap_ = false;
+    staging_.count = 0;
+}
+
+bool Core::upsert(Table& table,
+                  const char* key,
+                  size_t key_len,
+                  const char* val,
+                  size_t val_len) {
+    for (size_t i = 0; i < table.count; ++i) {
+        if (std::strlen(table.items[i].key) == key_len &&
+            std::memcmp(table.items[i].key, key, key_len) == 0) {
+            if (std::strlen(table.items[i].val) == val_len &&
+                std::memcmp(table.items[i].val, val, val_len) == 0) {
+                return false;
+            }
+            if (val_len > 0) {
+                std::memcpy(table.items[i].val, val, val_len);
+            }
+            table.items[i].val[val_len] = '\0';
+            return true;
+        }
+    }
+    if (table.count >= MAX_ENTRIES) {
+        return false;
+    }
+    Entry& dst = table.items[table.count++];
+    std::memcpy(dst.key, key, key_len);
+    dst.key[key_len] = '\0';
+    if (val_len > 0) {
+        std::memcpy(dst.val, val, val_len);
+    }
+    dst.val[val_len] = '\0';
+    return true;
+}
+
+bool Core::remove_key(Table& table, const char* key) {
+    for (size_t i = 0; i < table.count; ++i) {
+        if (std::strcmp(table.items[i].key, key) == 0) {
+            for (size_t j = i + 1; j < table.count; ++j) {
+                table.items[j - 1] = table.items[j];
+            }
+            --table.count;
+            table.items[table.count] = Entry{};
+            return true;
+        }
+    }
+    return false;
+}
+
+const char* Core::find_key(const Table& table, const char* key) {
+    if (key == nullptr) {
+        return nullptr;
+    }
+    for (size_t i = 0; i < table.count; ++i) {
+        if (std::strcmp(table.items[i].key, key) == 0) {
+            return table.items[i].val;
+        }
+    }
+    return nullptr;
+}
+
+bool Core::tables_equal(const Table& a, const Table& b) {
+    if (a.count != b.count) {
+        return false;
+    }
+    for (size_t i = 0; i < a.count; ++i) {
+        if (std::strcmp(a.items[i].key, b.items[i].key) != 0 ||
+            std::strcmp(a.items[i].val, b.items[i].val) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+size_t Core::utf8_clamp_len(const char* s, size_t len, size_t max_bytes) {
+    if (len <= max_bytes) {
+        return len;
+    }
+    size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    return cut;
+}
+
+const char* Core::get(const char* key) const {
+    return find_key(entries_, key);
+}
+
+const Entry* Core::entry(size_t index) const {
+    if (index >= entries_.count) {
+        return nullptr;
+    }
+    return &entries_.items[index];
+}
+
+bool Core::quiet() const {
+    const char* v = get("cfg.quiet");
+    if (v == nullptr) {
+        return false;
+    }
+    return std::strcmp(v, "1") == 0 ||
+           std::strcmp(v, "true") == 0 ||
+           std::strcmp(v, "on") == 0;
+}
+
+uint8_t Core::brightness() const {
+    const char* v = get("cfg.brightness");
+    uint32_t parsed = 0;
+    if (!parse_uint(v, parsed)) {
+        return 128;
+    }
+    return parsed > 255u ? static_cast<uint8_t>(255) : static_cast<uint8_t>(parsed);
+}
+
+uint8_t Core::rotation() const {
+    const char* v = get("cfg.rotation");
+    uint32_t parsed = 0;
+    if (!parse_uint(v, parsed)) {
+        return 0;
+    }
+    switch (parsed) {
+        case 0:
+            return 0;
+        case 1:
+        case 90:
+            return 1;
+        case 2:
+        case 180:
+            return 2;
+        case 3:
+        case 270:
+            return 3;
+        default:
+            return 0;
+    }
+}
+
+const char* Core::face() const {
+    const char* v = get("cfg.face");
+    return v != nullptr ? v : "";
+}
+
+bool Core::consume_dirty() {
+    const bool was_dirty = dirty_;
+    dirty_ = false;
+    return was_dirty;
+}
+
+bool Core::consume_boot_requested() {
+    const bool was_requested = boot_requested_;
+    boot_requested_ = false;
+    return was_requested;
+}
+
+} // namespace suzu

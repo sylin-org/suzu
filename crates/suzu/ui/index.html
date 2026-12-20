@@ -1,157 +1,92 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>Suzu</title>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="icon" href="/app/suzu.png">
+  <link rel="stylesheet" href="/app/style.css">
 </head>
 <body>
-  <div class="app-shell">
-    <header class="lampband">
-      <div class="lamp" id="lamp">
-        <span class="lamp-halo" aria-hidden="true"></span>
-        <span class="lamp-core" aria-hidden="true"></span>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/app/suzu.png" alt="Suzu" width="32" height="32">
+      <strong>Suzu</strong>
+      <span id="host-name" class="host-pill">connecting…</span>
+    </div>
+    <div class="top-actions">
+      <button id="quiet-btn" class="ghost-btn" type="button">Quiet: Off</button>
+      <span id="conn-badge" class="badge">Connecting</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="card preview-card">
+      <div class="card-head">
+        <h2>Virtual Display</h2>
+        <select id="preview-mode" aria-label="Preview face">
+          <option value="slate">Slate (128×64 OLED)</option>
+          <option value="aurora">Aurora (240×135 TFT)</option>
+        </select>
       </div>
-
-      <div class="state">
-        <span class="state-word" id="state-word">Starting</span>
-        <span class="state-facts" id="state-facts"></span>
+      <div id="virtual-screen" class="virtual-screen mode-slate">
+        <div class="oled-spine" id="v-spine">SUZU</div>
+        <div class="oled-body" id="v-body">
+          <div class="idle-stars">· ✦ • ✧ ·</div>
+        </div>
       </div>
-
-      <nav class="tabs" aria-label="Suzu">
-        <button class="tab active" type="button" data-view="status" aria-current="page">Status</button>
-        <button class="tab" type="button" data-view="log">Log</button>
-        <button class="tab" type="button" data-view="media">Media</button>
-        <button class="tab" type="button" data-view="about">About</button>
-      </nav>
-
-      <button class="ghost-button" type="button" id="service" disabled>Start service</button>
-      <button class="wheel" type="button" id="wheel" data-intent="pause" disabled>
-        <svg viewBox="0 0 24 24" id="wheel-icon" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
-        <span id="wheel-label">Pause</span>
-      </button>
-    </header>
-
-    <main id="main-content" tabindex="-1">
-
-      <!-- Device status and maintenance actions. -->
-      <section class="view active" id="view-status" data-page="status" aria-label="Status">
-        <div class="view-pad">
-          <div class="page-heading">
-            <div>
-              <span class="kicker">Devices</span>
-              <h1>Connected devices</h1>
-              <p>Devices known to the Resident, their lifecycle state, and available maintenance actions.</p>
-            </div>
-            <span id="status-count" class="queue-meta"></span>
-          </div>
-          <div id="device-list" class="device-list" aria-live="polite"></div>
-        </div>
-      </section>
-
-      <!-- Resident event log. -->
-      <section class="view" id="view-log" data-page="log" aria-label="Log">
-        <div class="view-pad">
-          <div class="page-heading">
-            <div>
-              <span class="kicker">Event log</span>
-              <h1>Resident events</h1>
-              <p>Events published by the Resident, newest first. This log is held in memory and resets when the service restarts.</p>
-            </div>
-            <span id="log-count" class="queue-meta"></span>
-          </div>
-          <div id="log-stream" class="status-stream" aria-live="polite"></div>
-        </div>
-      </section>
-
-      <!-- Live device previews and recording controls. -->
-      <section class="view" id="view-media" data-page="media" aria-label="Media">
-        <div class="view-pad">
-          <div class="page-heading">
-            <div>
-              <span class="kicker">Device previews</span>
-              <h1>Live frames</h1>
-              <p>Live frames from connected displays. Recording uses the same frames shown in each preview.</p>
-            </div>
-          </div>
-          <p class="action-note" id="media-note" hidden></p>
-          <div id="media-grid" class="media-grid"></div>
-        </div>
-      </section>
-
-      <!-- Product information. -->
-      <section class="view" id="view-about" data-page="about" aria-label="About">
-        <div class="about">
-          <div class="tcg tcg-suzu" id="suzu-card" role="img" aria-label="Suzu device manager">
-            <span class="card-art">
-              <span class="mascot-halo" aria-hidden="true"></span>
-              <img class="mascot-echo px" src="suzu.png" alt="" aria-hidden="true" width="300" height="300">
-              <img class="px mascot" src="suzu.png" alt="Suzu mascot" width="200" height="200">
-            </span>
-            <span class="card-divider"></span>
-            <span class="card-disc"><span class="ver" id="card-version">0.1</span></span>
-            <span class="card-notch"></span>
-            <span class="card-pane">
-              <span class="card-title"><span class="name">suzu</span><span class="role">&middot; device manager</span></span>
-              <span class="card-body">
-                <span class="orbs">
-                  <span class="orb orb-faces" title="Faces"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3"></path><path d="M5 9a7 7 0 0 1 14 0c0 5-2.5 6-2.5 9h-9C7.5 15 5 14 5 9Z"></path><path d="M10 21h4"></path></svg></span>
-                  <span class="orb orb-trust" title="Trust"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.4-3 7.6-7 9-4-1.4-7-4.6-7-9V6z"></path><path d="M9.4 12l1.9 1.9L15 10"></path></svg></span>
-                </span>
-                <span class="card-rules">Manages status displays, device identity, firmware, faceplates, and maintenance operations.</span>
-              </span>
-              <span class="card-foot"><span class="flavor">Local device management</span></span>
-            </span>
-            <span class="holo" aria-hidden="true"></span>
-            <span class="holo2" aria-hidden="true"></span>
-          </div>
-
-          <div class="about-copy">
-            <h1>Suzu</h1>
-            <p class="about-lede">A local service for managing physical status displays, device identity, firmware, and maintenance.</p>
-
-            <dl class="about-facts" id="about-facts"></dl>
-
-            <p class="about-note">Suzu sends no telemetry or update checks. The information on this page comes from the local service.</p>
-
-            <div class="about-links" id="about-links"></div>
-          </div>
-        </div>
-      </section>
-
-    </main>
-  </div>
-
-  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-
-  <div class="dialog-backdrop" id="confirm-dialog" hidden>
-    <section class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
-      <span class="kicker">Confirm local change</span>
-      <h2 id="confirm-title">—</h2>
-      <p id="confirm-detail">—</p>
-      <div class="dialog-actions">
-        <button class="ghost-button" type="button" data-confirm="cancel">Cancel</button>
-        <button class="danger-button" type="button" data-confirm="proceed">Proceed</button>
-      </div>
+      <div id="overlay-bar" class="overlay-bar" hidden></div>
     </section>
-  </div>
 
-  <div class="dialog-backdrop" id="fp-dialog" hidden>
-    <section class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="fp-title">
-      <span class="kicker">Confirm local change</span>
-      <h2 id="fp-title">—</h2>
-      <p id="fp-detail">—</p>
-      <div id="fp-cards" class="fp-cards"></div>
-      <div class="dialog-actions">
-        <button class="ghost-button" type="button" data-fp="cancel">Cancel</button>
-        <button class="danger-button" type="button" data-fp="proceed">Proceed</button>
+    <section class="card metrics-card">
+      <div class="card-head">
+        <h2>Current Snapshot</h2>
+        <span class="muted">Live RAM state · no database</span>
       </div>
+      <div id="metrics-grid" class="metrics-grid"></div>
     </section>
-  </div>
 
-  <script src="store.js"></script>
-  <script src="feed.js"></script>
-  <script src="app.js"></script>
+    <section class="card cmd-card">
+      <div class="card-head">
+        <h2>Send Event / Command</h2>
+        <span class="muted">POST /api/v1/cmd</span>
+      </div>
+      <form id="evt-form" class="evt-form">
+        <select id="evt-level" aria-label="Event level">
+          <option value="info">info</option>
+          <option value="ok">ok</option>
+          <option value="warn" selected>warn</option>
+          <option value="error">error</option>
+        </select>
+        <input id="evt-key" placeholder="cpu.load" value="cpu.load" required>
+        <input id="evt-text" placeholder="96" value="96">
+        <button class="primary-btn" type="submit">Emit</button>
+      </form>
+      <form id="raw-form" class="raw-form">
+        <input id="raw-cmd" placeholder="Raw command: set docker.up 12">
+        <button class="ghost-btn" type="submit">Run</button>
+      </form>
+      <div id="cmd-reply" class="cmd-reply"></div>
+    </section>
+
+    <section class="card devices-card">
+      <div class="card-head">
+        <h2>Connected Devices &amp; Ports</h2>
+        <span class="muted">GET /api/v1/devices</span>
+      </div>
+      <div id="devices-list" class="list devices-list"></div>
+    </section>
+
+    <section class="card log-card">
+      <div class="card-head">
+        <h2>Recent Events</h2>
+        <span class="muted">Last 50 in memory</span>
+      </div>
+      <div id="event-log" class="log-list"></div>
+    </section>
+  </main>
+
+  <script src="/app/app.js"></script>
 </body>
 </html>

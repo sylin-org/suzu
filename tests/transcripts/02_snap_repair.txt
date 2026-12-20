@@ -1,0 +1,82 @@
+# 02_snap_repair.txt — Atomic snap..put..end, dropped-del repair, and 1s timeout
+
+expect dirty true
+tick 0 -> hi
+
+# snap..put..end commits atomically without mid-sync tearing
+rx 1000 snap
+expect state Monitor
+expect in_snap true
+expect dirty true
+
+rx 1010 put host.name box-02
+rx 1020 put sys.cpu 15
+rx 1030 put sys.mem 60
+
+expect host ""
+expect missing sys.cpu
+expect missing sys.mem
+expect count 0
+expect dirty false
+
+rx 1050 end
+expect in_snap false
+expect host box-02
+expect metric host.name box-02
+expect metric sys.cpu 15
+expect metric sys.mem 60
+expect count 3
+expect dirty true
+
+# Identical keepalive snap..end does not set dirty
+rx 2000 snap
+rx 2010 put host.name box-02
+rx 2020 put sys.cpu 15
+rx 2030 put sys.mem 60
+rx 2040 end
+expect count 3
+expect dirty false
+
+# Dropped del is repaired on next snap..end when omitted key disappears
+rx 3000 snap
+rx 3010 put host.name box-02
+rx 3020 put sys.cpu 22
+rx 3030 end
+expect metric sys.cpu 22
+expect missing sys.mem
+expect count 2
+expect dirty true
+
+# Abandoned snap without end times out after 1s without clobbering or blocking
+rx 4000 snap
+rx 4010 put sys.cpu 99
+expect in_snap true
+expect metric sys.cpu 22
+
+tick 4999
+expect in_snap true
+
+tick 5000
+expect in_snap false
+expect metric sys.cpu 22
+expect dirty false
+
+# Stray end after timeout does not wipe live entries
+rx 5010 end
+expect metric sys.cpu 22
+expect count 2
+expect dirty false
+
+# Subsequent direct put works cleanly
+rx 5100 put sys.cpu 33
+expect metric sys.cpu 33
+expect dirty true
+
+# del during open snap abandons staging immediately
+rx 6000 snap
+rx 6010 put sys.disk 80
+rx 6020 del sys.cpu
+expect in_snap false
+expect missing sys.cpu
+expect missing sys.disk
+expect dirty true

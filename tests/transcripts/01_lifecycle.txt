@@ -1,0 +1,80 @@
+# 01_lifecycle.txt — UnnamedIdle -> Monitor -> NamedIdle -> Monitor -> 30s silence
+
+expect state UnnamedIdle
+expect host ""
+expect count 0
+expect dirty true
+
+# UnnamedIdle emits hi on boot and every 2s
+tick 0 -> hi
+tick 1000
+tick 2000 -> hi
+tick 3999
+tick 4000 -> hi
+
+# Valid host lines enter Monitor and suppress hi
+rx 4500 put host.name nas-01
+expect state Monitor
+expect host nas-01
+expect metric host.name nas-01
+expect dirty true
+
+rx 4600 put sys.cpu 37
+expect metric sys.cpu 37
+expect dirty true
+
+tick 6000
+
+# Graceful bye clears metrics, retains host.name in RAM, resumes hi in NamedIdle
+rx 7000 bye
+expect state NamedIdle
+expect host nas-01
+expect missing sys.cpu
+expect missing host.name
+expect count 0
+expect dirty true
+
+tick 7000 -> hi
+tick 8000
+tick 9000 -> hi
+
+# Fresh put re-enters Monitor with retained host.name
+rx 9500 put sys.cpu 42
+expect state Monitor
+expect host nas-01
+expect metric sys.cpu 42
+expect dirty true
+
+# 30s host silence transitions to NamedIdle and resumes hi
+tick 39499
+expect state Monitor
+expect dirty false
+
+tick 39500 -> hi
+expect state NamedIdle
+expect host nas-01
+expect missing sys.cpu
+expect count 0
+expect dirty true
+
+tick 41500 -> hi
+
+# Silence without ever receiving host.name returns to UnnamedIdle
+reset 0
+expect dirty true
+tick 0 -> hi
+
+rx 1000 put sys.cpu 10
+expect state Monitor
+expect host ""
+expect metric sys.cpu 10
+expect dirty true
+
+tick 30999
+expect state Monitor
+
+tick 31000 -> hi
+expect state UnnamedIdle
+expect host ""
+expect missing sys.cpu
+expect dirty true

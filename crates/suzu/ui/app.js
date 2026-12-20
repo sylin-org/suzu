@@ -1,634 +1,415 @@
-//! Suzu Workbench client interface.
-//!
-//! ADR-0004 defines one store and views as pure functions from
-//! store slices to DOM. No event handler writes state into the page;
-//! a handler only sends a command and lets stream events
-//! re-render the interface. Nothing is polled or patched directly,
-//! nothing races a timer.
+(() => {
+  const hostNameEl = document.getElementById("host-name");
+  const connBadge = document.getElementById("conn-badge");
+  const quietBtn = document.getElementById("quiet-btn");
+  const previewMode = document.getElementById("preview-mode");
+  const virtualScreen = document.getElementById("virtual-screen");
+  const vSpine = document.getElementById("v-spine");
+  const vBody = document.getElementById("v-body");
+  const overlayBar = document.getElementById("overlay-bar");
+  const metricsGrid = document.getElementById("metrics-grid");
+  const devicesList = document.getElementById("devices-list");
+  const eventLog = document.getElementById("event-log");
+  const cmdReply = document.getElementById("cmd-reply");
 
-(async () => {
-  "use strict";
+  const history = new Map();
+  const deviceFeedback = new Map();
+  let lastState = null;
+  let lastInventory = null;
+  let rememberedHost = null;
+  let connected = false;
 
-  const Store = window.SuzuStore;
-  const el = {};
-  for (const id of [
-    "state-word", "state-facts", "wheel", "wheel-label", "wheel-icon",
-    "status-count", "device-list", "log-count", "log-stream",
-    "media-grid", "media-note", "about-facts", "about-links", "card-version", "service",
-    "toast", "confirm-dialog", "confirm-title", "confirm-detail",
-    "fp-dialog", "fp-title", "fp-detail", "fp-cards",
-  ]) {
-    el[id.replaceAll("-", "_")] = document.getElementById(id);
+  function esc(val) {
+    return String(val ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
-  const tauri = window.__TAURI__;
-  // Served by the Resident, the UI speaks to its own origin; inside the
-  // desktop shell, the shell makes the calls. One UI, two homes.
-  const IN_SHELL = !!tauri?.core?.invoke;
-  const API = IN_SHELL ? "http://127.0.0.1:7899" : "";
+  previewMode.addEventListener("change", () => {
+    virtualScreen.className = `virtual-screen mode-${previewMode.value}`;
+    renderVirtual();
+  });
 
-  let activeView = "status";
-  let serviceBusy = false; // declared UI state: a start/stop is in flight
-  let confirmResolve = null;
-
-  const escapeHtml = (s) => String(s).replace(/[&<>"']/g,
-    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
-
-  // The Rust shell communicates with the Resident; the webview never makes a
-  // cross-origin request, so CORS does not exist in this product.
-  // The shell command accepts the body as a string. Serialize JSON at
-  // this boundary so callers can pass plain objects.
-  async function call(method, path, body) {
-    const payload = body == null ? null
-      : typeof body === "string" ? body : JSON.stringify(body);
-    if (IN_SHELL) {
-      const r = await tauri.core.invoke("api", { method, path, body: payload });
-      return {
-        status: r.status,
-        ok: r.status > 0 && r.status < 400,
-        json() { try { return JSON.parse(r.body || "{}"); } catch { return {}; } },
-      };
+  async function sendCmd(lines) {
+    try {
+      const res = await fetch("/api/v1/cmd", {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: lines,
+      });
+      const text = (await res.text()).trim();
+      cmdReply.textContent = text || (res.ok ? "ok" : "error");
+    } catch (err) {
+      cmdReply.textContent = `err ${err.message}`;
     }
-    const r = await fetch(API + path, { method, body: payload });
-    return {
-      status: r.status,
-      ok: r.ok,
-      async json() { try { return await r.json(); } catch { return {}; } },
+  }
+
+  quietBtn.addEventListener("click", () => {
+    const next = lastState && lastState.quiet ? "off" : "on";
+    sendCmd(`quiet ${next}`);
+  });
+
+  document.getElementById("evt-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const level = document.getElementById("evt-level").value;
+    const key = document.getElementById("evt-key").value.trim();
+    const text = document.getElementById("evt-text").value.trim();
+    if (!key) return;
+    sendCmd(text ? `${level} ${key} ${text}` : `${level} ${key}`);
+  });
+
+  document.getElementById("raw-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const input = document.getElementById("raw-cmd");
+    if (!input.value.trim()) return;
+    sendCmd(input.value.trim());
+    input.value = "";
+  });
+
+  function pushSample(key, val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return;
+    let arr = history.get(key);
+    if (!arr) { arr = []; history.set(key, arr); }
+    arr.push(Math.max(0, Math.min(100, n)));
+    if (arr.length > 60) arr.shift();
+  }
+
+  function sparkSvg(values) {
+    if (!values || values.length < 2) return "";
+    const pts = values.map((v, i) => {
+      const x = (i / (values.length - 1)) * 100;
+      const y = 22 - (v / 100) * 20;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(" ");
+    return `<svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none"><polyline fill="none" stroke="#4ecdc4" stroke-width="1.6" points="${pts}"/></svg>`;
+  }
+
+  function renderVirtual() {
+    if (!connected || !lastState) {
+      vSpine.textContent = rememberedHost ? `${rememberedHost} · IDLE` : "SUZU";
+      vBody.innerHTML = `<div class="idle-stars">· ✦ • ✧ ·</div>`;
+      overlayBar.hidden = true;
+      return;
+    }
+    vSpine.textContent = lastState.host_name || "SUZU";
+    if (lastState.overlay) {
+      const ov = lastState.overlay;
+      vBody.innerHTML = `
+        <div class="v-row"><span>${ov.level.toUpperCase()}</span><span>${ov.key}</span></div>
+        <div class="v-row"><strong>${ov.text || ov.key}</strong></div>
+      `;
+      overlayBar.hidden = false;
+      overlayBar.className = `overlay-bar ${ov.level}`;
+      overlayBar.textContent = `[${ov.level.toUpperCase()}] ${ov.key} ${ov.text}`.trim();
+      return;
+    }
+    overlayBar.hidden = true;
+    const rows = ["sys.cpu", "sys.mem", "sys.disk", "sys.gpu"]
+      .filter((k) => lastState.metrics[k] !== undefined)
+      .slice(0, 3);
+    if (!rows.length) {
+      vBody.innerHTML = `<div class="idle-stars">· ✦ ·</div>`;
+      return;
+    }
+    vBody.innerHTML = rows.map((k) => {
+      const label = k.replace("sys.", "").toUpperCase();
+      return `<div class="v-row"><span>${label}</span><strong>${lastState.metrics[k]}%</strong></div>`;
+    }).join("");
+  }
+
+  function renderMetrics() {
+    if (!lastState) return;
+    const entries = Object.entries(lastState.metrics)
+      .filter(([k]) => !k.startsWith("cfg.") && k !== "host.name" && !k.startsWith("@"));
+    if (!entries.length) {
+      metricsGrid.innerHTML = `<div class="muted">No metrics yet</div>`;
+      return;
+    }
+    metricsGrid.innerHTML = entries.map(([k, v]) => {
+      const num = Number(v);
+      const isPct = k.startsWith("sys.") && Number.isFinite(num);
+      return `<div class="metric-box">
+        <div class="metric-label">${k}</div>
+        <div class="metric-val">${isPct ? `${v}%` : v}</div>
+        ${isPct ? `<div class="metric-bar"><div style="width:${Math.min(100, Math.max(0, num))}%"></div></div>${sparkSvg(history.get(k))}` : ""}
+      </div>`;
+    }).join("");
+  }
+
+  function deviceCfg(id, key, fallback) {
+    const val = lastState?.metrics?.[`@${id}/cfg.${key}`];
+    return val !== undefined ? val : fallback;
+  }
+
+  function renderFeedbackHtml(target) {
+    const fb = deviceFeedback.get(target);
+    if (!fb || !fb.text) return "";
+    const cls = fb.kind === "ok" ? "ok" : fb.kind === "err" ? "err" : "";
+    return `<div class="device-status ${cls}" data-status-for="${esc(target)}">${esc(fb.text)}</div>`;
+  }
+
+  function setDeviceFeedback(target, text, kind, busy) {
+    deviceFeedback.set(target, { text, kind, busy: Boolean(busy) });
+    if (lastInventory) {
+      // Update feedback line and flash button disabled state in-place if present to avoid
+      // interrupting an active slider drag or select menu.
+      const item = Array.from(devicesList.querySelectorAll(".device-item"))
+        .find((el) => el.dataset.target === target);
+      if (item) {
+        const flashBtn = item.querySelector('[data-action="flash-device"], [data-action="flash-port"]');
+        if (flashBtn) flashBtn.disabled = Boolean(busy);
+        let statusEl = item.querySelector(".device-status");
+        if (!statusEl) {
+          statusEl = document.createElement("div");
+          item.appendChild(statusEl);
+        }
+        statusEl.className = `device-status ${kind === "ok" ? "ok" : kind === "err" ? "err" : ""}`;
+        statusEl.textContent = text;
+        return;
+      }
+      renderDevices(lastInventory);
+    }
+  }
+
+  async function postDeviceConfig(id, patch, statusMsg) {
+    try {
+      const res = await fetch(`/api/v1/devices/${encodeURIComponent(id)}/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const text = (await res.text()).trim();
+      setDeviceFeedback(id, res.ok ? statusMsg : (text || "config failed"), res.ok ? "ok" : "err", false);
+    } catch (err) {
+      setDeviceFeedback(id, `err ${err.message}`, "err", false);
+    }
+  }
+
+  async function flashTarget(target, needsConfirm, matchingBoards) {
+    if (needsConfirm) {
+      const hint = matchingBoards ? ` (${matchingBoards})` : "";
+      const ok = window.confirm(
+        `Flash Suzu firmware onto ${target}${hint}?\n\nOnly proceed if this is a supported Suzu USB display.`
+      );
+      if (!ok) return;
+    }
+    setDeviceFeedback(target, "Flashing…", "pending", true);
+    try {
+      const res = await fetch(`/api/v1/devices/${encodeURIComponent(target)}/flash`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      const text = (await res.text()).trim();
+      setDeviceFeedback(
+        target,
+        text || (res.ok ? "Flashed" : "Flash failed"),
+        res.ok ? "ok" : "err",
+        false
+      );
+    } catch (err) {
+      setDeviceFeedback(target, `err ${err.message}`, "err", false);
+    }
+  }
+
+  function syncDeviceControlsFromState() {
+    if (!lastState) return;
+    devicesList.querySelectorAll(".device-item[data-device-id]").forEach((item) => {
+      const id = item.dataset.deviceId;
+      const rotSel = item.querySelector('[data-action="rotation"]');
+      if (rotSel && document.activeElement !== rotSel) {
+        const rot = String(deviceCfg(id, "rotation", "0"));
+        if (["0", "90", "180", "270"].includes(rot)) rotSel.value = rot;
+      }
+      const brightEl = item.querySelector('[data-action="brightness"]');
+      const brightVal = item.querySelector(".brightness-val");
+      if (brightEl && document.activeElement !== brightEl) {
+        const b = Math.min(100, Math.max(0, Number(deviceCfg(id, "brightness", "100")) || 0));
+        brightEl.value = String(b);
+        if (brightVal) brightVal.textContent = `${b}%`;
+      }
+      const quietToggle = item.querySelector('[data-action="quiet"]');
+      if (quietToggle) {
+        const q = deviceCfg(id, "quiet", "0") === "1";
+        quietToggle.dataset.quiet = q ? "1" : "0";
+        quietToggle.textContent = `Quiet: ${q ? "On" : "Off"}`;
+        quietToggle.classList.toggle("is-active", q);
+        quietToggle.setAttribute("aria-pressed", q ? "true" : "false");
+      }
+    });
+  }
+
+  function renderDevices(inv) {
+    lastInventory = inv;
+    const parts = [];
+    for (const d of inv.devices || []) {
+      const fb = deviceFeedback.get(d.id);
+      const isBusy = Boolean(fb && fb.busy);
+      if (d.kind === "serial") {
+        const rot = String(deviceCfg(d.id, "rotation", "0"));
+        const brightRaw = Number(deviceCfg(d.id, "brightness", "100"));
+        const bright = Number.isFinite(brightRaw) ? Math.min(100, Math.max(0, brightRaw)) : 100;
+        const quietOn = deviceCfg(d.id, "quiet", "0") === "1";
+        const updBadge = d.update_available
+          ? `<span class="badge update">Update ${esc(d.update_available)}</span>`
+          : "";
+        const flashCls = d.update_available ? "update-btn btn-sm" : "ghost-btn btn-sm";
+        const flashLabel = d.update_available ? "Update" : "Flash";
+        parts.push(`<div class="item device-item" data-target="${esc(d.id)}" data-device-id="${esc(d.id)}">
+          <div class="device-head">
+            <div class="device-meta">
+              <strong>${esc(d.id)}</strong>
+              <span class="muted">${esc(d.board)} · ${esc(d.fw_version)} · ${esc(d.endpoint)}</span>
+              ${updBadge}
+            </div>
+            <button class="ghost-btn btn-sm" type="button" data-action="identify" data-id="${esc(d.id)}">Identify</button>
+          </div>
+          <div class="device-controls">
+            <label class="ctrl-group">
+              <span>Rot</span>
+              <select aria-label="Rotation for ${esc(d.id)}" data-action="rotation" data-id="${esc(d.id)}">
+                <option value="0"${rot === "0" ? " selected" : ""}>0°</option>
+                <option value="90"${rot === "90" ? " selected" : ""}>90°</option>
+                <option value="180"${rot === "180" ? " selected" : ""}>180°</option>
+                <option value="270"${rot === "270" ? " selected" : ""}>270°</option>
+              </select>
+            </label>
+            <label class="ctrl-group">
+              <span>Bright</span>
+              <input type="range" min="0" max="100" step="1" value="${bright}" aria-label="Brightness for ${esc(d.id)}" data-action="brightness" data-id="${esc(d.id)}">
+              <span class="brightness-val">${bright}%</span>
+            </label>
+            <button class="ghost-btn btn-sm${quietOn ? " is-active" : ""}" type="button" data-action="quiet" data-id="${esc(d.id)}" data-quiet="${quietOn ? "1" : "0"}" aria-pressed="${quietOn ? "true" : "false"}">Quiet: ${quietOn ? "On" : "Off"}</button>
+            <button class="${flashCls}" type="button" data-action="flash-device" data-id="${esc(d.id)}"${isBusy ? " disabled" : ""}>${flashLabel}</button>
+          </div>
+          ${renderFeedbackHtml(d.id)}
+        </div>`);
+      } else {
+        parts.push(`<div class="item">
+          <div><strong>${esc(d.id)}</strong> <span class="muted">${esc(d.board)} · ${esc(d.kind)} · ${esc(d.fw_version)}</span></div>
+          <span class="muted">${esc(d.endpoint)}</span>
+        </div>`);
+      }
+    }
+    for (const p of inv.ports || []) {
+      const fb = deviceFeedback.get(p.port);
+      const isBusy = Boolean(fb && fb.busy);
+      const boards = (p.matching_boards || []).join(", ");
+      const meta = [p.vid_pid, p.detail || boards].filter(Boolean).join(" · ");
+      const statusCls = `status-${String(p.status || "ignored").toLowerCase()}`;
+      const flashBtn = p.status === "candidate"
+        ? `<button class="ghost-btn btn-sm" type="button" data-action="flash-port" data-port="${esc(p.port)}" data-boards="${esc(boards)}"${isBusy ? " disabled" : ""}>Flash</button>`
+        : "";
+      parts.push(`<div class="item device-item" data-target="${esc(p.port)}">
+        <div class="device-head">
+          <div class="device-meta">
+            <strong>${esc(p.port)}</strong>
+            <span class="badge ${esc(statusCls)}">${esc(p.status)}</span>
+            ${meta ? `<span class="muted">${esc(meta)}</span>` : ""}
+          </div>
+          ${flashBtn}
+        </div>
+        ${renderFeedbackHtml(p.port)}
+      </div>`);
+    }
+    devicesList.innerHTML = parts.length ? parts.join("") : `<div class="muted">No hardware devices connected</div>`;
+
+    devicesList.querySelectorAll('[data-action="identify"]').forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.id;
+        try {
+          const res = await fetch(`/api/v1/devices/${encodeURIComponent(id)}/identify`, { method: "POST" });
+          const text = (await res.text()).trim();
+          setDeviceFeedback(id, res.ok ? "Identify sent" : (text || "identify failed"), res.ok ? "ok" : "err", false);
+        } catch (err) {
+          setDeviceFeedback(id, `err ${err.message}`, "err", false);
+        }
+      });
+    });
+
+    devicesList.querySelectorAll('[data-action="rotation"]').forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const id = sel.dataset.id;
+        const rot = Number(sel.value);
+        postDeviceConfig(id, { rotation: rot }, `Rotation -> ${rot}°`);
+      });
+    });
+
+    devicesList.querySelectorAll('[data-action="brightness"]').forEach((range) => {
+      const label = range.parentElement.querySelector(".brightness-val");
+      range.addEventListener("input", () => {
+        if (label) label.textContent = `${range.value}%`;
+      });
+      range.addEventListener("change", () => {
+        const id = range.dataset.id;
+        const b = Number(range.value);
+        postDeviceConfig(id, { brightness: b }, `Brightness -> ${b}%`);
+      });
+    });
+
+    devicesList.querySelectorAll('[data-action="quiet"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.id;
+        const nextQuiet = btn.dataset.quiet !== "1";
+        postDeviceConfig(id, { quiet: nextQuiet }, `Quiet -> ${nextQuiet ? "On" : "Off"}`);
+      });
+    });
+
+    devicesList.querySelectorAll('[data-action="flash-device"]').forEach((btn) => {
+      btn.addEventListener("click", () => flashTarget(btn.dataset.id, false, ""));
+    });
+
+    devicesList.querySelectorAll('[data-action="flash-port"]').forEach((btn) => {
+      btn.addEventListener("click", () => flashTarget(btn.dataset.port, true, btn.dataset.boards || ""));
+    });
+  }
+
+  function renderLog(entries) {
+    if (!entries || !entries.length) {
+      eventLog.innerHTML = `<div class="muted">No recent events</div>`;
+      return;
+    }
+    eventLog.innerHTML = [...entries].reverse().map((e) =>
+      `<div class="log-row"><span class="lvl-${e.level}">${e.level.toUpperCase()}</span><span>${e.key}</span><span class="muted">${e.text}</span></div>`
+    ).join("");
+  }
+
+  function connect() {
+    const es = new EventSource("/api/v1/events?client=web");
+    es.addEventListener("state", (ev) => {
+      connected = true;
+      lastState = JSON.parse(ev.data);
+      if (lastState.host_name) rememberedHost = lastState.host_name;
+      hostNameEl.textContent = lastState.host_name;
+      connBadge.textContent = "Live";
+      connBadge.className = "badge live";
+      quietBtn.textContent = `Quiet: ${lastState.quiet ? "On" : "Off"}`;
+      for (const k of ["sys.cpu", "sys.mem", "sys.disk", "sys.gpu"]) {
+        if (lastState.metrics[k] !== undefined) pushSample(k, lastState.metrics[k]);
+      }
+      renderVirtual();
+      renderMetrics();
+      syncDeviceControlsFromState();
+    });
+    es.addEventListener("log", (ev) => renderLog(JSON.parse(ev.data)));
+    es.addEventListener("devices", (ev) => renderDevices(JSON.parse(ev.data)));
+    es.addEventListener("bye", () => {
+      connected = false;
+      connBadge.textContent = "Idle";
+      connBadge.className = "badge idle";
+      renderVirtual();
+    });
+    es.onerror = () => {
+      connected = false;
+      connBadge.textContent = "Idle";
+      connBadge.className = "badge idle";
+      renderVirtual();
     };
   }
-  async function getJSON(path) {
-    const r = await call("GET", path);
-    if (r.status !== 200) throw new Error(`${path}: ${r.status}`);
-    return r.json();
-  }
-  async function postOrToast(path, body) {
-    try {
-      const r = await call("POST", path, body);
-      const d = r.json();
-      if (!r.ok) toast(d.message ?? `${path} failed (${r.status})`);
-      return d;
-    } catch (e) {
-      toast(`the Resident did not respond: ${e.message ?? e}`);
-      return {};
-    }
-  }
-  function deviceAction(port, action, body = {}) {
-    const verb = action === "factory_reset" ? "factory-reset" : action;
-    return postOrToast(`/api/device/${port}/${verb}`, body);
-  }
 
-  function toast(text) {
-    el.toast.textContent = text;
-    el.toast.hidden = false;
-    clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => { el.toast.hidden = true; }, 4000);
-  }
-
-  function confirmChange(title, detail) {
-    return new Promise((resolve) => {
-      el.confirm_title.textContent = title;
-      el.confirm_detail.textContent = detail;
-      el.confirm_dialog.hidden = false;
-      confirmResolve = resolve;
-    });
-  }
-
-  // ── the faceplate chooser (ADR-0005) ─────────────────────────────
-  // One confirmation flow handles install, reinstall, and faceplate changes. When the class declares
-  // faceplates, the dialog shows them — captured previews where they
-  // exist, pictogram and words where they don't. When none are
-  // declared, it is exactly the plain confirm it always was.
-  const MOUNT_CAPTIONS = {
-    "usb-down": "display upright — connector at the bottom",
-    "usb-up": "display inverted — connector at the top",
-    "usb-left": "left-mounted — connector at the left",
-    "usb-right": "right-mounted — connector at the right",
-  };
-
-  // Render the connector edge from the mount declaration instead of
-  // maintaining separate art for each faceplate.
-  function mountPictogram(mount) {
-    const stub = {
-      "usb-down": '<rect x="26" y="27" width="12" height="3" rx="1"/>',
-      "usb-up": '<rect x="26" y="0" width="12" height="3" rx="1"/>',
-      "usb-left": '<rect x="0" y="13" width="3" height="12" rx="1"/>',
-      "usb-right": '<rect x="61" y="13" width="3" height="12" rx="1"/>',
-    }[mount] || "";
-    return '<svg width="52" height="25" viewBox="0 0 64 30" fill="currentColor" aria-hidden="true">'
-      + '<rect x="4" y="3" width="56" height="24" rx="4" fill="none" stroke="currentColor" stroke-width="1.5"/>'
-      + '<rect x="16" y="8" width="32" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1"/>'
-      + stub + "</svg>";
-  }
-
-  function faceplateCard(fp, selected) {
-    const img = fp.preview
-      ? `<img class="fp-preview" alt="" src="${API}${escapeHtml(fp.preview)}">`
-      : "";
-    return `<button type="button" class="fp-card${selected ? " selected" : ""}" data-fpid="${escapeHtml(fp.id)}">`
-      + `${img}<span class="fp-name">${escapeHtml(fp.name)}</span>`
-      + `<div class="fp-blurb">${escapeHtml(fp.blurb ?? "")}</div>`
-      + `<div class="fp-mount">${mountPictogram(fp.mount)}<span>${escapeHtml(MOUNT_CAPTIONS[fp.mount] ?? "")}</span></div>`
-      + "</button>";
-  }
-
-  async function fetchFaceplates(classId) {
-    if (!classId || Store.state.faceplates.has(classId)) return;
-    Store.state.faceplates.set(classId, []); // in-flight marker
-    try {
-      Store.putFaceplates(classId, await getJSON(`/api/faceplates/${encodeURIComponent(classId)}`));
-    } catch {
-      Store.putFaceplates(classId, []); // the words still work; retried on reconnect
-    }
-  }
-
-  let fpResolve = null;
-  let fpChoice = null;
-
-  function confirmFaceplateChange(classId, title, detail) {
-    const list = Store.state.faceplates.get(classId) ?? [];
-    if (list.length === 0) {
-      return confirmChange(title, detail).then((ok) => ({ ok, faceplate: null }));
-    }
-    el.fp_title.textContent = title;
-    el.fp_detail.textContent = detail;
-    el.fp_cards.innerHTML = list.map((fp, i) => faceplateCard(fp, i === 0)).join("");
-    fpChoice = list[0].id;
-    el.fp_dialog.hidden = false;
-    return new Promise((resolve) => {
-      fpResolve = (proceed) => resolve(proceed ? { ok: true, faceplate: fpChoice } : { ok: false, faceplate: null });
-    });
-  }
-
-  el.fp_cards.addEventListener("click", (event) => {
-    const card = event.target.closest(".fp-card");
-    if (!card) return;
-    fpChoice = card.dataset.fpid;
-    el.fp_cards.querySelectorAll(".fp-card").forEach((c) => c.classList.toggle("selected", c === card));
-  });
-
-  el.fp_dialog.addEventListener("click", (event) => {
-    const answer = event.target.dataset?.fp;
-    if (!answer) return;
-    el.fp_dialog.hidden = true;
-    fpResolve?.(answer === "proceed");
-    fpResolve = null;
-  });
-
-  // ── media subscription (ADR-0004 amendment) ──────────────────────
-  // Entering Media asserts the watch; leaving arms a 10-second
-  // delay. Returning within the delay keeps the subscription active.
-  // If a Resident restart clears the flag while Media is open, the
-  // client subscribes again.
-  const MEDIA_LINGER_MS = 10000;
-  let mediaLinger = null;
-
-  function watchMedia(on) {
-    call("POST", "/api/ui", { watch_media: on ? "on" : "off" }).catch(() => {});
-  }
-
-  function armMediaLinger() {
-    clearTimeout(mediaLinger);
-    mediaLinger = setTimeout(() => {
-      mediaLinger = null;
-      watchMedia(false);
-    }, MEDIA_LINGER_MS);
-  }
-
-  // ── navigation: client-only UI state ──────────────────────────────
-  function setView(name) {
-    activeView = name;
-    if (name === "media") {
-      clearTimeout(mediaLinger);
-      mediaLinger = null;
-      watchMedia(true);
-    } else if (Store.state.mediaWatched) {
-      armMediaLinger();
-    }
-    document.querySelectorAll(".tab").forEach((t) => {
-      const on = t.dataset.view === name;
-      t.classList.toggle("active", on);
-      if (on) t.setAttribute("aria-current", "page");
-      else t.removeAttribute("aria-current");
-    });
-    document.querySelectorAll(".view").forEach((v) =>
-      v.classList.toggle("active", v.dataset.page === name));
-    renderView();
-  }
-  document.querySelectorAll(".tab").forEach((tab) => {
-    tab.addEventListener("click", () => setView(tab.dataset.view));
-  });
-
-  // ── header: stream health and pause state ─────────────────────────
-  function renderChrome() {
-    const { stream, service, devices } = Store.state;
-    const connected = stream === "connected";
-    document.body.classList.toggle("runtime-paused", connected && service.paused);
-    el.state_word.textContent = !connected
-      ? (stream === "connecting" ? "Starting" : "Stopped")
-      : service.paused ? "Paused" : "Running";
-    el.state_facts.innerHTML = connected
-      ? `<b>${devices.size}</b> connected ${plural(devices.size, "device")}`
-      : "the Resident is not running";
-    el.service.textContent = connected ? "Stop service" : "Start service";
-    el.service.disabled = serviceBusy;
-    renderWheel();
-  }
-
-  function renderWheel() {
-    const paused = Store.state.service.paused;
-    el.wheel.disabled = Store.state.stream !== "connected";
-    el.wheel.dataset.intent = paused ? "resume" : "pause";
-    el.wheel_label.textContent = paused ? "Resume" : "Pause";
-    el.wheel_icon.innerHTML = paused
-      ? '<path d="M8 5v14l11-7z"/>'
-      : '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>';
-  }
-
-  el.wheel.addEventListener("click", () => {
-    const verb = Store.state.service.paused ? "resume" : "pause";
-    postOrToast("/api/control", { verb });
-    // The paused event updates the button through the store.
-  });
-
-  if (!IN_SHELL) el.service.hidden = true; // no shell to start — the browser IS the guest
-
-  el.service.addEventListener("click", async () => {
-    if (serviceBusy) return;
-    serviceBusy = true;
-    renderChrome();
-    const connected = Store.state.stream === "connected";
-    try {
-      if (connected) {
-        const res = await tauri.core.invoke("stop_resident");
-        if (!res.stopped) toast(`the Resident is still running: ${res.reason}`);
-      } else {
-        const msg = await tauri.core.invoke("start_resident");
-        toast(msg);
-      }
-    } catch (e) {
-      toast(String(e));
-    }
-    serviceBusy = false;
-    renderChrome();
-  });
-
-  // ── device status ─────────────────────────────────────────────────
-  function sortedDevices() {
-    return [...Store.state.devices.values()].sort((a, b) => a.port.localeCompare(b.port));
-  }
-
-  function deviceCard(row) {
-    const rosterEntry = Store.state.roster.get(row.device_id ?? "");
-    // Display the lifecycle reported by the Resident and only the
-    // actions explicitly offered for that state. A running maintenance
-    // procedure temporarily displays INSTALLING.
-    const maintenance = rosterEntry?.maintenance;
-    const maintenanceRunning = maintenance?.state === "running";
-    const lc = maintenanceRunning ? "installing" : (row.lifecycle ?? "new");
-    const pill = maintenanceRunning
-      ? "INSTALLING"
-      : { live: "LIVE", new: "NEW", paused: "PAUSED" }[lc] ?? escapeHtml(lc.toUpperCase());
-    const pillTone = maintenanceRunning ? "warn" : ({ live: "good", new: "warn", paused: "info" }[lc] ?? "info");
-    const lock = maintenanceRunning ? "disabled" : "";
-    const currentStep = [...(maintenance?.steps ?? [])].pop();
-    const maintenanceLine = maintenanceRunning
-      ? `<div class="device-maintenance">installing \u2014 step ${currentStep ? `${currentStep.index} of ${currentStep.total}: ${escapeHtml(currentStep.name)}` : "starting\u2026"}</div>`
-      : maintenance?.state === "failed"
-        ? `<div class="device-maintenance">the last ${escapeHtml(maintenance?.kind ?? "maintenance procedure")} failed \u2014 see the log, or try again</div>`
-        : "";
-
-    let line = "";
-    if (lc === "live") {
-      line = row.last_data_s != null
-        ? `on the stream \u00b7 last data ${row.last_data_s}s ago`
-        : "on the stream";
-    } else if (lc === "paused") {
-      line = "paused - not receiving updates";
-    } else if (!row.proto) {
-      line = `not installed - not on the stream`;
-    } else {
-      line = "installed - joining the stream\u2026";
-    }
-
-    // If the installed faceplate is older than the declaration, show
-    // the admission failure and offer an update.
-    const versionStep = rosterEntry?.admission?.steps?.find((s) => s.name === "faceplate-version");
-    const stale = lc === "new" && versionStep && !versionStep.ok;
-    if (stale) line = escapeHtml(versionStep.detail);
-
-    // The aggregate publishes its legal verbs. This view chooses labels
-    // and order; lifecycle rules remain in the Resident.
-    const allows = (action) => (row.actions ?? []).includes(action);
-    const tools = [
-      allows("pause") ? `<button class="ghost-button" data-action="pause" ${lock}>Pause</button>` : "",
-      allows("resume") ? `<button class="ghost-button" data-action="resume" ${lock}>Resume</button>` : "",
-      allows("identify") ? `<button class="ghost-button" data-action="identify" ${lock}>Identify</button>` : "",
-      allows("update") && lc === "new"
-        ? `<button class="ghost-button" data-action="update" ${lock}>Update Faceplate</button>`
-        : allows("update")
-          ? `<button class="ghost-button" data-action="faceplate" ${lock}>Faceplate…</button>` : "",
-      allows("install")
-        ? `<button class="ghost-button" data-action="install" ${lock}>${lc === "new" ? "Install Firmware" : "Reinstall Firmware"}</button>` : "",
-      allows("factory_reset") ? `<button class="danger-button" data-action="factory" ${lock}>Factory Reset</button>` : "",
-    ].join("");
-
-    // Class photos come straight from the resident (img display is
-    // not CORS-gated): one URL per class, remembered; a class with no
-    // declared image stores null and shows no broken frame.
-    let photoUrl = row.class ? Store.state.photos.get(row.class) : undefined;
-    if (row.class && photoUrl === undefined) {
-      photoUrl = `${API}/api/device-image/${encodeURIComponent(row.class)}`;
-      Store.putPhoto(row.class, photoUrl);
-    }
-    const photo = photoUrl
-      ? `<img class="device-photo" alt="" data-class="${escapeHtml(row.class)}" src="${escapeHtml(photoUrl)}">`
-      : "";
-
-    return `
-      <article class="device-card" data-port="${escapeHtml(row.port)}">
-        ${photo}
-        <div class="device-body">
-        <div class="device-head">
-          <span class="chip ${row.streaming ? "on" : ""}"><span class="dot"></span>${escapeHtml(row.port)}</span>
-          <span class="device-class">${escapeHtml(row.class ?? "unknown device")}</span>
-          <span class="pill ${pillTone}">${pill}</span>
-        </div>
-        <div class="device-facts mono">${escapeHtml(row.family ?? "?")}/${escapeHtml(row.variant ?? "?")} v${escapeHtml(row.version ?? "?")}</div>
-        <div class="device-admission">${line}</div>
-        ${maintenanceLine}
-        <div class="device-actions">${tools}</div>
-        </div>
-      </article>`;
-  }
-
-  function renderStatus() {
-    const devices = sortedDevices();
-    const { stream } = Store.state;
-    el.status_count.textContent = plural(devices.length, "device");
-    el.device_list.innerHTML = devices.map(deviceCard).join("")
-      || (stream === "connecting"
-        ? '<div class="empty">Waiting for the Resident\u2026</div>'
-        : stream !== "connected"
-          ? '<div class="empty">The Resident is not running \u2014 start the service above.</div>'
-          : '<div class="empty">No devices connected. Use a data-capable USB cable.</div>');
-    // Cache failed class photos as null to avoid repeatedly loading a missing image.
-    el.device_list.querySelectorAll("img.device-photo").forEach((img) => {
-      img.onerror = () => Store.putPhoto(img.dataset.class, null);
-    });
-  }
-
-  el.device_list.addEventListener("click", async (event) => {
-    const button = event.target.closest("button[data-action]");
-    if (!button || button.disabled) return;
-    const card = button.closest(".device-card");
-    const port = card?.dataset.port;
-    if (!port) return;
-    const action = button.dataset.action;
-
-    if (action === "pause" || action === "resume") {
-      button.disabled = true;
-      await deviceAction(port, action);
-    } else if (action === "install") {
-      const row = Store.state.devices.get(port);
-      await fetchFaceplates(row?.class);
-      const c = await confirmFaceplateChange(
-        row?.class,
-        `Install firmware on ${port}?`,
-        "The device files are restored to the packaged state while preserving its identity. The device then restarts and runs admission tests. If CircuitPython is not installed, follow the BOOTSEL instructions shown in the Log.",
-      );
-      if (!c.ok) return;
-      const body = {};
-      if (c.faceplate) body.faceplate = c.faceplate;
-      const d = await deviceAction(port, "install", body);
-      if (d.message) toast(d.message);
-    } else if (action === "identify") {
-      button.disabled = true;
-      // the utterance is the request: identify device COM24
-      try {
-        const d = await deviceAction(port, "identify");
-        if (d.message) toast(d.message);
-      } finally {
-        // Identify does not change device state, so restore the button here.
-        button.disabled = false;
-      }
-    } else if (action === "update") {
-      button.disabled = true;
-      // Update the faceplate files on the existing MicroPython installation.
-      const d = await deviceAction(port, "update");
-      if (d.message) toast(d.message);
-    } else if (action === "faceplate") {
-      const row = Store.state.devices.get(port);
-      await fetchFaceplates(row?.class);
-      const c = await confirmFaceplateChange(
-        row?.class,
-        `Change the faceplate on ${port}?`,
-        "The faceplate files are rewritten in place, then the device restarts and runs admission tests. No bootloader step is required.",
-      );
-      if (!c.ok) return;
-      const body = {};
-      if (c.faceplate) body.faceplate = c.faceplate;
-      const d = await deviceAction(port, "update", body);
-      if (d.message) toast(d.message);
-    } else if (action === "factory") {
-      const ok = await confirmChange(
-        `Factory reset ${port}?`,
-        "The flash is erased and firmware is restored from packaged artifacts. Device identity is backed up first, restored afterward, and verified by admission tests.",
-      );
-      if (ok) {
-        button.disabled = true;
-        await deviceAction(port, "factory_reset");
-        toast(`${port}: factory reset started; follow the Log for progress`);
-      }
-    }
-  });
-
-  // ── log: the journal, newest first ───────────────────────────────
-  // Derive log severity from maintenance and admission result markers.
-  const toneOf = (l) =>
-    l.text.includes("!!") || l.text.includes("\u2717") ? "bad"
-      : l.text.includes("PASSED") ? "good" : "";
-
-  function renderLog() {
-    const lines = Store.journalLines();
-    el.log_count.textContent = plural(lines.length, "line");
-    el.log_stream.innerHTML = lines.map((l) => {
-      const tone = toneOf(l);
-      return `<div class="stream-row"${tone ? ` data-tone="${tone}"` : ""}>`
-        + `<span class="row-when">${escapeHtml(l.ts.slice(11))}</span>`
-        + `<span class="row-domain">${escapeHtml(l.domain)}</span>`
-        + `<span class="line">${escapeHtml(l.text)}</span></div>`;
-    }).join("")
-      || '<div class="empty">No events recorded.</div>';
-  }
-
-  // ── media: frames read from the store, never commanded ───────────
-  function renderMedia() {
-    // Show previews only for devices currently streaming frames.
-    const devices = sortedDevices().filter((row) => row.streaming);
-    const { stream, service } = Store.state;
-    el.media_grid.innerHTML = devices.map(mediaPane).join("")
-      || (stream !== "connected"
-        ? '<div class="empty">The Resident is not running \u2014 start the service above.</div>'
-        : service.paused
-          ? '<div class="empty">The stream is paused \u2014 resume it to view device updates.</div>'
-          : '<div class="empty">No faces to watch.</div>');
-    const recording = [...Store.state.jobs.values()]
-      .filter((j) => j.kind === "record" && j.state === "recording");
-    el.media_note.hidden = recording.length === 0;
-    if (recording.length) {
-      el.media_note.textContent =
-        `Recording ${recording.map((j) => `${j.target}: ${j.index}/${j.total} frames`).join(", ")}`
-        + " \u2014 the panes show the frames the GIF is taking.";
-    }
-  }
-
-  function mediaPane(row) {
-    const frame = Store.state.frames.get(row.port);
-    const recording = [...Store.state.jobs.values()].some((j) =>
-      j.kind === "record" && j.state === "recording" && j.target === row.port);
-    const img = frame
-      ? `<img class="media-frame" alt="live frame from ${escapeHtml(row.port)}" src="${escapeHtml(frame.png)}">`
-      : '<span class="media-frame" aria-hidden="true"></span>';
-    const age = frame
-      ? `frame ${new Date(frame.at).toLocaleTimeString()}`
-      : row.streaming
-        ? "waiting for the first frame\u2026"
-        : "the device is not streaming";
-    return `
-      <article class="media-pane" data-port="${escapeHtml(row.port)}">
-        <div class="device-head">
-          <span class="chip ${row.streaming ? "on" : ""}"><span class="dot"></span>${escapeHtml(row.port)}</span>
-          <span class="media-age">${escapeHtml(age)}</span>
-        </div>
-        ${img}
-        <div class="device-actions">
-          <button class="ghost-button" data-maction="shot">Screenshot</button>
-          <button class="ghost-button" data-maction="record"${recording ? " disabled" : ""}>Record 4s</button>
-        </div>
-      </article>`;
-  }
-
-  el.media_grid.addEventListener("click", async (event) => {
-    const button = event.target.closest("button[data-maction]");
-    if (!button) return;
-    const port = button.closest(".media-pane")?.dataset.port;
-    if (!port) return;
-    if (button.dataset.maction === "shot") {
-      const d = await postOrToast(`/api/capture/${port}/save`, {});
-      if (d.saved) toast(d.message);
-    } else {
-      const d = await postOrToast(`/api/record/${port}`, { secs: 4, fps: 3 });
-      if (d.message) toast(d.message);
-    }
-  });
-
-  // ── product information ───────────────────────────────────────────
-  function renderAbout() {
-    const { service, devices } = Store.state;
-    const connected = Store.state.stream === "connected";
-    el.card_version.textContent = (service.version ?? "0.1").split(".").slice(0, 2).join(".");
-    const facts = [
-      ["Version", connected ? (service.version ?? "unknown") : "\u2014"],
-      ["Faces", connected ? `${devices.size} connected` : "\u2014"],
-      ["Resident", connected ? (service.paused ? "paused" : "running") : "offline"],
-      ["License", "MIT"],
-    ];
-    el.about_facts.innerHTML = facts
-      .map(([t, v]) => `<dt>${escapeHtml(t)}</dt><dd>${escapeHtml(v)}</dd>`).join("");
-    renderLinks();
-  }
-
-  function renderLinks() {
-    const groups = Store.state.links;
-    if (!groups) return;
-    const byGroup = new Map();
-    for (const g of groups) {
-      if (!byGroup.has(g.group)) byGroup.set(g.group, []);
-      byGroup.get(g.group).push(g);
-    }
-    el.about_links.innerHTML = [...byGroup.entries()].map(([group, items]) =>
-      `<section class="about-group"><h2>${escapeHtml(group)}</h2><div>${
-        items.map((g) =>
-          `<button class="about-link" type="button" data-url="${escapeHtml(g.url)}">`
-          + `<span class="about-link-title">${escapeHtml(g.title)}</span>`
-          + `<span class="about-link-blurb">${escapeHtml(g.blurb)}</span></button>`).join("")
-      }</div></section>`).join("");
-  }
-
-  async function fetchLinks() {
-    try {
-      Store.putLinks(await getJSON("/api/destinations"));
-    } catch { /* Keep the static product information when the Resident is unavailable. */ }
-  }
-
-  el.about_links.addEventListener("click", (event) => {
-    const button = event.target.closest("button.about-link");
-    if (!button) return;
-    if (IN_SHELL) {
-      tauri.core.invoke("open_destination", { url: button.dataset.url })
-        .catch((e) => toast(`refused: ${e}`));
-    } else {
-      window.open(button.dataset.url, "_blank", "noopener");
-    }
-  });
-
-  // ── confirm dialog ───────────────────────────────────────────────
-  el.confirm_dialog.addEventListener("click", (event) => {
-    const answer = event.target.dataset?.confirm;
-    if (!answer) return;
-    el.confirm_dialog.hidden = true;
-    confirmResolve?.(answer === "proceed");
-    confirmResolve = null;
-  });
-
-  // ── the store → the views ────────────────────────────────────────
-  const SLICE_ROUTES = {
-    status: ["devices", "roster", "jobs", "photos", "stream", "service"],
-    log: ["journal"],
-    media: ["frames", "jobs", "devices", "stream", "service"],
-    about: ["service", "devices", "links", "stream"],
-  };
-
-  function renderView() {
-    if (activeView === "status") renderStatus();
-    else if (activeView === "log") renderLog();
-    else if (activeView === "media") renderMedia();
-    else if (activeView === "about") renderAbout();
-  }
-
-  Store.subscribe((slices) => {
-    renderChrome();
-    // Retry resources that require a running Resident after reconnecting.
-    if (slices.includes("stream") && Store.state.stream === "connected") {
-      Store.retryPhotos();
-      if (!Store.state.links) fetchLinks();
-      Store.resetFaceplates(); // Reload declarations after reconnecting.
-    }
-    // A fresh snapshot that says unwatched while Media is open means
-    // the flag was reset under us (resident restart) — assert again.
-    if (slices.includes("media") && activeView === "media" && !Store.state.mediaWatched) {
-      watchMedia(true);
-    }
-    const routes = SLICE_ROUTES[activeView] ?? [];
-    if (slices.some((s) => routes.includes(s))) renderView();
-  });
-
-  // ── initial render ────────────────────────────────────────────────
-  setView("status");
-  fetchLinks();
-
-  // When hidden to the tray, release the media subscription after the delay.
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      if (activeView === "media" && Store.state.mediaWatched) armMediaLinger();
-    } else if (activeView === "media") {
-      clearTimeout(mediaLinger);
-      mediaLinger = null;
-      watchMedia(true);
-    }
-  });
-
-  // Notify the shell that the initial UI is ready.
-  tauri?.core?.invoke("ready")?.catch?.(() => {});
+  connect();
 })();

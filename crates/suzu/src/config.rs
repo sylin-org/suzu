@@ -1,0 +1,186 @@
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:7899";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub listen: String,
+    pub host_name: Option<String>,
+    pub overlay_secs: u64,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    pub ignored_ports: Vec<String>,
+    pub ttl_secs: BTreeMap<String, u64>,
+    pub keys: BTreeMap<String, String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut ttl_secs = BTreeMap::new();
+        ttl_secs.insert("sys.".into(), 10);
+        ttl_secs.insert("*".into(), 3600);
+        Self {
+            listen: DEFAULT_LISTEN.into(),
+            host_name: None,
+            overlay_secs: 6,
+            auto_update: true,
+            ignored_ports: Vec::new(),
+            ttl_secs,
+            keys: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Config {
+    pub fn load(path: Option<&Path>) -> Result<(Self, Option<PathBuf>)> {
+        let Some(path) = path else {
+            return Ok((Self::default(), None));
+        };
+        if !path.exists() {
+            return Ok((Self::default(), Some(path.to_path_buf())));
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        let cfg: Self =
+            toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
+        Ok((cfg, Some(path.to_path_buf())))
+    }
+
+    pub fn listen_addr(&self) -> Result<SocketAddr> {
+        let addr: SocketAddr = self
+            .listen
+            .parse()
+            .with_context(|| format!("invalid listen address '{}'", self.listen))?;
+        if !addr.ip().is_loopback() {
+            anyhow::bail!(
+                "suzu is loopback-only by design; '{}' is not a loopback address",
+                addr
+            );
+        }
+        Ok(addr)
+    }
+
+    pub fn resolved_host_name(&self) -> String {
+        if let Some(name) = &self.host_name {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        detect_hostname()
+    }
+
+    pub fn overlay_duration(&self) -> Duration {
+        Duration::from_secs(self.overlay_secs.clamp(1, 60))
+    }
+
+    pub fn ttl_for_key(&self, key: &str) -> Option<Duration> {
+        let bare = key
+            .strip_prefix('@')
+            .and_then(|rest| rest.split_once('/').map(|(_, k)| k))
+            .unwrap_or(key);
+        if bare == "host.name" || bare.starts_with("cfg.") {
+            return None;
+        }
+        let best = self
+            .ttl_secs
+            .iter()
+            .filter(|(prefix, _)| *prefix != "*" && bare.starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, secs)| *secs)
+            .or_else(|| self.ttl_secs.get("*").copied())
+            .unwrap_or(3600);
+        Some(Duration::from_secs(best.clamp(1, 86_400)))
+    }
+
+    /// Atomic write-then-rename so a crash never corrupts suzu.toml.
+    pub fn save_atomic(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = toml::to_string_pretty(self).context("serializing config")?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, body)
+            .with_context(|| format!("writing temp config {}", tmp.display()))?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("renaming temp config to {}", path.display()))?;
+        Ok(())
+    }
+}
+
+fn detect_hostname() -> String {
+    sysinfo::System::host_name()
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "suzu-host".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_loopback_listen_address() {
+        let cfg = Config {
+            listen: "0.0.0.0:7899".into(),
+            ..Default::default()
+        };
+        assert!(cfg.listen_addr().is_err());
+    }
+
+    #[test]
+    fn longest_prefix_ttl_and_permanent_cfg() {
+        let cfg = Config::default();
+        assert_eq!(cfg.ttl_for_key("sys.cpu"), Some(Duration::from_secs(10)));
+        assert_eq!(
+            cfg.ttl_for_key("docker.up"),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(cfg.ttl_for_key("cfg.quiet"), None);
+        assert_eq!(cfg.ttl_for_key("@esp8266-a1/cfg.rotation"), None);
+        assert_eq!(cfg.ttl_for_key("host.name"), None);
+    }
+
+    #[test]
+    fn atomic_save_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suzu.toml");
+        let mut cfg = Config::default();
+        cfg.keys
+            .insert("@esp8266-1/cfg.rotation".into(), "90".into());
+        cfg.save_atomic(&path).unwrap();
+        let (loaded, _) = Config::load(Some(&path)).unwrap();
+        assert!(loaded.auto_update);
+        assert_eq!(
+            loaded
+                .keys
+                .get("@esp8266-1/cfg.rotation")
+                .map(String::as_str),
+            Some("90")
+        );
+    }
+
+    #[test]
+    fn auto_update_defaults_true_and_parses_false() {
+        let minimal: Config = toml::from_str("").unwrap();
+        assert!(minimal.auto_update);
+
+        let disabled: Config = toml::from_str("auto_update = false\n").unwrap();
+        assert!(!disabled.auto_update);
+    }
+}

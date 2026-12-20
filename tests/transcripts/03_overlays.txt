@@ -1,0 +1,61 @@
+# 03_overlays.txt — Timed severity-preempting overlays (6s) and identify banner (3s)
+
+expect dirty true
+
+rx 1000 put host.name srv-03
+expect dirty true
+
+# Activate warn overlay
+rx 1100 evt warn cpu.load 96
+expect overlay warn cpu.load 96
+expect dirty true
+
+# Lower severity (info, ok) cannot clobber active warn
+rx 2000 evt info disk.ok nominal
+expect overlay warn cpu.load 96
+expect dirty false
+
+rx 2500 evt ok net.up eth0 ready
+expect overlay warn cpu.load 96
+expect dirty false
+
+# Higher severity (error) preempts warn
+rx 3000 evt error pool.fail degraded
+expect overlay error pool.fail degraded
+expect dirty true
+
+# Equal severity (error) preempts and restarts 6s expiry window
+rx 5000 evt error disk.io read error
+expect overlay error disk.io read error
+expect dirty true
+
+tick 10999
+expect overlay error disk.io read error
+expect dirty false
+
+# Expires cleanly after 6s (5000 + 6000 = 11000)
+tick 11000
+expect overlay none
+expect dirty true
+
+# Once expired, info level is accepted again (with optional text omitted)
+rx 11500 evt info backup.done
+expect overlay info backup.done
+expect dirty true
+
+tick 17500
+expect overlay none
+expect dirty true
+
+# Identify banner lasts 3s
+rx 20000 id
+expect identifying true
+expect dirty true
+
+tick 22999
+expect identifying true
+expect dirty false
+
+tick 23000
+expect identifying false
+expect dirty true

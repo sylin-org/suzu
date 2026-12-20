@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+
+name="suzu"
+description="Suzu Presence Display Service"
+command="${SUZU_BIN:-/usr/local/bin/suzu}"
+command_args="serve --config ${SUZU_CONFIG:-/etc/suzu/suzu.toml}"
+command_user="${SUZU_USER:-suzu}:${SUZU_GROUP:-suzu-hw}"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+stopsig="SIGINT"
+retry="SIGINT/10/SIGTERM/5"
+output_log="/var/log/suzu/serve.log"
+error_log="/var/log/suzu/serve.err.log"
+umask 0077
+
+depend() {
+	after localmount udev-settle
+}
+
+start_pre() {
+	checkpath --directory --owner "${command_user}" --mode 0750 /var/log/suzu
+}

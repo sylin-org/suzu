@@ -1,32 +1,11 @@
-.gitignore
-alert-test.txt
-latch-test.txt
-latch2.txt
-panels.txt
-say-test.txt
-shot-*.png
-ear-debug.log
-target/
+/target
+/harvest
 __pycache__/
+firmware/.pio/
+*.log
+
+# Local directories preserved outside git
 backups/
-workbench.log
-serve.log
-serve.err.log
-aurora-*.png
-idle.png
-warm.png
-shot14.png
-spectral-*.png
-glass-fix.png
-right-now.png
-*-zoom.png
-strip-zoom.png
-
-# ZCode client session state
-.zcode/
-
-# Local-only testbed access (disposable credentials, ADR-0008 test platforms)
+captures/
 .ignore/
-
-# npm shim downloads
-packaging/npm/vendor/
+.zcode/

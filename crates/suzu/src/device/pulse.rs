@@ -1,0 +1,611 @@
+//! `suzu pulse` — full-screen responsive console presence device.
+//!
+//! Connects strictly to `/api/v1/events?client=pulse` over loopback HTTP/SSE
+//! and maintains its own tiny 60-sample in-memory ring buffer for sparklines.
+//! Keeps `device` decoupled from `snapshot` and `ingest`.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{self, Event as KeyEvent, KeyCode, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline, Wrap};
+use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+const HISTORY_CAP: usize = 60;
+
+#[derive(Debug, Clone, Deserialize)]
+struct PulseOverlay {
+    level: String,
+    key: String,
+    text: String,
+    #[serde(default)]
+    remaining_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PulseState {
+    host_name: String,
+    #[serde(default)]
+    quiet: bool,
+    #[serde(default)]
+    metrics: BTreeMap<String, String>,
+    overlay: Option<PulseOverlay>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PulseLogEntry {
+    level: String,
+    key: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PulseDevice {
+    #[allow(dead_code)]
+    id: String,
+    #[allow(dead_code)]
+    board: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PulseInventory {
+    #[serde(default)]
+    devices: Vec<PulseDevice>,
+}
+
+enum SseMsg {
+    State(PulseState),
+    Log(Vec<PulseLogEntry>),
+    Devices(PulseInventory),
+    Bye,
+    Disconnected,
+}
+
+struct PulseModel {
+    connected: bool,
+    host_name: Option<String>,
+    quiet: bool,
+    metrics: BTreeMap<String, String>,
+    history: BTreeMap<String, VecDeque<u64>>,
+    overlay: Option<(PulseOverlay, Instant)>,
+    log: Vec<PulseLogEntry>,
+    devices: Vec<PulseDevice>,
+    started: Instant,
+}
+
+impl PulseModel {
+    fn new() -> Self {
+        Self {
+            connected: false,
+            host_name: None,
+            quiet: false,
+            metrics: BTreeMap::new(),
+            history: BTreeMap::new(),
+            overlay: None,
+            log: Vec::new(),
+            devices: Vec::new(),
+            started: Instant::now(),
+        }
+    }
+
+    fn apply(&mut self, msg: SseMsg) {
+        match msg {
+            SseMsg::State(s) => {
+                self.connected = true;
+                if !s.host_name.is_empty() {
+                    self.host_name = Some(s.host_name);
+                }
+                self.quiet = s.quiet;
+                for key in ["sys.cpu", "sys.mem", "sys.disk", "sys.gpu"] {
+                    if let Some(val) = s.metrics.get(key)
+                        && let Ok(n) = val.trim().parse::<u64>()
+                    {
+                        let ring = self
+                            .history
+                            .entry(key.to_string())
+                            .or_insert_with(|| VecDeque::with_capacity(HISTORY_CAP));
+                        if ring.len() >= HISTORY_CAP {
+                            ring.pop_front();
+                        }
+                        ring.push_back(n.min(100));
+                    }
+                }
+                self.metrics = s.metrics;
+                self.overlay = s.overlay.map(|ov| {
+                    let deadline = Instant::now() + Duration::from_millis(ov.remaining_ms.max(500));
+                    (ov, deadline)
+                });
+            }
+            SseMsg::Log(entries) => {
+                self.log = entries;
+            }
+            SseMsg::Devices(inv) => {
+                self.devices = inv.devices;
+            }
+            SseMsg::Bye | SseMsg::Disconnected => {
+                // Keep `host_name` in RAM for Named Idle; clear live metrics & overlays.
+                self.connected = false;
+                self.metrics.clear();
+                self.overlay = None;
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some((_, deadline)) = &self.overlay
+            && Instant::now() >= *deadline
+        {
+            self.overlay = None;
+        }
+    }
+}
+
+pub async fn run(host_addr: String) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel::<SseMsg>(64);
+    let sse_task = tokio::spawn(sse_reader(host_addr, tx));
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+    terminal.clear()?;
+
+    let mut model = PulseModel::new();
+    let result = loop {
+        while let Ok(msg) = rx.try_recv() {
+            model.apply(msg);
+        }
+        model.tick();
+
+        if let Err(err) = terminal.draw(|f| render(f, &model)) {
+            break Err(err.into());
+        }
+
+        if event::poll(Duration::from_millis(120))?
+            && let KeyEvent::Key(key) = event::read()?
+        {
+            let quit = matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                || (key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL));
+            if quit {
+                break Ok(());
+            }
+        }
+    };
+
+    sse_task.abort();
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    result
+}
+
+async fn sse_reader(host_addr: String, tx: mpsc::Sender<SseMsg>) {
+    let clean_host = host_addr
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+
+    loop {
+        if let Ok(stream) = TcpStream::connect(&clean_host).await {
+            let (read_half, mut write_half) = stream.into_split();
+            let req = format!(
+                "GET /api/v1/events?client=pulse HTTP/1.1\r\nHost: {clean_host}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
+            );
+            if write_half.write_all(req.as_bytes()).await.is_ok() {
+                let mut reader = BufReader::new(read_half);
+                let mut line = String::new();
+                // Skip HTTP response headers until blank line.
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if line == "\r\n" || line == "\n" => break,
+                        Ok(_) => {}
+                    }
+                }
+                let mut event_name = String::new();
+                let mut data_buf = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim_end_matches(['\r', '\n']);
+                            if trimmed.is_empty() {
+                                if !data_buf.is_empty() {
+                                    dispatch_sse(&event_name, &data_buf, &tx).await;
+                                }
+                                event_name.clear();
+                                data_buf.clear();
+                            } else if let Some(ev) = trimmed.strip_prefix("event:") {
+                                event_name = ev.trim().to_string();
+                            } else if let Some(d) = trimmed.strip_prefix("data:") {
+                                if !data_buf.is_empty() {
+                                    data_buf.push('\n');
+                                }
+                                data_buf.push_str(d.trim_start());
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(SseMsg::Disconnected).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn dispatch_sse(event: &str, data: &str, tx: &mpsc::Sender<SseMsg>) {
+    match event {
+        "state" => {
+            if let Ok(parsed) = serde_json::from_str::<PulseState>(data) {
+                let _ = tx.send(SseMsg::State(parsed)).await;
+            }
+        }
+        "log" => {
+            if let Ok(parsed) = serde_json::from_str::<Vec<PulseLogEntry>>(data) {
+                let _ = tx.send(SseMsg::Log(parsed)).await;
+            }
+        }
+        "devices" => {
+            if let Ok(parsed) = serde_json::from_str::<PulseInventory>(data) {
+                let _ = tx.send(SseMsg::Devices(parsed)).await;
+            }
+        }
+        "bye" => {
+            let _ = tx.send(SseMsg::Bye).await;
+        }
+        _ => {}
+    }
+}
+
+fn render(frame: &mut ratatui::Frame, model: &PulseModel) {
+    let area = frame.area();
+    let bg = Color::Rgb(11, 15, 24);
+    frame.render_widget(Block::default().style(Style::default().bg(bg)), area);
+
+    if !model.connected {
+        render_idle(frame, area, model);
+        return;
+    }
+
+    let accent = if model.quiet {
+        Color::Rgb(84, 112, 120)
+    } else {
+        Color::Rgb(78, 205, 196)
+    };
+    let dim = Color::Rgb(110, 130, 145);
+    let fg = if model.quiet {
+        Color::Rgb(145, 155, 165)
+    } else {
+        Color::Rgb(235, 238, 242)
+    };
+
+    let has_overlay = model.overlay.is_some();
+    let show_log = area.height >= 20;
+
+    let mut constraints = vec![Constraint::Length(3)];
+    if has_overlay {
+        constraints.push(Constraint::Length(5));
+    }
+    constraints.push(Constraint::Min(8));
+    if show_log {
+        constraints.push(Constraint::Length(6));
+    }
+    constraints.push(Constraint::Length(1));
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints(constraints)
+        .split(area);
+
+    let mut idx = 0;
+
+    // 1. Header with bounce-scrolled hostname if narrow
+    let raw_name = model.host_name.as_deref().unwrap_or("SUZU");
+    let header_w = chunks[idx].width.saturating_sub(28) as usize;
+    let display_name = bounce_scroll(
+        raw_name,
+        header_w.max(8),
+        model.started.elapsed(),
+        model.quiet,
+    );
+    let status_tag = if model.quiet { " QUIET " } else { " LIVE " };
+    let header = Paragraph::new(Line::from(vec![
+        Span::styled(
+            format!(" {display_name} "),
+            Style::default().fg(fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("  ●", Style::default().fg(accent)),
+        Span::styled(status_tag, Style::default().fg(dim)),
+        Span::styled(
+            format!("  devices: {}", model.devices.len()),
+            Style::default().fg(dim),
+        ),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(Color::Rgb(34, 46, 62))),
+    );
+    frame.render_widget(header, chunks[idx]);
+    idx += 1;
+
+    // 2. Timed Event Overlay (if active)
+    if let Some((ov, _)) = &model.overlay {
+        let color = level_color(&ov.level);
+        let title = format!(" {} · {} ", ov.level.to_ascii_uppercase(), ov.key);
+        let text = if ov.text.is_empty() {
+            ov.key.clone()
+        } else {
+            ov.text.clone()
+        };
+        let banner = Paragraph::new(Line::from(Span::styled(
+            text,
+            Style::default().fg(fg).add_modifier(Modifier::BOLD),
+        )))
+        .alignment(Alignment::Center)
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::default()
+                .title(Span::styled(
+                    title,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(color)),
+        );
+        frame.render_widget(banner, chunks[idx]);
+        idx += 1;
+    }
+
+    // 3. Metrics grid (responsive 1-col or 2-col with sparklines)
+    render_metrics(frame, chunks[idx], model, fg, dim, accent);
+    idx += 1;
+
+    // 4. Recent Event Log (when space permits)
+    if show_log {
+        let lines: Vec<Line> = model
+            .log
+            .iter()
+            .rev()
+            .take(4)
+            .map(|e| {
+                Line::from(vec![
+                    Span::styled(
+                        format!("{:<5} ", e.level.to_ascii_uppercase()),
+                        Style::default()
+                            .fg(level_color(&e.level))
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{} ", e.key), Style::default().fg(fg)),
+                    Span::styled(e.text.clone(), Style::default().fg(dim)),
+                ])
+            })
+            .collect();
+        let log_widget = Paragraph::new(if lines.is_empty() {
+            vec![Line::from(Span::styled(
+                "No recent events",
+                Style::default().fg(dim),
+            ))]
+        } else {
+            lines
+        })
+        .block(
+            Block::default()
+                .title(Span::styled(" Recent Events ", Style::default().fg(dim)))
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(Color::Rgb(34, 46, 62))),
+        );
+        frame.render_widget(log_widget, chunks[idx]);
+        idx += 1;
+    }
+
+    // 5. Footer
+    let footer = Paragraph::new(Line::from(Span::styled(
+        "suzu pulse  ·  q / Esc to exit",
+        Style::default().fg(dim),
+    )))
+    .alignment(Alignment::Right);
+    frame.render_widget(footer, chunks[idx]);
+}
+
+fn render_metrics(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    model: &PulseModel,
+    fg: Color,
+    dim: Color,
+    accent: Color,
+) {
+    let mut cards: Vec<(&str, &str, u16)> = Vec::new();
+    for (key, label) in [
+        ("sys.cpu", "CPU"),
+        ("sys.mem", "MEM"),
+        ("sys.disk", "DISK"),
+        ("sys.gpu", "GPU"),
+    ] {
+        if let Some(val) = model.metrics.get(key)
+            && let Ok(pct) = val.trim().parse::<u16>()
+        {
+            cards.push((key, label, pct.min(100)));
+        }
+    }
+
+    if cards.is_empty() {
+        let p = Paragraph::new("Waiting for telemetry…")
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(dim));
+        frame.render_widget(p, area);
+        return;
+    }
+
+    let two_col = area.width >= 68 && cards.len() > 1;
+    let rows_needed = if two_col {
+        cards.len().div_ceil(2)
+    } else {
+        cards.len()
+    };
+    let row_constraints: Vec<Constraint> = (0..rows_needed)
+        .map(|_| Constraint::Ratio(1, rows_needed as u32))
+        .collect();
+    let row_areas = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(row_constraints)
+        .split(area);
+
+    for (i, (key, label, pct)) in cards.iter().enumerate() {
+        let cell = if two_col {
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(row_areas[i / 2]);
+            cols[i % 2]
+        } else {
+            row_areas[i]
+        };
+
+        let bar_color = if model.quiet {
+            accent
+        } else if *pct >= 90 {
+            Color::Rgb(240, 88, 80)
+        } else if *pct >= 75 {
+            Color::Rgb(248, 178, 72)
+        } else {
+            accent
+        };
+
+        let block = Block::default()
+            .title(Span::styled(
+                format!(" {label}  {pct}% "),
+                Style::default().fg(fg).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Rgb(32, 44, 58)));
+        let inner = block.inner(cell);
+        frame.render_widget(block, cell);
+
+        if inner.height >= 3 {
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .split(inner);
+            let data: Vec<u64> = model
+                .history
+                .get(*key)
+                .map(|r| r.iter().copied().collect())
+                .unwrap_or_else(|| vec![u64::from(*pct)]);
+            let spark = Sparkline::default()
+                .data(&data)
+                .max(100)
+                .style(Style::default().fg(bar_color));
+            frame.render_widget(spark, parts[0]);
+
+            let gauge = Gauge::default()
+                .percent(*pct)
+                .label("")
+                .gauge_style(Style::default().fg(bar_color).bg(Color::Rgb(24, 34, 46)));
+            frame.render_widget(gauge, parts[1]);
+        } else {
+            let gauge = Gauge::default()
+                .percent(*pct)
+                .label(format!("{pct}%"))
+                .gauge_style(Style::default().fg(bar_color).bg(Color::Rgb(24, 34, 46)));
+            frame.render_widget(gauge, inner);
+        }
+    }
+}
+
+fn render_idle(frame: &mut ratatui::Frame, area: Rect, model: &PulseModel) {
+    let phase = (model.started.elapsed().as_millis() / 900) as usize;
+    let dim = Color::Rgb(92, 112, 128);
+    let gold = Color::Rgb(232, 184, 104);
+    let stars = ["·", "✦", "•", "·", "✧", "·"];
+
+    let mut lines = Vec::new();
+    let pad = area.height.saturating_sub(7) / 2;
+    for _ in 0..pad {
+        lines.push(Line::from(""));
+    }
+
+    let constellation: Vec<Span> = (0..6)
+        .flat_map(|i| {
+            let bright = i == phase % 6;
+            let sym = if bright { "✦" } else { stars[i] };
+            let color = if bright { gold } else { dim };
+            vec![Span::styled(
+                format!("   {sym}   "),
+                Style::default().fg(color),
+            )]
+        })
+        .collect();
+    lines.push(Line::from(constellation));
+    lines.push(Line::from(""));
+
+    match &model.host_name {
+        Some(name) => {
+            lines.push(Line::from(Span::styled(
+                name.clone(),
+                Style::default()
+                    .fg(Color::Rgb(210, 218, 226))
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                "IDLE · waiting for host",
+                Style::default().fg(dim),
+            )));
+        }
+        None => {
+            lines.push(Line::from(Span::styled(
+                "SUZU · waiting for service",
+                Style::default().fg(dim),
+            )));
+        }
+    }
+
+    let p = Paragraph::new(lines).alignment(Alignment::Center);
+    frame.render_widget(p, area);
+}
+
+fn level_color(level: &str) -> Color {
+    match level {
+        "error" => Color::Rgb(240, 88, 80),
+        "warn" => Color::Rgb(248, 178, 72),
+        "ok" => Color::Rgb(78, 205, 196),
+        _ => Color::Rgb(120, 175, 240),
+    }
+}
+
+/// Gentle ping-pong scroll for long hostnames (matches hardware burn-in design).
+fn bounce_scroll(text: &str, max_chars: usize, elapsed: Duration, quiet: bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    if quiet {
+        return chars[..max_chars].iter().collect();
+    }
+    let span = chars.len() - max_chars;
+    let step = (elapsed.as_millis() / 450) as usize;
+    let cycle = span * 2;
+    let pos = step % cycle;
+    let offset = if pos <= span { pos } else { cycle - pos };
+    chars[offset..offset + max_chars].iter().collect()
+}

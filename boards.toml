@@ -1,0 +1,49 @@
+# Suzu supported board manifest (embedded into the suzu binary).
+# Device-reported `hi` fields (hz, max, want, faces) override these defaults.
+
+[[board]]
+id = "esp8266-oled"
+name = "ESP8266 128x64 OLED"
+vid_pid = ["1a86:7523", "10c4:ea60"]
+flash_method = "esp-slip"
+chip_magic = "0xfff0c101"
+flash_offset = "0x0"
+spi_attach = false
+erase_workaround = true
+post_reset_ms = 200
+firmware = "esp8266-oled.bin"
+firmware_version = "0.1.0"
+default_want = ["host.", "sys.", "progress.", "cfg."]
+default_hz = 2
+default_max = 128
+faces = ["slate"]
+
+[[board]]
+id = "esp32-tdisplay"
+name = "LilyGO T-Display ESP32"
+vid_pid = ["1a86:55d4", "10c4:ea60"]
+flash_method = "esp-slip"
+chip_magic = "0x00f01d83"
+flash_offset = "0x1000"
+spi_attach = true
+erase_workaround = false
+post_reset_ms = 300
+firmware = "esp32-tdisplay.bin"
+firmware_version = "0.1.1"
+default_want = ["host.", "sys.", "progress.", "cfg."]
+default_hz = 10
+default_max = 256
+faces = ["aurora"]
+
+[[board]]
+id = "rp2040-matrix"
+name = "Waveshare RP2040 5x5 Matrix"
+vid_pid = ["2e8a:*", "239a:*"]
+flash_method = "rp2040-uf2"
+uf2_board_id = "RPI-RP2"
+firmware = "rp2040-matrix.uf2"
+firmware_version = "0.1.0"
+default_want = ["sys.", "cfg."]
+default_hz = 10
+default_max = 128
+faces = ["lake"]

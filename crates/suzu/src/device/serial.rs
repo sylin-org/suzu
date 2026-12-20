@@ -1,0 +1,925 @@
+//! Event-driven USB serial discovery, hi-first session loop, and blocking-I/O bridge.
+
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
+use std::time::Duration;
+
+use serialport::{SerialPort, SerialPortType};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+
+use super::protocol::{self, DeviceFrame};
+use super::{DeviceKind, DeviceManager, PortStatus, PortSummary, SerialWorkerGuard};
+
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
+const SERIAL_BAUD: u32 = 115_200;
+const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(100);
+const SERIAL_TX_POLL: Duration = Duration::from_millis(10);
+const IDLE_READ_INTERVAL_TICKS: u8 = 20;
+const MAX_LINE_BYTES: usize = 4096;
+
+struct DetachGuard {
+    devices: DeviceManager,
+    chip_id: String,
+}
+
+impl Drop for DetachGuard {
+    fn drop(&mut self) {
+        self.devices.detach(&self.chip_id);
+    }
+}
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Run a transport-agnostic Suzu wire session over any async `reader`/`writer` pair.
+///
+/// Enforces the **hi-first invariant**: zero bytes are written to `writer` until a valid
+/// `hi <chip-id> <board> <fw-ver> [...]` line is received. Detaches cleanly via an RAII
+/// drop guard on EOF, read/write error, `cancel`, or if the device re-sends `hi` while live.
+pub async fn run_stream<R, W>(
+    reader: R,
+    writer: W,
+    endpoint: String,
+    devices: DeviceManager,
+    cancel: watch::Receiver<bool>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_stream_with_auto_update(reader, writer, endpoint, devices, cancel, false, None).await;
+}
+
+pub(crate) async fn run_stream_with_auto_update<R, W>(
+    reader: R,
+    mut writer: W,
+    endpoint: String,
+    devices: DeviceManager,
+    mut cancel: watch::Receiver<bool>,
+    auto_update: bool,
+    firmware_dir: Option<PathBuf>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    if *cancel.borrow() {
+        return;
+    }
+
+    let mut buf_reader = BufReader::new(reader);
+    let mut buf = Vec::with_capacity(256);
+
+    // Phase 1: Wait for a valid `hi` handshake before writing a single byte.
+    let hi = loop {
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    return;
+                }
+            }
+            res = buf_reader.read_until(b'\n', &mut buf) => {
+                match res {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        if buf.len() > MAX_LINE_BYTES {
+                            buf.clear();
+                            continue;
+                        }
+                        let line = String::from_utf8_lossy(&buf);
+                        let trimmed = line.trim();
+                        let parsed = if trimmed.is_empty()
+                            || trimmed == "log"
+                            || trimmed.starts_with("log ")
+                        {
+                            None
+                        } else {
+                            protocol::parse_hi(trimmed)
+                        };
+                        buf.clear();
+                        if let Some(hi) = parsed {
+                            break hi;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Phase 2: Resolve capabilities, attach to `DeviceManager`, and forward frames.
+    let caps = devices.manifest().resolve_capabilities(
+        &hi.board,
+        hi.hz,
+        hi.max_line,
+        hi.want.as_deref(),
+        hi.faces.as_deref(),
+    );
+    let chip_id = hi.chip_id.clone();
+    let board = hi.board.clone();
+    let fw_version = hi.fw_version.clone();
+    let mut rx = devices.attach(
+        chip_id.clone(),
+        hi.board,
+        hi.fw_version,
+        DeviceKind::Serial,
+        endpoint.clone(),
+        caps.clone(),
+    );
+    let _detach_guard = DetachGuard {
+        devices: devices.clone(),
+        chip_id: chip_id.clone(),
+    };
+
+    if auto_update
+        && let Some(target_ver) = devices.update_available_for(&chip_id)
+        && devices.try_claim_auto_update(&chip_id, &target_ver)
+    {
+        let upd_devices = devices.clone();
+        let upd_chip = chip_id.clone();
+        let upd_board = board;
+        let upd_fw = fw_version;
+        let upd_endpoint = endpoint;
+        let upd_dir = firmware_dir;
+        tokio::spawn(async move {
+            eprintln!(
+                "suzu: auto-updating {upd_chip} ({upd_board}) {upd_fw} -> {target_ver} on {upd_endpoint}..."
+            );
+            match upd_devices
+                .flash_target(&upd_endpoint, Some(&upd_board), upd_dir.as_deref())
+                .await
+            {
+                Ok(msg) => {
+                    eprintln!("suzu: auto-update complete for {upd_chip} on {upd_endpoint}: {msg}");
+                }
+                Err(err) => {
+                    eprintln!("suzu: auto-update failed for {upd_chip} on {upd_endpoint}: {err}");
+                }
+            }
+        });
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        write_frame(&mut writer, &DeviceFrame::Bye, caps.max_line),
+                    )
+                    .await;
+                    break;
+                }
+            }
+            frame = rx.recv() => {
+                let Some(frame) = frame else {
+                    break;
+                };
+                if write_frame(&mut writer, &frame, caps.max_line).await.is_err() {
+                    break;
+                }
+            }
+            res = buf_reader.read_until(b'\n', &mut buf) => {
+                match res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if buf.len() > MAX_LINE_BYTES {
+                            buf.clear();
+                            continue;
+                        }
+                        let line = String::from_utf8_lossy(&buf);
+                        let re_hi = protocol::parse_hi(line.trim()).is_some();
+                        buf.clear();
+                        if re_hi {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &DeviceFrame,
+    max_line: usize,
+) -> io::Result<()> {
+    for line in protocol::encode_frame(frame, max_line) {
+        writer.write_all(line.as_bytes()).await?;
+    }
+    writer.flush().await
+}
+
+/// Poll USB serial ports every 2 s, filter by manifest VID:PID, respect `ignored_ports`
+/// and `PortLease`s, and run `run_stream` workers for candidate ports.
+pub async fn run_discovery(
+    devices: DeviceManager,
+    ignored_ports: Vec<String>,
+    auto_update: bool,
+    firmware_dir: Option<PathBuf>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut interval = tokio::time::interval(DISCOVERY_INTERVAL);
+    let mut workers = JoinSet::new();
+
+    loop {
+        while workers.try_join_next().is_some() {}
+
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = interval.tick() => {
+                discover_once(
+                    &devices,
+                    &ignored_ports,
+                    auto_update,
+                    &firmware_dir,
+                    &shutdown,
+                    &mut workers,
+                )
+                .await;
+            }
+        }
+    }
+
+    while workers.join_next().await.is_some() {}
+}
+
+async fn discover_once(
+    devices: &DeviceManager,
+    ignored_ports: &[String],
+    auto_update: bool,
+    firmware_dir: &Option<PathBuf>,
+    shutdown: &watch::Receiver<bool>,
+    workers: &mut JoinSet<()>,
+) {
+    let available = match tokio::task::spawn_blocking(serialport::available_ports).await {
+        Ok(Ok(ports)) => ports,
+        Ok(Err(_)) | Err(_) => return,
+    };
+
+    if *shutdown.borrow() {
+        return;
+    }
+
+    let mut summaries = Vec::new();
+
+    for info in available {
+        let SerialPortType::UsbPort(usb) = info.port_type else {
+            continue;
+        };
+
+        let matches = devices.manifest().matching_usb(usb.vid, usb.pid);
+        if matches.is_empty() {
+            continue;
+        }
+
+        let port_name = info.port_name;
+        let vid_pid = Some(format!("{:04x}:{:04x}", usb.vid, usb.pid));
+        let matching_boards: Vec<String> = matches.iter().map(|b| b.id.clone()).collect();
+
+        if is_ignored_port(&port_name, ignored_ports) {
+            summaries.push(PortSummary {
+                port: port_name,
+                vid_pid,
+                status: PortStatus::Ignored,
+                matching_boards,
+                detail: Some("ignored by config".into()),
+            });
+            continue;
+        }
+
+        if devices.is_port_leased(&port_name) {
+            let (status, detail) = if devices.is_port_updating(&port_name) {
+                (PortStatus::Updating, Some("updating firmware...".into()))
+            } else {
+                (PortStatus::Busy, Some("leased for flashing".into()))
+            };
+            summaries.push(PortSummary {
+                port: port_name,
+                vid_pid,
+                status,
+                matching_boards,
+                detail,
+            });
+            continue;
+        }
+
+        if devices.has_serial_worker(&port_name) {
+            let (status, detail) =
+                if let Some((chip_id, board)) = devices.live_serial_device_on_port(&port_name) {
+                    (PortStatus::Live, Some(format!("{chip_id} ({board})")))
+                } else {
+                    (
+                        PortStatus::Candidate,
+                        usb.product.or_else(|| Some("awaiting hi handshake".into())),
+                    )
+                };
+            summaries.push(PortSummary {
+                port: port_name,
+                vid_pid,
+                status,
+                matching_boards,
+                detail,
+            });
+            continue;
+        }
+
+        let Some((worker_guard, worker_cancel)) = devices.try_start_serial_worker(&port_name)
+        else {
+            continue;
+        };
+
+        let open_name = port_name.clone();
+        let open_res = tokio::task::spawn_blocking(move || {
+            serialport::new(&open_name, SERIAL_BAUD)
+                .dtr_on_open(false)
+                .timeout(SERIAL_READ_TIMEOUT)
+                .open()
+        })
+        .await;
+
+        match open_res {
+            Ok(Ok(serial_port)) => {
+                summaries.push(PortSummary {
+                    port: port_name.clone(),
+                    vid_pid,
+                    status: PortStatus::Candidate,
+                    matching_boards,
+                    detail: usb.product.or_else(|| Some("opened, awaiting hi".into())),
+                });
+
+                let worker_devices = devices.clone();
+                let worker_shutdown = shutdown.clone();
+                let worker_firmware_dir = firmware_dir.clone();
+                workers.spawn(async move {
+                    run_serial_worker(
+                        serial_port,
+                        port_name,
+                        worker_devices,
+                        worker_guard,
+                        worker_cancel,
+                        worker_shutdown,
+                        auto_update,
+                        worker_firmware_dir,
+                    )
+                    .await;
+                });
+            }
+            Ok(Err(err)) => {
+                drop(worker_guard);
+                summaries.push(PortSummary {
+                    port: port_name,
+                    vid_pid,
+                    status: PortStatus::Busy,
+                    matching_boards,
+                    detail: Some(open_error_detail(&err)),
+                });
+            }
+            Err(_) => {
+                drop(worker_guard);
+            }
+        }
+    }
+
+    devices.update_ports(summaries);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_serial_worker(
+    serial_port: Box<dyn SerialPort>,
+    port_name: String,
+    devices: DeviceManager,
+    _worker_guard: SerialWorkerGuard,
+    mut worker_cancel: watch::Receiver<bool>,
+    mut shutdown: watch::Receiver<bool>,
+    auto_update: bool,
+    firmware_dir: Option<PathBuf>,
+) {
+    let (session_cancel_tx, session_cancel_rx) = watch::channel(false);
+    let _cancel_bridge = AbortOnDrop(tokio::spawn({
+        let session_cancel_tx = session_cancel_tx.clone();
+        async move {
+            tokio::select! {
+                _ = wait_cancelled(&mut worker_cancel) => {}
+                _ = wait_cancelled(&mut shutdown) => {}
+            }
+            let _ = session_cancel_tx.send(true);
+        }
+    }));
+
+    let (stream_side, bridge_side) = tokio::io::duplex(8192);
+    let (stream_reader, stream_writer) = tokio::io::split(stream_side);
+    let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_side);
+
+    let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (out_tx, out_rx) = std_mpsc::channel::<Vec<u8>>();
+
+    let _rx_pump = AbortOnDrop(tokio::spawn(async move {
+        while let Some(chunk) = in_rx.recv().await {
+            if bridge_write.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    }));
+
+    let tx_pump = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        loop {
+            match bridge_read.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let blocking_cancel = session_cancel_rx.clone();
+    let io_task = tokio::task::spawn_blocking(move || {
+        blocking_serial_bridge(serial_port, in_tx, out_rx, blocking_cancel);
+    });
+
+    run_stream_with_auto_update(
+        stream_reader,
+        stream_writer,
+        port_name,
+        devices,
+        session_cancel_rx,
+        auto_update,
+        firmware_dir,
+    )
+    .await;
+
+    // `stream_writer` has been dropped; let `tx_pump` flush any final `bye\n`
+    // before signalling the blocking bridge to stop.
+    let _ = tokio::time::timeout(Duration::from_millis(150), tx_pump).await;
+    let _ = session_cancel_tx.send(true);
+    let _ = io_task.await;
+}
+
+fn blocking_serial_bridge(
+    mut port: Box<dyn SerialPort>,
+    in_tx: mpsc::Sender<Vec<u8>>,
+    out_rx: std_mpsc::Receiver<Vec<u8>>,
+    cancel: watch::Receiver<bool>,
+) {
+    let mut read_buf = [0u8; 1024];
+    let mut idle_ticks: u8 = 0;
+
+    loop {
+        if !drain_outbound(&mut *port, &out_rx) {
+            break;
+        }
+        if *cancel.borrow() {
+            break;
+        }
+
+        let should_read = match port.bytes_to_read() {
+            Ok(n) if n > 0 => true,
+            Ok(_) => {
+                idle_ticks = idle_ticks.saturating_add(1);
+                if idle_ticks >= IDLE_READ_INTERVAL_TICKS {
+                    idle_ticks = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => true,
+        };
+
+        if should_read {
+            idle_ticks = 0;
+            match port.read(&mut read_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if in_tx.blocking_send(read_buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+        } else {
+            match out_rx.recv_timeout(SERIAL_TX_POLL) {
+                Ok(chunk) => {
+                    if write_and_flush(&mut *port, &chunk).is_err() {
+                        break;
+                    }
+                }
+                Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+}
+
+fn drain_outbound(port: &mut dyn SerialPort, out_rx: &std_mpsc::Receiver<Vec<u8>>) -> bool {
+    let mut wrote = false;
+    loop {
+        match out_rx.try_recv() {
+            Ok(chunk) => {
+                if port.write_all(&chunk).is_err() {
+                    return false;
+                }
+                wrote = true;
+            }
+            Err(std_mpsc::TryRecvError::Empty) => break,
+            Err(std_mpsc::TryRecvError::Disconnected) => return false,
+        }
+    }
+    !(wrote && port.flush().is_err())
+}
+
+fn write_and_flush(port: &mut dyn SerialPort, chunk: &[u8]) -> io::Result<()> {
+    port.write_all(chunk)?;
+    port.flush()
+}
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() || rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+fn is_ignored_port(port: &str, ignored_ports: &[String]) -> bool {
+    ignored_ports.iter().any(|ignored| {
+        let ignored = ignored.trim();
+        if cfg!(windows) {
+            ignored.eq_ignore_ascii_case(port)
+        } else {
+            ignored == port
+        }
+    })
+}
+
+fn open_error_detail(err: &serialport::Error) -> String {
+    match err.kind() {
+        serialport::ErrorKind::Io(io::ErrorKind::PermissionDenied) => {
+            if cfg!(windows) {
+                format!("port busy or access denied ({err})")
+            } else {
+                format!("port busy or permission denied (check dialout/uucp group): {err}")
+            }
+        }
+        _ => format!("open failed: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::device::manifest::BoardManifest;
+
+    #[tokio::test]
+    async fn writes_zero_bytes_before_valid_hi_even_with_noise() {
+        let devices = DeviceManager::new(BoardManifest::embedded());
+        let (host_side, dev_side) = tokio::io::duplex(4096);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (mut dev_read, mut dev_write) = tokio::io::split(dev_side);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_stream(
+            host_read,
+            host_write,
+            "COM-VIRT1".into(),
+            devices.clone(),
+            cancel_rx,
+        ));
+
+        // Send empty lines, logs, malformed lines, and invalid UTF-8 bytes before `hi`.
+        dev_write.write_all(b"\r\nlog booting...\n").await.unwrap();
+        dev_write
+            .write_all(b"garbage line without verb\n")
+            .await
+            .unwrap();
+        dev_write.write_all(b"hi missing_fields\n").await.unwrap();
+        dev_write.write_all(&[0xff, 0xfe, b'\n']).await.unwrap();
+        dev_write.flush().await.unwrap();
+
+        // Give the session loop plenty of time to process noise, then assert 0 bytes arrived.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let mut probe = [0u8; 64];
+        assert!(
+            timeout(Duration::from_millis(30), dev_read.read(&mut probe))
+                .await
+                .is_err()
+        );
+        assert!(devices.inventory().devices.is_empty());
+
+        // Now send a valid `hi` and verify the device attaches.
+        dev_write
+            .write_all(b"hi esp8266-a1b2c3 esp8266-oled 0.1.0\n")
+            .await
+            .unwrap();
+        dev_write.flush().await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while devices.inventory().devices.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(devices.inventory().devices.len(), 1);
+
+        // Close device side (EOF) and verify clean detach.
+        drop(dev_write);
+        drop(dev_read);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(devices.inventory().devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn applies_hi_overrides_and_encodes_all_frame_types() {
+        let devices = DeviceManager::new(BoardManifest::embedded());
+        let mut attached_rx = devices.subscribe_attached();
+
+        let (host_side, dev_side) = tokio::io::duplex(8192);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (dev_read, mut dev_write) = tokio::io::split(dev_side);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_stream(
+            host_read,
+            host_write,
+            "/dev/ttyUSB99".into(),
+            devices.clone(),
+            cancel_rx,
+        ));
+
+        dev_write
+            .write_all(b"hi esp32-77 esp32-tdisplay 0.1.0 hz=20 max=64 want=host.,sys.cpu\n")
+            .await
+            .unwrap();
+        dev_write.flush().await.unwrap();
+
+        let active = timeout(Duration::from_secs(1), attached_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.id, "esp32-77");
+        assert_eq!(active.capabilities.hz, 20);
+        assert_eq!(active.capabilities.max_line, 64);
+        assert_eq!(active.capabilities.want, vec!["host.", "sys.cpu"]);
+
+        let mut snap_map = BTreeMap::new();
+        snap_map.insert("host.name".into(), "workstation".into());
+        snap_map.insert("sys.cpu".into(), "37".into());
+        active.tx.send(DeviceFrame::Snap(snap_map)).await.unwrap();
+        active
+            .tx
+            .send(DeviceFrame::Put {
+                key: "sys.cpu".into(),
+                value: "42".into(),
+            })
+            .await
+            .unwrap();
+        active
+            .tx
+            .send(DeviceFrame::Del {
+                key: "sys.mem".into(),
+            })
+            .await
+            .unwrap();
+        active
+            .tx
+            .send(DeviceFrame::Evt {
+                level: "warn".into(),
+                key: "disk".into(),
+                text: "95%".into(),
+            })
+            .await
+            .unwrap();
+        active.tx.send(DeviceFrame::Id).await.unwrap();
+        active.tx.send(DeviceFrame::Bye).await.unwrap();
+
+        let mut reader = BufReader::new(dev_read);
+        let mut received = Vec::new();
+        for _ in 0..9 {
+            let mut line = String::new();
+            let n = timeout(Duration::from_secs(1), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            assert!(line.len() <= 64);
+            received.push(line);
+        }
+
+        assert_eq!(
+            received,
+            vec![
+                "snap\n",
+                "put host.name workstation\n",
+                "put sys.cpu 37\n",
+                "end\n",
+                "put sys.cpu 42\n",
+                "del sys.mem\n",
+                "evt warn disk 95%\n",
+                "id\n",
+                "bye\n",
+            ]
+        );
+
+        let _ = cancel_tx.send(true);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(devices.inventory().devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn detaches_cleanly_on_cancel_eof_and_re_hi() {
+        // 1. Cancel signal detaches cleanly.
+        let devices = DeviceManager::new(BoardManifest::embedded());
+        let mut attached_rx = devices.subscribe_attached();
+        let (host_side, dev_side) = tokio::io::duplex(4096);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (_dev_read, mut dev_write) = tokio::io::split(dev_side);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_stream(
+            host_read,
+            host_write,
+            "COM99".into(),
+            devices.clone(),
+            cancel_rx,
+        ));
+        dev_write
+            .write_all(b"hi rp2040-11 rp2040-matrix 0.1.0\n")
+            .await
+            .unwrap();
+        let _active = timeout(Duration::from_secs(1), attached_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(devices.inventory().devices.len(), 1);
+
+        cancel_tx.send(true).unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(devices.inventory().devices.is_empty());
+
+        // 2. Re-sending `hi` while live detaches cleanly so composer stops.
+        let (host_side, dev_side) = tokio::io::duplex(4096);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (_dev_read, mut dev_write) = tokio::io::split(dev_side);
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_stream(
+            host_read,
+            host_write,
+            "COM99".into(),
+            devices.clone(),
+            cancel_rx,
+        ));
+        dev_write
+            .write_all(b"hi rp2040-11 rp2040-matrix 0.1.0\n")
+            .await
+            .unwrap();
+        let _active = timeout(Duration::from_secs(1), attached_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(devices.inventory().devices.len(), 1);
+
+        // Device reboots and re-sends `hi` while live.
+        dev_write
+            .write_all(b"hi rp2040-11 rp2040-matrix 0.1.0\n")
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(devices.inventory().devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_update_triggers_only_after_confirmed_older_hi() {
+        // 1. Candidate noise without `hi` never triggers auto-update, even when enabled.
+        let devices = DeviceManager::new(BoardManifest::embedded());
+        let empty_dir = tempfile::tempdir().unwrap();
+        let (host_side, dev_side) = tokio::io::duplex(4096);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (_dev_read, mut dev_write) = tokio::io::split(dev_side);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_stream_with_auto_update(
+            host_read,
+            host_write,
+            "COM-VIRT-AUTO1".into(),
+            devices.clone(),
+            cancel_rx,
+            true,
+            Some(empty_dir.path().to_path_buf()),
+        ));
+
+        dev_write
+            .write_all(b"random serial boot noise\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(devices.inventory().devices.is_empty());
+        let _ = cancel_tx.send(true);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. Confirmed older `hi` with `auto_update = false` leaves claim unclaimed.
+        let (host_side, dev_side) = tokio::io::duplex(4096);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (_dev_read, mut dev_write) = tokio::io::split(dev_side);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_stream_with_auto_update(
+            host_read,
+            host_write,
+            "COM-VIRT-AUTO2".into(),
+            devices.clone(),
+            cancel_rx,
+            false,
+            Some(empty_dir.path().to_path_buf()),
+        ));
+        dev_write
+            .write_all(b"hi esp8266-old esp8266-oled 0.0.9\n")
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while devices.inventory().devices.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            devices.update_available_for("esp8266-old").as_deref(),
+            Some("0.1.0")
+        );
+        let _ = cancel_tx.send(true);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        // Because auto_update was false, the (chip_id, target_ver) claim is still unused.
+        assert!(devices.try_claim_auto_update("esp8266-old", "0.1.0"));
+
+        // 3. Confirmed older `hi` with `auto_update = true` claims once and attempts update
+        // (fails harmlessly at missing firmware_dir without opening any serial port).
+        let (host_side, dev_side) = tokio::io::duplex(4096);
+        let (host_read, host_write) = tokio::io::split(host_side);
+        let (_dev_read, mut dev_write) = tokio::io::split(dev_side);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run_stream_with_auto_update(
+            host_read,
+            host_write,
+            "COM-VIRT-AUTO3".into(),
+            devices.clone(),
+            cancel_rx,
+            true,
+            Some(empty_dir.path().to_path_buf()),
+        ));
+        dev_write
+            .write_all(b"hi esp8266-auto esp8266-oled 0.0.9\n")
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while devices.inventory().devices.is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(devices.inventory().devices.len(), 1);
+        // `run_stream_with_auto_update` already claimed `(esp8266-auto, 0.1.0)` synchronously after attach.
+        assert!(!devices.try_claim_auto_update("esp8266-auto", "0.1.0"));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = cancel_tx.send(true);
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

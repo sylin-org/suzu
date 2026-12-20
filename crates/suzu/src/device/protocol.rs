@@ -1,0 +1,235 @@
+//! Runtime-agnostic UTF-8 text line wire codec for Suzu devices.
+
+use std::collections::BTreeMap;
+
+/// Parsed `hi <chip-id> <board> <fw-ver> [key=val ...]` handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiMessage {
+    pub chip_id: String,
+    pub board: String,
+    pub fw_version: String,
+    pub hz: Option<u16>,
+    pub max_line: Option<usize>,
+    pub want: Option<Vec<String>>,
+    pub faces: Option<Vec<String>>,
+}
+
+/// Logical frame dispatched from `composer` to a `device` handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceFrame {
+    Snap(BTreeMap<String, String>),
+    Put {
+        key: String,
+        value: String,
+    },
+    Del {
+        key: String,
+    },
+    Evt {
+        level: String,
+        key: String,
+        text: String,
+    },
+    Id,
+    Bye,
+    Boot,
+}
+
+pub fn parse_hi(line: &str) -> Option<HiMessage> {
+    let trimmed = line.trim();
+    let mut parts = trimmed.split_ascii_whitespace();
+    if parts.next()? != "hi" {
+        return None;
+    }
+    let chip_id = parts.next()?.to_string();
+    let board = parts.next()?.to_string();
+    let fw_version = parts.next()?.to_string();
+    if !is_valid_token(&chip_id) || !is_valid_token(&board) || fw_version.len() > 32 {
+        return None;
+    }
+    let mut hz = None;
+    let mut max_line = None;
+    let mut want = None;
+    let mut faces = None;
+
+    for token in parts {
+        let Some((k, v)) = token.split_once('=') else {
+            continue;
+        };
+        match k {
+            "hz" => {
+                if let Ok(n) = v.parse::<u16>()
+                    && n > 0
+                {
+                    hz = Some(n);
+                }
+            }
+            "max" => {
+                if let Ok(n) = v.parse::<usize>()
+                    && n >= 32
+                {
+                    max_line = Some(n);
+                }
+            }
+            "want" => {
+                let items: Vec<String> = v
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                want = Some(items);
+            }
+            "faces" => {
+                let items: Vec<String> = v
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if !items.is_empty() {
+                    faces = Some(items);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Some(HiMessage {
+        chip_id,
+        board,
+        fw_version,
+        hz,
+        max_line,
+        want,
+        faces,
+    })
+}
+
+/// Encode a `DeviceFrame` into wire lines guaranteed to fit in `max_line` bytes
+/// (including the trailing `\n`), truncating values cleanly on UTF-8 boundaries.
+pub fn encode_frame(frame: &DeviceFrame, max_line: usize) -> Vec<String> {
+    let max_line = max_line.max(16);
+    match frame {
+        DeviceFrame::Snap(entries) => {
+            let mut out = Vec::with_capacity(entries.len() + 2);
+            out.push("snap\n".into());
+            for (k, v) in entries {
+                if let Some(line) = fit_put(k, v, max_line) {
+                    out.push(line);
+                }
+            }
+            out.push("end\n".into());
+            out
+        }
+        DeviceFrame::Put { key, value } => fit_put(key, value, max_line).into_iter().collect(),
+        DeviceFrame::Del { key } => {
+            let line = format!("del {key}\n");
+            if line.len() <= max_line {
+                vec![line]
+            } else {
+                Vec::new()
+            }
+        }
+        DeviceFrame::Evt { level, key, text } => {
+            fit_evt(level, key, text, max_line).into_iter().collect()
+        }
+        DeviceFrame::Id => vec!["id\n".into()],
+        DeviceFrame::Bye => vec!["bye\n".into()],
+        DeviceFrame::Boot => vec!["boot\n".into()],
+    }
+}
+
+fn fit_put(key: &str, value: &str, max_line: usize) -> Option<String> {
+    // "put " + key + " " + value + "\n"
+    let prefix = format!("put {key} ");
+    if prefix.len() + 1 > max_line {
+        return None;
+    }
+    let budget = max_line - prefix.len() - 1;
+    let fitted = truncate_utf8(value, budget);
+    Some(format!("{prefix}{fitted}\n"))
+}
+
+fn fit_evt(level: &str, key: &str, text: &str, max_line: usize) -> Option<String> {
+    if text.is_empty() {
+        let line = format!("evt {level} {key}\n");
+        return (line.len() <= max_line).then_some(line);
+    }
+    let prefix = format!("evt {level} {key} ");
+    if prefix.len() + 1 > max_line {
+        let bare = format!("evt {level} {key}\n");
+        return (bare.len() <= max_line).then_some(bare);
+    }
+    let budget = max_line - prefix.len() - 1;
+    let fitted = truncate_utf8(text, budget);
+    Some(format!("{prefix}{fitted}\n"))
+}
+
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_valid_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_terse_and_override_hi_lines() {
+        let terse = parse_hi("hi esp8266-a1b2c3 esp8266-oled 0.1.0\r\n").unwrap();
+        assert_eq!(terse.chip_id, "esp8266-a1b2c3");
+        assert_eq!(terse.board, "esp8266-oled");
+        assert_eq!(terse.fw_version, "0.1.0");
+        assert_eq!(terse.hz, None);
+
+        let full = parse_hi(
+            "hi esp32-99 esp32-tdisplay 0.2.0 hz=15 max=256 want=host.,sys. faces=aurora,min unknown=foo",
+        )
+        .unwrap();
+        assert_eq!(full.hz, Some(15));
+        assert_eq!(full.max_line, Some(256));
+        assert_eq!(full.want, Some(vec!["host.".into(), "sys.".into()]));
+        assert_eq!(full.faces, Some(vec!["aurora".into(), "min".into()]));
+    }
+
+    #[test]
+    fn truncates_values_on_utf8_boundaries_within_max_line() {
+        let frame = DeviceFrame::Put {
+            key: "host.name".into(),
+            value: "café-日本語-server".into(),
+        };
+        let lines = encode_frame(&frame, 24);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].len() <= 24);
+        assert!(lines[0].ends_with('\n'));
+    }
+
+    #[test]
+    fn encodes_atomic_snap_frame() {
+        let mut map = BTreeMap::new();
+        map.insert("host.name".into(), "nas-01".into());
+        map.insert("sys.cpu".into(), "42".into());
+        let lines = encode_frame(&DeviceFrame::Snap(map), 128);
+        assert_eq!(
+            lines,
+            vec![
+                "snap\n",
+                "put host.name nas-01\n",
+                "put sys.cpu 42\n",
+                "end\n"
+            ]
+        );
+    }
+}

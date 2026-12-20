@@ -1,0 +1,1492 @@
+//! Interactive and automated `suzu setup` provisioning CLI.
+//!
+//! Scans USB serial ports and UF2 bootloader drives against the embedded
+//! `BoardManifest`, probes an optional running `suzu serve` instance over
+//! loopback HTTP for busy/live port awareness, verifies silicon identity
+//! (ESP ROM `READ_REG` or RP2040 `INFO_UF2.TXT`) before erasing or writing
+//! flash, and requires explicit confirmation unless `--auto` is set.
+
+use std::io::{self, BufRead, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serialport::SerialPortType;
+
+use crate::device::flash::rp2040_uf2::{self, DEFAULT_UF2_BOARD_ID, Uf2VolumeInfo};
+use crate::device::flash::{
+    self, ChipFingerprint, FlashOutcome, load_firmware_bytes, print_stderr_progress, sha256_hex,
+};
+use crate::device::manifest::{BoardManifest, BoardSpec};
+use crate::device::{DeviceInventory, DeviceKind, PortStatus};
+
+/// Options passed from `suzu setup` CLI flags.
+#[derive(Debug, Clone)]
+pub struct SetupOptions {
+    pub auto: bool,
+    pub probe_only: bool,
+    pub port: Option<String>,
+    pub board: Option<String>,
+    pub firmware_dir: Option<PathBuf>,
+    pub host: String,
+}
+
+/// Discovered USB serial port enriched with manifest matches and live service status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedPort {
+    pub port: String,
+    pub vid_pid: Option<(u16, u16)>,
+    pub vid_pid_str: Option<String>,
+    pub status: PortStatus,
+    pub matching_boards: Vec<String>,
+    pub detail: Option<String>,
+}
+
+/// Entrypoint for `suzu setup`.
+pub fn run(opts: SetupOptions) -> Result<()> {
+    let manifest = BoardManifest::embedded();
+    let inventory = probe_running_service(&opts.host);
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout();
+
+    if opts.probe_only {
+        return run_probe_only(
+            &manifest,
+            inventory.as_ref(),
+            &opts,
+            &mut stdin,
+            &mut stdout,
+        );
+    }
+
+    if let Some(board_id) = opts.board.as_deref() {
+        let spec = resolve_board_by_id(&manifest, board_id)?;
+        if spec.flash_method == "rp2040-uf2" {
+            return run_uf2_board_setup(
+                &manifest,
+                inventory.as_ref(),
+                &opts,
+                spec,
+                &mut stdin,
+                &mut stdout,
+            );
+        }
+    }
+
+    if let Some(port_name) = opts.port.clone() {
+        if looks_like_volume_path(&port_name) {
+            let vol_path = normalize_volume_path(&port_name);
+            return run_for_uf2_volume_path(&manifest, &opts, &vol_path, &mut stdin, &mut stdout);
+        }
+        return run_for_port(
+            &manifest,
+            inventory.as_ref(),
+            &opts,
+            &port_name,
+            &mut stdin,
+            &mut stdout,
+        );
+    }
+
+    let uf2_vols = rp2040_uf2::find_uf2_volumes(DEFAULT_UF2_BOARD_ID);
+    let ports = scan_ports(&manifest, inventory.as_ref())?;
+    if ports.is_empty() && uf2_vols.is_empty() {
+        print_no_ports_help(&mut stdout)?;
+        return Ok(());
+    }
+
+    if ports.is_empty() {
+        return run_for_uf2_volume_path(
+            &manifest,
+            &opts,
+            &uf2_vols[0].root,
+            &mut stdin,
+            &mut stdout,
+        );
+    }
+
+    if opts.auto {
+        return run_auto_all(&manifest, inventory.as_ref(), &opts, &ports, &mut stdout);
+    }
+
+    run_interactive(
+        &manifest,
+        inventory.as_ref(),
+        &opts,
+        &ports,
+        &uf2_vols,
+        &mut stdin,
+        &mut stdout,
+    )
+}
+
+fn run_probe_only(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+    opts: &SetupOptions,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if let Some(target) = opts.port.as_deref() {
+        if looks_like_volume_path(target) {
+            let vol_path = normalize_volume_path(target);
+            return probe_uf2_volume_path(manifest, &vol_path, opts.board.as_deref(), out);
+        }
+        let vid_pid = find_port_vid_pid(manifest, inventory, target);
+        return probe_serial_port(manifest, inventory, target, vid_pid, out);
+    }
+
+    let uf2_vols = rp2040_uf2::find_uf2_volumes(DEFAULT_UF2_BOARD_ID);
+    for vol in &uf2_vols {
+        print_uf2_report(manifest, vol, out)?;
+    }
+
+    let ports = scan_ports(manifest, inventory)?;
+    if ports.is_empty() {
+        if uf2_vols.is_empty() {
+            print_no_ports_help(out)?;
+        }
+        return Ok(());
+    }
+
+    let picked = if ports.len() == 1 {
+        &ports[0]
+    } else {
+        match prompt_pick_port(&ports, stdin, out)? {
+            Some(p) => p,
+            None => return Ok(()),
+        }
+    };
+    probe_serial_port(manifest, inventory, &picked.port, picked.vid_pid, out)
+}
+
+fn probe_uf2_volume_path(
+    manifest: &BoardManifest,
+    vol_path: &Path,
+    board_id: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let expected = expected_uf2_board_id(manifest, board_id)?;
+    let info = rp2040_uf2::verify_uf2_volume(vol_path, expected)?;
+    print_uf2_report(manifest, &info, out)
+}
+
+fn probe_serial_port(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+    port_name: &str,
+    vid_pid: Option<(u16, u16)>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if let Some(vp) = vid_pid
+        && is_rp2040_vid_pid(manifest, vp.0, vp.1)
+    {
+        let uf2_vols = rp2040_uf2::find_uf2_volumes(DEFAULT_UF2_BOARD_ID);
+        return print_rp2040_serial_probe_report(manifest, port_name, vp, &uf2_vols, out);
+    }
+
+    warn_if_port_busy(port_name, inventory);
+    writeln!(out, "Probing silicon on {port_name}...")?;
+    let fp = flash::esp_slip::fingerprint_port(port_name)?;
+    print_fingerprint_report(manifest, port_name, &fp, vid_pid, out)
+}
+
+fn run_for_port(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+    opts: &SetupOptions,
+    port_name: &str,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let detected_vid_pid = find_port_vid_pid(manifest, inventory, port_name);
+
+    if let Some(board_id) = opts.board.as_deref() {
+        let spec = resolve_board_by_id(manifest, board_id)?;
+        return confirm_and_flash(manifest, port_name, spec, opts, inventory, stdin, out);
+    }
+
+    if opts.auto {
+        if let Some((vid, pid)) = detected_vid_pid
+            && is_rp2040_vid_pid(manifest, vid, pid)
+        {
+            let spec = resolve_unambiguous_uf2_board(manifest, (vid, pid))?;
+            let mut uf2_opts = opts.clone();
+            uf2_opts.port = Some(port_name.to_string());
+            return run_uf2_board_setup(manifest, inventory, &uf2_opts, spec, stdin, out);
+        }
+        warn_if_port_busy(port_name, inventory);
+        let fp = flash::esp_slip::fingerprint_port(port_name)?;
+        let spec = resolve_unambiguous_slip_board(manifest, &fp, detected_vid_pid)?;
+        return flash_verified_spec(port_name, spec, opts, out);
+    }
+
+    let action = prompt_port_action(port_name, stdin, out)?;
+    handle_port_action(
+        manifest,
+        inventory,
+        opts,
+        port_name,
+        detected_vid_pid,
+        action,
+        stdin,
+        out,
+    )
+}
+
+fn run_auto_all(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+    opts: &SetupOptions,
+    ports: &[DetectedPort],
+    out: &mut dyn Write,
+) -> Result<()> {
+    let mut flashed = 0usize;
+    let mut skipped = 0usize;
+
+    for port in ports {
+        if port.status == PortStatus::Ignored {
+            writeln!(out, "Skipping {}: port is ignored.", port.port)?;
+            skipped += 1;
+            continue;
+        }
+        if port.status == PortStatus::Live {
+            writeln!(
+                out,
+                "Skipping {}: port is currently live in `suzu serve` ({}). Pass --port {} explicitly if you wish to target it.",
+                port.port,
+                port.detail.as_deref().unwrap_or("active"),
+                port.port
+            )?;
+            skipped += 1;
+            continue;
+        }
+
+        if let Some((vid, pid)) = port.vid_pid
+            && is_rp2040_vid_pid(manifest, vid, pid)
+        {
+            let spec = if let Some(board_id) = opts.board.as_deref() {
+                resolve_board_by_id(manifest, board_id)?
+            } else {
+                match resolve_unambiguous_uf2_board(manifest, (vid, pid)) {
+                    Ok(spec) => spec,
+                    Err(err) => {
+                        writeln!(out, "Skipping {}: {err}.", port.port)?;
+                        skipped += 1;
+                        continue;
+                    }
+                }
+            };
+            if spec.flash_method != "rp2040-uf2" {
+                writeln!(
+                    out,
+                    "Skipping {}: board '{}' uses '{}', not rp2040-uf2.",
+                    port.port, spec.id, spec.flash_method
+                )?;
+                skipped += 1;
+                continue;
+            }
+            let mut uf2_opts = opts.clone();
+            uf2_opts.port = Some(port.port.clone());
+            let mut empty_in = io::Cursor::new(Vec::<u8>::new());
+            match run_uf2_board_setup(manifest, inventory, &uf2_opts, spec, &mut empty_in, out) {
+                Ok(()) => flashed += 1,
+                Err(err) => {
+                    writeln!(out, "Skipping {}: UF2 flash failed ({err:#}).", port.port)?;
+                    skipped += 1;
+                }
+            }
+            continue;
+        }
+
+        writeln!(out, "Probing {}...", port.port)?;
+        let fp = match flash::esp_slip::fingerprint_port(&port.port) {
+            Ok(fp) => fp,
+            Err(err) => {
+                writeln!(out, "Skipping {}: probe failed ({err:#}).", port.port)?;
+                skipped += 1;
+                continue;
+            }
+        };
+
+        let spec = if let Some(board_id) = opts.board.as_deref() {
+            let spec = resolve_board_by_id(manifest, board_id)?;
+            if let Err(err) = flash::verify_fingerprint(spec, &fp) {
+                writeln!(out, "Skipping {}: {err}.", port.port)?;
+                skipped += 1;
+                continue;
+            }
+            spec
+        } else {
+            match resolve_unambiguous_slip_board(manifest, &fp, port.vid_pid) {
+                Ok(spec) => spec,
+                Err(err) => {
+                    writeln!(out, "Skipping {}: {err}.", port.port)?;
+                    skipped += 1;
+                    continue;
+                }
+            }
+        };
+
+        warn_if_port_busy(&port.port, inventory);
+        flash_verified_spec(&port.port, spec, opts, out)?;
+        flashed += 1;
+    }
+
+    writeln!(
+        out,
+        "Auto setup finished: {flashed} flashed, {skipped} skipped."
+    )?;
+    Ok(())
+}
+
+fn run_interactive(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+    opts: &SetupOptions,
+    ports: &[DetectedPort],
+    uf2_vols: &[Uf2VolumeInfo],
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    for vol in uf2_vols {
+        writeln!(
+            out,
+            "Mounted UF2 drive: {} (Board-ID: {}, Model: {})",
+            vol.root.display(),
+            vol.board_id.as_deref().unwrap_or("-"),
+            vol.model.as_deref().unwrap_or("-")
+        )?;
+    }
+
+    writeln!(out, "Detected USB serial ports:")?;
+    for (idx, p) in ports.iter().enumerate() {
+        let boards = if p.matching_boards.is_empty() {
+            "-".to_string()
+        } else {
+            p.matching_boards.join(", ")
+        };
+        let detail = p.detail.as_deref().unwrap_or("");
+        writeln!(
+            out,
+            "  [{}] {:<12} {:<10} {:<10} boards=[{}] {}",
+            idx + 1,
+            p.port,
+            p.vid_pid_str.as_deref().unwrap_or("-"),
+            format!("{:?}", p.status).to_ascii_lowercase(),
+            boards,
+            detail
+        )?;
+    }
+
+    let Some(chosen) = prompt_pick_port(ports, stdin, out)? else {
+        writeln!(out, "Quit.")?;
+        return Ok(());
+    };
+
+    let action = prompt_port_action(&chosen.port, stdin, out)?;
+    handle_port_action(
+        manifest,
+        inventory,
+        opts,
+        &chosen.port,
+        chosen.vid_pid,
+        action,
+        stdin,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_port_action(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+    opts: &SetupOptions,
+    port_name: &str,
+    vid_pid: Option<(u16, u16)>,
+    action: PortAction,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    match action {
+        PortAction::Probe => {
+            probe_serial_port(manifest, inventory, port_name, vid_pid, out)?;
+        }
+        PortAction::Flash => {
+            let spec = match opts.board.as_deref() {
+                Some(id) => resolve_board_by_id(manifest, id)?,
+                None if vid_pid.is_some_and(|(vid, pid)| is_rp2040_vid_pid(manifest, vid, pid)) => {
+                    match pick_board_for_flash(manifest, vid_pid, stdin, out)? {
+                        Some(s) => s,
+                        None => return Ok(()),
+                    }
+                }
+                None => {
+                    warn_if_port_busy(port_name, inventory);
+                    writeln!(out, "Probing silicon on {port_name}...")?;
+                    let fp = flash::esp_slip::fingerprint_port(port_name)?;
+                    print_fingerprint_report(manifest, port_name, &fp, vid_pid, out)?;
+                    match pick_slip_board_for_fingerprint(manifest, &fp, vid_pid, stdin, out)? {
+                        Some(s) => s,
+                        None => return Ok(()),
+                    }
+                }
+            };
+            confirm_and_flash(manifest, port_name, spec, opts, inventory, stdin, out)?;
+        }
+        PortAction::Quit => {
+            writeln!(out, "Quit.")?;
+        }
+    }
+    Ok(())
+}
+
+fn run_for_uf2_volume_path(
+    manifest: &BoardManifest,
+    opts: &SetupOptions,
+    vol_path: &Path,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let expected = expected_uf2_board_id(manifest, opts.board.as_deref())?;
+    let vol = rp2040_uf2::verify_uf2_volume(vol_path, expected)?;
+    let spec = match opts.board.as_deref() {
+        Some(id) => {
+            let spec = resolve_board_by_id(manifest, id)?;
+            if spec.flash_method != "rp2040-uf2" {
+                bail!(
+                    "board '{}' ({}) uses '{}', not rp2040-uf2",
+                    spec.id,
+                    spec.name,
+                    spec.flash_method
+                );
+            }
+            spec
+        }
+        None => pick_uf2_board_for_volume(manifest, &vol, opts.auto, stdin, out)?,
+    };
+
+    let image = load_firmware_bytes(spec, opts.firmware_dir.as_deref())?;
+    rp2040_uf2::validate_uf2_image(&image)?;
+    let digest = sha256_hex(&image);
+    confirm_and_flash_uf2_volume(&vol, spec, &image, &digest, opts, stdin, out)
+}
+
+fn run_uf2_board_setup(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+    opts: &SetupOptions,
+    spec: &BoardSpec,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let expected_board_id = spec.uf2_board_id.as_deref().unwrap_or(DEFAULT_UF2_BOARD_ID);
+    let image = load_firmware_bytes(spec, opts.firmware_dir.as_deref())?;
+    rp2040_uf2::validate_uf2_image(&image)?;
+    let digest = sha256_hex(&image);
+
+    if let Some(port_name) = opts.port.as_deref()
+        && looks_like_volume_path(port_name)
+    {
+        let vol_path = normalize_volume_path(port_name);
+        let vol = rp2040_uf2::verify_uf2_volume(&vol_path, expected_board_id)?;
+        return confirm_and_flash_uf2_volume(&vol, spec, &image, &digest, opts, stdin, out);
+    }
+
+    if let Some(vol) = rp2040_uf2::find_uf2_volumes(expected_board_id)
+        .into_iter()
+        .next()
+    {
+        return confirm_and_flash_uf2_volume(&vol, spec, &image, &digest, opts, stdin, out);
+    }
+
+    let serial_port = match opts.port.as_deref() {
+        Some(p) => Some(p.to_string()),
+        None => pick_rp2040_serial_port(manifest, inventory, spec, opts.auto, stdin, out)?,
+    };
+
+    let target_label = serial_port
+        .as_deref()
+        .map(|p| format!("{p} -> {expected_board_id}"))
+        .unwrap_or_else(|| expected_board_id.to_string());
+
+    if !opts.auto {
+        if let Some(port_name) = serial_port.as_deref() {
+            warn_if_port_busy(port_name, inventory);
+        }
+        if !confirm_uf2_flash(&target_label, spec, image.len(), &digest, stdin, out)? {
+            writeln!(out, "Aborted — no bytes written.")?;
+            return Ok(());
+        }
+    }
+
+    if let Some(port_name) = serial_port.as_deref() {
+        warn_if_port_busy(port_name, inventory);
+        writeln!(out, "Triggering UF2 bootloader on {port_name}...")?;
+        if let Err(err) = rp2040_uf2::trigger_bootloader_serial(port_name) {
+            writeln!(
+                out,
+                "Warning: serial bootloader trigger on {port_name} failed ({err:#})."
+            )?;
+        }
+    }
+
+    writeln!(
+        out,
+        "Waiting for {expected_board_id} drive (hold BOOTSEL while plugging if needed)..."
+    )?;
+    let vol = rp2040_uf2::wait_for_uf2_volume(expected_board_id, Duration::from_secs(30))?;
+    flash_board_and_report(&vol.root, spec, &image, &digest, out)
+}
+
+fn confirm_and_flash_uf2_volume(
+    vol: &Uf2VolumeInfo,
+    spec: &BoardSpec,
+    image: &[u8],
+    digest: &str,
+    opts: &SetupOptions,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if !opts.auto {
+        let target = vol.root.display().to_string();
+        if !confirm_uf2_flash(&target, spec, image.len(), digest, stdin, out)? {
+            writeln!(out, "Aborted — no bytes written.")?;
+            return Ok(());
+        }
+    }
+
+    flash_board_and_report(&vol.root, spec, image, digest, out)
+}
+
+fn confirm_uf2_flash(
+    target: &str,
+    spec: &BoardSpec,
+    bytes: usize,
+    digest: &str,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    write!(
+        out,
+        "Flash '{}' ({}) with {} ({} KB, sha256 {}...) onto {}? [y/N]: ",
+        spec.id,
+        spec.name,
+        spec.firmware,
+        bytes.div_ceil(1024),
+        &digest[..12],
+        target
+    )?;
+    out.flush()?;
+    let reply = read_line_trimmed(stdin)?;
+    Ok(matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+fn print_uf2_flash_success(
+    vol: &Uf2VolumeInfo,
+    spec: &BoardSpec,
+    bytes: usize,
+    sha256: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let board_id = vol.board_id.as_deref().unwrap_or(DEFAULT_UF2_BOARD_ID);
+    writeln!(
+        out,
+        "Flashed '{}' onto {} (UF2 {}, {} bytes, sha256 {}).",
+        spec.id,
+        vol.root.display(),
+        board_id,
+        bytes,
+        &sha256[..12]
+    )?;
+    Ok(())
+}
+
+fn confirm_and_flash(
+    manifest: &BoardManifest,
+    port_name: &str,
+    spec: &BoardSpec,
+    opts: &SetupOptions,
+    inventory: Option<&DeviceInventory>,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if spec.flash_method == "rp2040-uf2" {
+        let mut uf2_opts = opts.clone();
+        uf2_opts.port = Some(port_name.to_string());
+        return run_uf2_board_setup(manifest, inventory, &uf2_opts, spec, stdin, out);
+    }
+
+    ensure_slip_board(spec)?;
+    let image = load_firmware_bytes(spec, opts.firmware_dir.as_deref())?;
+    let digest = sha256_hex(&image);
+
+    if !opts.auto {
+        warn_if_port_busy(port_name, inventory);
+        write!(
+            out,
+            "Flash '{}' ({}) with {} ({} KB, sha256 {}...) onto {}? [y/N]: ",
+            spec.id,
+            spec.name,
+            spec.firmware,
+            image.len().div_ceil(1024),
+            &digest[..12],
+            port_name
+        )?;
+        out.flush()?;
+        let reply = read_line_trimmed(stdin)?;
+        if !matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes") {
+            writeln!(out, "Aborted — no bytes written.")?;
+            return Ok(());
+        }
+    }
+
+    flash_board_and_report(port_name, spec, &image, &digest, out)
+}
+
+fn flash_verified_spec(
+    port_name: &str,
+    spec: &BoardSpec,
+    opts: &SetupOptions,
+    out: &mut dyn Write,
+) -> Result<()> {
+    ensure_slip_board(spec)?;
+    let image = load_firmware_bytes(spec, opts.firmware_dir.as_deref())?;
+    let digest = sha256_hex(&image);
+    flash_board_and_report(port_name, spec, &image, &digest, out)
+}
+
+fn flash_board_and_report(
+    port_or_vol: impl AsRef<Path>,
+    spec: &BoardSpec,
+    image: &[u8],
+    digest: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let target = port_or_vol.as_ref();
+    match flash::flash_board(target, spec, image, &mut print_stderr_progress)? {
+        FlashOutcome::EspSlip(fp) => {
+            let port_name = target.to_string_lossy();
+            print_flash_success(&port_name, spec, &fp, image.len(), digest, out)
+        }
+        FlashOutcome::Rp2040Uf2(vol) => {
+            print_uf2_flash_success(&vol, spec, image.len(), digest, out)
+        }
+    }
+}
+
+fn print_flash_success(
+    port_name: &str,
+    spec: &BoardSpec,
+    fp: &ChipFingerprint,
+    bytes: usize,
+    sha256: &str,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let mac = fp
+        .mac_hex
+        .as_deref()
+        .map(|m| format!(", MAC {m}"))
+        .unwrap_or_default();
+    writeln!(
+        out,
+        "Flashed '{}' onto {} ({}, {:#010x}{mac}, {} bytes, sha256 {}).",
+        spec.id,
+        port_name,
+        fp.family,
+        fp.chip_magic,
+        bytes,
+        &sha256[..12]
+    )?;
+    Ok(())
+}
+
+fn print_fingerprint_report(
+    manifest: &BoardManifest,
+    port_name: &str,
+    fp: &ChipFingerprint,
+    vid_pid: Option<(u16, u16)>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    writeln!(out, "Port:       {port_name}")?;
+    writeln!(out, "Silicon:    {} ({:#010x})", fp.family, fp.chip_magic)?;
+    if let Some(mac) = &fp.mac_hex {
+        writeln!(out, "MAC:        {mac}")?;
+    }
+    let matches = matching_boards_for_fingerprint(manifest, fp, vid_pid);
+    if matches.is_empty() {
+        writeln!(out, "Boards:     (no matching board in manifest)")?;
+    } else {
+        let names: Vec<String> = matches
+            .iter()
+            .map(|b| format!("{} ({})", b.id, b.name))
+            .collect();
+        writeln!(out, "Boards:     {}", names.join(", "))?;
+    }
+    Ok(())
+}
+
+fn print_uf2_report(
+    manifest: &BoardManifest,
+    vol: &Uf2VolumeInfo,
+    out: &mut dyn Write,
+) -> Result<()> {
+    writeln!(out, "Drive:      {}", vol.root.display())?;
+    writeln!(out, "Bootloader: UF2 Bootloader")?;
+    writeln!(
+        out,
+        "Model:      {}",
+        vol.model.as_deref().unwrap_or("(unknown)")
+    )?;
+    writeln!(
+        out,
+        "Board-ID:   {}",
+        vol.board_id.as_deref().unwrap_or("(unknown)")
+    )?;
+    let matches = matching_uf2_boards(manifest, vol.board_id.as_deref());
+    if matches.is_empty() {
+        writeln!(out, "Boards:     (no matching UF2 board in manifest)")?;
+    } else {
+        let names: Vec<String> = matches
+            .iter()
+            .map(|b| format!("{} ({})", b.id, b.name))
+            .collect();
+        writeln!(out, "Boards:     {}", names.join(", "))?;
+    }
+    Ok(())
+}
+
+fn print_rp2040_serial_probe_report(
+    manifest: &BoardManifest,
+    port_name: &str,
+    vid_pid: (u16, u16),
+    uf2_vols: &[Uf2VolumeInfo],
+    out: &mut dyn Write,
+) -> Result<()> {
+    writeln!(out, "Port:       {port_name}")?;
+    writeln!(
+        out,
+        "Device:     RP2040 USB serial device ({:04x}:{:04x})",
+        vid_pid.0, vid_pid.1
+    )?;
+    let matches = manifest.matching_usb(vid_pid.0, vid_pid.1);
+    if !matches.is_empty() {
+        let names: Vec<String> = matches
+            .iter()
+            .map(|b| format!("{} ({})", b.id, b.name))
+            .collect();
+        writeln!(out, "Boards:     {}", names.join(", "))?;
+    }
+    if let Some(vol) = uf2_vols.first() {
+        writeln!(
+            out,
+            "UF2 Drive:  {} (UF2 Bootloader, Model: {}, Board-ID: {})",
+            vol.root.display(),
+            vol.model.as_deref().unwrap_or("-"),
+            vol.board_id.as_deref().unwrap_or("-")
+        )?;
+    } else {
+        writeln!(
+            out,
+            "UF2 Drive:  not mounted (for CircuitPython/Arduino/Suzu boards, hold BOOTSEL while plugging in, or run `suzu setup --board rp2040-matrix --port {port_name}`)"
+        )?;
+    }
+    Ok(())
+}
+
+fn print_no_ports_help(out: &mut dyn Write) -> Result<()> {
+    writeln!(
+        out,
+        "No supported USB serial devices or RPI-RP2 UF2 drives detected."
+    )?;
+    writeln!(
+        out,
+        "Tip: verify your board is plugged in with a data-capable USB cable (or hold BOOTSEL on RP2040), or pass --port <PORT|DRIVE>."
+    )?;
+    Ok(())
+}
+
+fn ensure_slip_board(spec: &BoardSpec) -> Result<()> {
+    match spec.flash_method.as_str() {
+        "esp-slip" => Ok(()),
+        "rp2040-uf2" => bail!(
+            "board '{}' ({}) uses UF2 drag-and-drop flashing (copy '{}' to the '{}' USB drive)",
+            spec.id,
+            spec.name,
+            spec.firmware,
+            spec.uf2_board_id.as_deref().unwrap_or("RPI-RP2")
+        ),
+        other => bail!("board '{}' has unsupported flash_method '{other}'", spec.id),
+    }
+}
+
+fn resolve_board_by_id<'a>(manifest: &'a BoardManifest, id: &str) -> Result<&'a BoardSpec> {
+    if let Some(spec) = manifest.by_id(id) {
+        return Ok(spec);
+    }
+    let valid: Vec<&str> = manifest.boards().iter().map(|b| b.id.as_str()).collect();
+    bail!("unknown board '{id}' (supported: {})", valid.join(", "))
+}
+
+fn expected_uf2_board_id<'a>(
+    manifest: &'a BoardManifest,
+    board_id: Option<&str>,
+) -> Result<&'a str> {
+    let Some(id) = board_id else {
+        return Ok(DEFAULT_UF2_BOARD_ID);
+    };
+    let spec = resolve_board_by_id(manifest, id)?;
+    Ok(spec.uf2_board_id.as_deref().unwrap_or(DEFAULT_UF2_BOARD_ID))
+}
+
+fn matching_uf2_boards<'a>(
+    manifest: &'a BoardManifest,
+    board_id: Option<&str>,
+) -> Vec<&'a BoardSpec> {
+    manifest
+        .boards()
+        .iter()
+        .filter(|b| b.flash_method == "rp2040-uf2")
+        .filter(|b| match (board_id, b.uf2_board_id.as_deref()) {
+            (Some(actual), Some(expected)) => actual == expected || actual.starts_with(expected),
+            (None, _) => true,
+            (Some(_), None) => false,
+        })
+        .collect()
+}
+
+fn resolve_unambiguous_uf2_board(
+    manifest: &BoardManifest,
+    vid_pid: (u16, u16),
+) -> Result<&BoardSpec> {
+    let matches: Vec<&BoardSpec> = manifest
+        .matching_usb(vid_pid.0, vid_pid.1)
+        .into_iter()
+        .filter(|b| b.flash_method == "rp2040-uf2")
+        .collect();
+    match matches.as_slice() {
+        [spec] => Ok(*spec),
+        [] => bail!(
+            "RP2040 USB device ({:04x}:{:04x}) does not match any rp2040-uf2 board in manifest",
+            vid_pid.0,
+            vid_pid.1
+        ),
+        many => {
+            let ids: Vec<&str> = many.iter().map(|b| b.id.as_str()).collect();
+            bail!(
+                "RP2040 USB device ({:04x}:{:04x}) matches multiple boards ({}); pass --board explicitly",
+                vid_pid.0,
+                vid_pid.1,
+                ids.join(", ")
+            )
+        }
+    }
+}
+
+fn pick_uf2_board_for_volume<'a>(
+    manifest: &'a BoardManifest,
+    vol: &Uf2VolumeInfo,
+    auto: bool,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<&'a BoardSpec> {
+    let matches = matching_uf2_boards(manifest, vol.board_id.as_deref());
+    match matches.as_slice() {
+        [] => bail!(
+            "UF2 volume '{}' (Board-ID: {}) does not match any supported board in manifest",
+            vol.root.display(),
+            vol.board_id.as_deref().unwrap_or("unknown")
+        ),
+        [spec] => Ok(*spec),
+        many => {
+            if auto {
+                let ids: Vec<&str> = many.iter().map(|b| b.id.as_str()).collect();
+                bail!(
+                    "UF2 volume '{}' matches multiple boards ({}); pass --board explicitly",
+                    vol.root.display(),
+                    ids.join(", ")
+                );
+            }
+            pick_from_board_list(many, stdin, out)?
+                .ok_or_else(|| anyhow::anyhow!("aborted — no board selected"))
+        }
+    }
+}
+
+fn pick_rp2040_serial_port(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+    spec: &BoardSpec,
+    auto: bool,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Option<String>> {
+    let Ok(ports) = scan_ports(manifest, inventory) else {
+        return Ok(None);
+    };
+    let candidates: Vec<DetectedPort> = ports
+        .into_iter()
+        .filter(|p| p.status != PortStatus::Ignored)
+        .filter(|p| {
+            p.matching_boards.iter().any(|id| id == &spec.id)
+                || p.vid_pid
+                    .is_some_and(|(vid, pid)| is_rp2040_vid_pid(manifest, vid, pid))
+        })
+        .collect();
+    match candidates.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.port.clone())),
+        many if auto => {
+            let names: Vec<&str> = many.iter().map(|p| p.port.as_str()).collect();
+            bail!(
+                "multiple RP2040 serial ports detected ({}); pass --port explicitly",
+                names.join(", ")
+            );
+        }
+        many => {
+            writeln!(out, "Multiple RP2040 serial ports detected:")?;
+            for (idx, p) in many.iter().enumerate() {
+                writeln!(
+                    out,
+                    "  [{}] {:<12} {}",
+                    idx + 1,
+                    p.port,
+                    p.vid_pid_str.as_deref().unwrap_or("-")
+                )?;
+            }
+            Ok(prompt_pick_port(many, stdin, out)?.map(|p| p.port.clone()))
+        }
+    }
+}
+
+fn is_rp2040_vid_pid(manifest: &BoardManifest, vid: u16, pid: u16) -> bool {
+    vid == 0x2e8a
+        || vid == 0x239a
+        || manifest
+            .matching_usb(vid, pid)
+            .iter()
+            .any(|b| b.flash_method == "rp2040-uf2")
+}
+
+fn looks_like_volume_path(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\.\") || trimmed.starts_with("/dev/") {
+        return false;
+    }
+    if is_windows_drive_spec(trimmed) || trimmed.starts_with('/') {
+        return true;
+    }
+    Path::new(trimmed).is_dir()
+}
+
+fn is_windows_drive_spec(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn normalize_volume_path(s: &str) -> PathBuf {
+    let trimmed = s.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        PathBuf::from(format!("{trimmed}\\"))
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn find_port_vid_pid(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+    port_name: &str,
+) -> Option<(u16, u16)> {
+    if let Ok(ports) = scan_ports(manifest, inventory)
+        && let Some(vp) = ports
+            .into_iter()
+            .find(|p| p.port.eq_ignore_ascii_case(port_name))
+            .and_then(|p| p.vid_pid)
+    {
+        return Some(vp);
+    }
+    let available = serialport::available_ports().ok()?;
+    available.into_iter().find_map(|info| {
+        if !info.port_name.eq_ignore_ascii_case(port_name) {
+            return None;
+        }
+        match info.port_type {
+            SerialPortType::UsbPort(usb) => Some((usb.vid, usb.pid)),
+            _ => None,
+        }
+    })
+}
+
+/// Match manifest boards against detected silicon chip magic (narrowed by USB VID:PID if available).
+pub fn matching_boards_for_fingerprint<'a>(
+    manifest: &'a BoardManifest,
+    fp: &ChipFingerprint,
+    vid_pid: Option<(u16, u16)>,
+) -> Vec<&'a BoardSpec> {
+    let magic_matches = manifest.by_chip_magic(fp.chip_magic);
+    if let Some((vid, pid)) = vid_pid {
+        let narrowed: Vec<&BoardSpec> = magic_matches
+            .iter()
+            .copied()
+            .filter(|b| b.matches_vid_pid(vid, pid))
+            .collect();
+        if !narrowed.is_empty() {
+            return narrowed;
+        }
+    }
+    magic_matches
+}
+
+/// Resolve a single unambiguous ESP SLIP board from silicon fingerprint, or abort cleanly.
+pub fn resolve_unambiguous_slip_board<'a>(
+    manifest: &'a BoardManifest,
+    fp: &ChipFingerprint,
+    vid_pid: Option<(u16, u16)>,
+) -> Result<&'a BoardSpec> {
+    let matches = matching_boards_for_fingerprint(manifest, fp, vid_pid);
+    match matches.as_slice() {
+        [] => bail!(
+            "silicon {} ({:#010x}) does not match any supported board in manifest",
+            fp.family,
+            fp.chip_magic
+        ),
+        [spec] => {
+            ensure_slip_board(spec)?;
+            Ok(*spec)
+        }
+        many => {
+            let ids: Vec<&str> = many.iter().map(|b| b.id.as_str()).collect();
+            bail!(
+                "silicon {} ({:#010x}) matches multiple boards ({}); pass --board explicitly",
+                fp.family,
+                fp.chip_magic,
+                ids.join(", ")
+            )
+        }
+    }
+}
+
+fn pick_slip_board_for_fingerprint<'a>(
+    manifest: &'a BoardManifest,
+    fp: &ChipFingerprint,
+    vid_pid: Option<(u16, u16)>,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Option<&'a BoardSpec>> {
+    let matches: Vec<&BoardSpec> = matching_boards_for_fingerprint(manifest, fp, vid_pid)
+        .into_iter()
+        .filter(|b| b.flash_method == "esp-slip")
+        .collect();
+    match matches.as_slice() {
+        [] => bail!(
+            "silicon {} ({:#010x}) does not match any supported board in manifest",
+            fp.family,
+            fp.chip_magic
+        ),
+        [spec] => Ok(Some(*spec)),
+        many => pick_from_board_list(many, stdin, out),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortAction {
+    Probe,
+    Flash,
+    Quit,
+}
+
+fn prompt_pick_port<'a>(
+    ports: &'a [DetectedPort],
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Option<&'a DetectedPort>> {
+    loop {
+        write!(out, "Select port [1-{} or q]: ", ports.len())?;
+        out.flush()?;
+        let line = read_line_trimmed(stdin)?;
+        if line.eq_ignore_ascii_case("q") || line.eq_ignore_ascii_case("quit") {
+            return Ok(None);
+        }
+        if let Ok(idx) = line.parse::<usize>()
+            && (1..=ports.len()).contains(&idx)
+        {
+            return Ok(Some(&ports[idx - 1]));
+        }
+        writeln!(out, "Invalid selection '{line}'.")?;
+    }
+}
+
+fn prompt_port_action(
+    port_name: &str,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<PortAction> {
+    writeln!(out, "Action for {port_name}:")?;
+    writeln!(out, "  1: Fingerprint chip (probe silicon via ROM)")?;
+    writeln!(out, "  2: Flash firmware")?;
+    writeln!(out, "  3: Quit")?;
+    loop {
+        write!(out, "Choice [1-3]: ")?;
+        out.flush()?;
+        match read_line_trimmed(stdin)?.as_str() {
+            "1" => return Ok(PortAction::Probe),
+            "2" => return Ok(PortAction::Flash),
+            "3" | "q" | "Q" => return Ok(PortAction::Quit),
+            other => writeln!(out, "Invalid choice '{other}'.")?,
+        }
+    }
+}
+
+fn pick_board_for_flash<'a>(
+    manifest: &'a BoardManifest,
+    vid_pid: Option<(u16, u16)>,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Option<&'a BoardSpec>> {
+    let flashable_boards: Vec<&BoardSpec> = manifest
+        .boards()
+        .iter()
+        .filter(|b| matches!(b.flash_method.as_str(), "esp-slip" | "rp2040-uf2"))
+        .collect();
+    if flashable_boards.is_empty() {
+        bail!("no flashable boards defined in manifest");
+    }
+    let candidates: Vec<&BoardSpec> = if let Some((vid, pid)) = vid_pid {
+        let matched: Vec<&BoardSpec> = flashable_boards
+            .iter()
+            .copied()
+            .filter(|b| b.matches_vid_pid(vid, pid))
+            .collect();
+        if matched.is_empty() {
+            flashable_boards
+        } else {
+            matched
+        }
+    } else {
+        flashable_boards
+    };
+
+    if candidates.len() == 1 {
+        return Ok(Some(candidates[0]));
+    }
+
+    pick_from_board_list(&candidates, stdin, out)
+}
+
+fn pick_from_board_list<'a>(
+    candidates: &[&'a BoardSpec],
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<Option<&'a BoardSpec>> {
+    writeln!(out, "Select target board:")?;
+    for (idx, b) in candidates.iter().enumerate() {
+        writeln!(out, "  [{}] {:<16} {}", idx + 1, b.id, b.name)?;
+    }
+    loop {
+        write!(out, "Board [1-{} or q]: ", candidates.len())?;
+        out.flush()?;
+        let line = read_line_trimmed(stdin)?;
+        if line.eq_ignore_ascii_case("q") || line.eq_ignore_ascii_case("quit") {
+            return Ok(None);
+        }
+        if let Ok(idx) = line.parse::<usize>()
+            && (1..=candidates.len()).contains(&idx)
+        {
+            return Ok(Some(candidates[idx - 1]));
+        }
+        writeln!(out, "Invalid board choice '{line}'.")?;
+    }
+}
+
+fn read_line_trimmed(stdin: &mut dyn BufRead) -> Result<String> {
+    let mut line = String::new();
+    stdin.read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+fn warn_if_port_busy(port_name: &str, inventory: Option<&DeviceInventory>) {
+    let Some(inv) = inventory else {
+        return;
+    };
+    if let Some(dev) = inv
+        .devices
+        .iter()
+        .find(|d| d.kind == DeviceKind::Serial && d.endpoint.eq_ignore_ascii_case(port_name))
+    {
+        eprintln!(
+            "Warning: {port_name} is currently active in `suzu serve` ({} / {}). Stop `suzu serve` first if opening the port fails.",
+            dev.id, dev.board
+        );
+        return;
+    }
+    if let Some(port) = inv
+        .ports
+        .iter()
+        .find(|p| p.port.eq_ignore_ascii_case(port_name) && p.status == PortStatus::Busy)
+    {
+        eprintln!(
+            "Warning: {port_name} is reported busy by `suzu serve` ({}).",
+            port.detail.as_deref().unwrap_or("busy")
+        );
+    }
+}
+
+fn scan_ports(
+    manifest: &BoardManifest,
+    inventory: Option<&DeviceInventory>,
+) -> Result<Vec<DetectedPort>> {
+    let available = serialport::available_ports().context("failed to enumerate serial ports")?;
+    let mut out = Vec::new();
+    for info in available {
+        let SerialPortType::UsbPort(usb) = info.port_type else {
+            continue;
+        };
+        let matching: Vec<String> = manifest
+            .matching_usb(usb.vid, usb.pid)
+            .into_iter()
+            .map(|b| b.id.clone())
+            .collect();
+        let inv_port = inventory.and_then(|inv| {
+            inv.ports
+                .iter()
+                .find(|p| p.port.eq_ignore_ascii_case(&info.port_name))
+        });
+        let inv_dev = inventory.and_then(|inv| {
+            inv.devices.iter().find(|d| {
+                d.kind == DeviceKind::Serial && d.endpoint.eq_ignore_ascii_case(&info.port_name)
+            })
+        });
+
+        if matching.is_empty() && inv_port.is_none() && inv_dev.is_none() {
+            continue;
+        }
+
+        let (status, detail) = if let Some(dev) = inv_dev {
+            (
+                PortStatus::Live,
+                Some(format!("live in suzu serve: {} ({})", dev.id, dev.board)),
+            )
+        } else if let Some(p) = inv_port {
+            (p.status, p.detail.clone())
+        } else {
+            (PortStatus::Candidate, usb.product)
+        };
+
+        out.push(DetectedPort {
+            port: info.port_name,
+            vid_pid: Some((usb.vid, usb.pid)),
+            vid_pid_str: Some(format!("{:04x}:{:04x}", usb.vid, usb.pid)),
+            status,
+            matching_boards: matching,
+            detail,
+        });
+    }
+    Ok(out)
+}
+
+fn probe_running_service(host: &str) -> Option<DeviceInventory> {
+    let clean_host = host.trim_start_matches("http://").trim_end_matches('/');
+    let addr = clean_host.to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req =
+        format!("GET /api/v1/devices HTTP/1.1\r\nHost: {clean_host}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let code: u16 = head
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    if code != 200 {
+        return None;
+    }
+    serde_json::from_str(body).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::flash::{CHIP_MAGIC_ESP32, CHIP_MAGIC_ESP8266, ChipFamily};
+
+    #[test]
+    fn resolves_unambiguous_slip_board_even_when_usb_bridge_is_shared() {
+        let manifest = BoardManifest::embedded();
+        // 10c4:ea60 (CP2102) matches both esp8266-oled and esp32-tdisplay in boards.toml;
+        // silicon magic disambiguates them cleanly.
+        let cp2102 = Some((0x10c4, 0xea60));
+        let esp8266_fp = ChipFingerprint {
+            family: ChipFamily::Esp8266,
+            chip_magic: CHIP_MAGIC_ESP8266,
+            mac_hex: Some("18:fe:34:11:22:33".into()),
+        };
+        let resolved8266 = resolve_unambiguous_slip_board(&manifest, &esp8266_fp, cp2102).unwrap();
+        assert_eq!(resolved8266.id, "esp8266-oled");
+
+        let esp32_fp = ChipFingerprint {
+            family: ChipFamily::Esp32,
+            chip_magic: CHIP_MAGIC_ESP32,
+            mac_hex: None,
+        };
+        let resolved32 = resolve_unambiguous_slip_board(&manifest, &esp32_fp, cp2102).unwrap();
+        assert_eq!(resolved32.id, "esp32-tdisplay");
+
+        let unknown_fp = ChipFingerprint {
+            family: ChipFamily::Unknown(0xDEAD_BEEF),
+            chip_magic: 0xDEAD_BEEF,
+            mac_hex: None,
+        };
+        assert!(resolve_unambiguous_slip_board(&manifest, &unknown_fp, cp2102).is_err());
+    }
+
+    #[test]
+    fn interactive_prompt_parses_port_and_action_choices() {
+        let ports = vec![DetectedPort {
+            port: "COM99".into(),
+            vid_pid: Some((0x1a86, 0x7523)),
+            vid_pid_str: Some("1a86:7523".into()),
+            status: PortStatus::Candidate,
+            matching_boards: vec!["esp8266-oled".into()],
+            detail: None,
+        }];
+        let mut input = std::io::Cursor::new(b"1\n1\n");
+        let mut out = Vec::new();
+        let picked = prompt_pick_port(&ports, &mut input, &mut out)
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.port, "COM99");
+        let action = prompt_port_action(&picked.port, &mut input, &mut out).unwrap();
+        assert_eq!(action, PortAction::Probe);
+    }
+
+    #[test]
+    fn volume_path_detection_distinguishes_drives_and_serial_ports() {
+        assert!(looks_like_volume_path(r"E:\"));
+        assert!(looks_like_volume_path("G:"));
+        assert!(looks_like_volume_path("/Volumes/RPI-RP2"));
+        assert!(looks_like_volume_path("/media/user/RPI-RP2"));
+        assert_eq!(normalize_volume_path("G:"), PathBuf::from(r"G:\"));
+
+        assert!(!looks_like_volume_path("COM22"));
+        assert!(!looks_like_volume_path(r"\\.\COM22"));
+        assert!(!looks_like_volume_path("/dev/ttyACM0"));
+        assert!(!looks_like_volume_path(""));
+    }
+
+    #[test]
+    fn probe_uf2_volume_path_reports_bootloader_model_and_board_id() {
+        let manifest = BoardManifest::embedded();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("INFO_UF2.TXT"),
+            "UF2 Bootloader v3.0\nModel: Raspberry Pi RP2\nBoard-ID: RPI-RP2\n",
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        probe_uf2_volume_path(&manifest, dir.path(), None, &mut out).unwrap();
+        let report = String::from_utf8(out).unwrap();
+        assert!(report.contains("UF2 Bootloader"));
+        assert!(report.contains("Raspberry Pi RP2"));
+        assert!(report.contains("RPI-RP2"));
+        assert!(report.contains("rp2040-matrix"));
+    }
+
+    #[test]
+    fn rp2040_serial_probe_report_mentions_device_and_bootsel_instructions() {
+        let manifest = BoardManifest::embedded();
+        let mut out = Vec::new();
+        print_rp2040_serial_probe_report(&manifest, "COM22", (0x2e8a, 0x0005), &[], &mut out)
+            .unwrap();
+        let report = String::from_utf8(out).unwrap();
+        assert!(report.contains("RP2040 USB serial device"));
+        assert!(report.contains("2e8a:0005"));
+        assert!(report.contains("BOOTSEL"));
+        assert!(report.contains("not mounted"));
+    }
+
+    #[test]
+    fn uf2_board_setup_flashes_temp_volume_path_with_valid_image() {
+        let manifest = BoardManifest::embedded();
+        let spec = manifest.by_id("rp2040-matrix").unwrap();
+
+        let fw_dir = tempfile::tempdir().unwrap();
+        let mut uf2_bytes = vec![0u8; 512];
+        uf2_bytes[0..4].copy_from_slice(&rp2040_uf2::UF2_MAGIC_START0.to_le_bytes());
+        uf2_bytes[4..8].copy_from_slice(&rp2040_uf2::UF2_MAGIC_START1.to_le_bytes());
+        std::fs::write(fw_dir.path().join(&spec.firmware), &uf2_bytes).unwrap();
+
+        let vol_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            vol_dir.path().join("INFO_UF2.TXT"),
+            "UF2 Bootloader v3.0\nModel: Raspberry Pi RP2\nBoard-ID: RPI-RP2\n",
+        )
+        .unwrap();
+
+        let opts = SetupOptions {
+            auto: true,
+            probe_only: false,
+            port: Some(vol_dir.path().display().to_string()),
+            board: Some("rp2040-matrix".into()),
+            firmware_dir: Some(fw_dir.path().to_path_buf()),
+            host: "127.0.0.1:7899".into(),
+        };
+        let mut stdin = io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        run_uf2_board_setup(&manifest, None, &opts, spec, &mut stdin, &mut out).unwrap();
+
+        let output_text = String::from_utf8(out).unwrap();
+        assert!(output_text.contains("Flashed 'rp2040-matrix'"));
+        assert_eq!(
+            std::fs::read(vol_dir.path().join(&spec.firmware)).unwrap(),
+            uf2_bytes
+        );
+    }
+
+    #[test]
+    fn interactive_slip_picker_uses_fingerprint_before_selection() {
+        let manifest = BoardManifest::embedded();
+        let cp2102 = Some((0x10c4, 0xea60));
+        let esp8266_fp = ChipFingerprint {
+            family: ChipFamily::Esp8266,
+            chip_magic: CHIP_MAGIC_ESP8266,
+            mac_hex: Some("18:fe:34:11:22:33".into()),
+        };
+        let mut stdin = io::Cursor::new(Vec::<u8>::new());
+        let mut out = Vec::new();
+        let picked =
+            pick_slip_board_for_fingerprint(&manifest, &esp8266_fp, cp2102, &mut stdin, &mut out)
+                .unwrap()
+                .unwrap();
+        assert_eq!(picked.id, "esp8266-oled");
+        assert_eq!(picked.flash_method, "esp-slip");
+
+        let esp32_fp = ChipFingerprint {
+            family: ChipFamily::Esp32,
+            chip_magic: CHIP_MAGIC_ESP32,
+            mac_hex: Some("24:6f:28:aa:bb:cc".into()),
+        };
+        let picked32 =
+            pick_slip_board_for_fingerprint(&manifest, &esp32_fp, None, &mut stdin, &mut out)
+                .unwrap()
+                .unwrap();
+        assert_eq!(picked32.id, "esp32-tdisplay");
+        assert_eq!(picked32.flash_method, "esp-slip");
+        assert!(ensure_slip_board(picked32).is_ok());
+
+        let rp2040 = manifest.by_id("rp2040-matrix").unwrap();
+        assert!(ensure_slip_board(rp2040).is_err());
+    }
+}
