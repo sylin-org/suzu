@@ -781,7 +781,13 @@ mod tests {
 
     #[tokio::test]
     async fn attach_identify_and_detach_lifecycle() {
-        let mgr = DeviceManager::new(BoardManifest::embedded());
+        let manifest = BoardManifest::embedded();
+        let expected_ver = manifest
+            .by_id("esp8266-oled")
+            .unwrap()
+            .firmware_version
+            .clone();
+        let mgr = DeviceManager::new(manifest);
         let mut rx = mgr.attach(
             "esp8266-a1".into(),
             "esp8266-oled".into(),
@@ -792,7 +798,10 @@ mod tests {
         );
         let inv = mgr.inventory();
         assert_eq!(inv.devices.len(), 1);
-        assert_eq!(inv.devices[0].update_available.as_deref(), Some("0.1.0"));
+        assert_eq!(
+            inv.devices[0].update_available.as_deref(),
+            Some(expected_ver.as_str())
+        );
 
         mgr.identify("esp8266-a1").await.unwrap();
         assert_eq!(rx.recv().await, Some(DeviceFrame::Id));
@@ -864,13 +873,19 @@ mod tests {
 
     #[test]
     fn semver_update_gate_and_claim_once_per_version() {
-        let mgr = DeviceManager::new(BoardManifest::embedded());
+        let manifest = BoardManifest::embedded();
+        let cur_ver = manifest
+            .by_id("esp8266-oled")
+            .unwrap()
+            .firmware_version
+            .clone();
+        let mgr = DeviceManager::new(manifest);
 
         // Newer dev firmware must never report update_available.
         let _rx_dev = mgr.attach(
             "esp8266-dev".into(),
             "esp8266-oled".into(),
-            "0.2.0-dev".into(),
+            "9.0.0-dev".into(),
             DeviceKind::Serial,
             "COM10".into(),
             Capabilities::default(),
@@ -881,7 +896,7 @@ mod tests {
         let _rx_cur = mgr.attach(
             "esp8266-cur".into(),
             "esp8266-oled".into(),
-            "0.1.0".into(),
+            cur_ver.clone(),
             DeviceKind::Serial,
             "COM11".into(),
             Capabilities::default(),
@@ -899,11 +914,11 @@ mod tests {
         );
         assert_eq!(
             mgr.update_available_for("esp8266-old").as_deref(),
-            Some("0.1.0")
+            Some(cur_ver.as_str())
         );
-        assert!(mgr.try_claim_auto_update("esp8266-old", "0.1.0"));
-        assert!(!mgr.try_claim_auto_update("esp8266-old", "0.1.0"));
-        assert!(mgr.try_claim_auto_update("esp8266-old", "0.2.0"));
+        assert!(mgr.try_claim_auto_update("esp8266-old", &cur_ver));
+        assert!(!mgr.try_claim_auto_update("esp8266-old", &cur_ver));
+        assert!(mgr.try_claim_auto_update("esp8266-old", "9.9.9"));
     }
 
     #[test]

@@ -883,9 +883,15 @@ mod tests {
         while devices.inventory().devices.is_empty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        let target_ver = devices
+            .manifest()
+            .by_id("esp8266-oled")
+            .unwrap()
+            .firmware_version
+            .clone();
         assert_eq!(
             devices.update_available_for("esp8266-old").as_deref(),
-            Some("0.1.0")
+            Some(target_ver.as_str())
         );
         let _ = cancel_tx.send(true);
         timeout(Duration::from_secs(1), task)
@@ -893,7 +899,7 @@ mod tests {
             .unwrap()
             .unwrap();
         // Because auto_update was false, the (chip_id, target_ver) claim is still unused.
-        assert!(devices.try_claim_auto_update("esp8266-old", "0.1.0"));
+        assert!(devices.try_claim_auto_update("esp8266-old", &target_ver));
 
         // 3. Confirmed older `hi` with `auto_update = true` claims once and attempts update
         // (fails harmlessly at missing firmware_dir without opening any serial port).
@@ -920,8 +926,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(devices.inventory().devices.len(), 1);
-        // `run_stream_with_auto_update` already claimed `(esp8266-auto, 0.1.0)` synchronously after attach.
-        assert!(!devices.try_claim_auto_update("esp8266-auto", "0.1.0"));
+        // `run_stream_with_auto_update` already claimed `(esp8266-auto, target_ver)` synchronously after attach.
+        assert!(!devices.try_claim_auto_update("esp8266-auto", &target_ver));
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = cancel_tx.send(true);
         timeout(Duration::from_secs(1), task)

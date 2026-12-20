@@ -72,7 +72,7 @@ void apply_brightness(const suzu::Core& core) {
 void emit_hi() {
     Serial.print("hi ");
     Serial.print(g_chip_id);
-    Serial.print(" esp8266-oled 0.1.0 faces=");
+    Serial.print(" esp8266-oled 0.1.1 faces=");
     Serial.println(g_active_face.id());
 }
 

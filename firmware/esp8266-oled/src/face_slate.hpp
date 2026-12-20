@@ -26,8 +26,9 @@ public:
         const suzu::State st = core.state();
         if ((st == suzu::State::Monitor || st == suzu::State::NamedIdle) &&
             core.has_host_name() &&
-            sanitized_len(core.host_name()) > SPINE_VIEW_CHARS) {
-            return 250;
+            static_cast<int32_t>(sanitized_len(core.host_name())) * profont12::CHAR_W >
+                SPINE_VIEW_PX) {
+            return marquee_.holding ? MARQUEE_HOLD_POLL_MS : MARQUEE_STEP_MS;
         }
         if (st == suzu::State::UnnamedIdle || st == suzu::State::NamedIdle) {
             return 2000;
@@ -77,9 +78,22 @@ public:
     }
 
 private:
-    static constexpr size_t SPINE_VIEW_CHARS = 20;
+    static constexpr int16_t SPINE_PAD = 3;
+    static constexpr int16_t SPINE_VIEW_PX = 128 - (SPINE_PAD * 2);
+    static constexpr uint32_t MARQUEE_STEP_MS = 55;
+    static constexpr uint32_t MARQUEE_HOLD_MS = 5000;
+    static constexpr uint32_t MARQUEE_HOLD_POLL_MS = 100;
     static constexpr int16_t CANVAS_W = 48;
     static constexpr size_t MAX_SYS_ROWS = 4;
+
+    struct MarqueeState {
+        char last_name[suzu::MAX_VAL + 1] = {};
+        int32_t offset_px = 0;
+        int8_t dir = 1;
+        bool holding = true;
+        uint32_t phase_ms = 0;
+    };
+    mutable MarqueeState marquee_{};
 
     struct Layout {
         bool invert;
@@ -325,11 +339,76 @@ private:
         return out;
     }
 
-    static void draw_spine(Adafruit_SSD1306& d,
-                           const Layout& lay,
-                           const suzu::Core& core,
+    int32_t update_marquee(const char* name,
+                           size_t len,
                            uint32_t now_ms,
-                           bool quiet) {
+                           bool quiet) const {
+        const int32_t total_px = static_cast<int32_t>(len) * profont12::CHAR_W;
+        const int32_t max_px = total_px - SPINE_VIEW_PX;
+        if (max_px <= 0 || quiet) {
+            if (std::strcmp(marquee_.last_name, name) != 0) {
+                std::strncpy(marquee_.last_name, name, sizeof(marquee_.last_name) - 1);
+                marquee_.last_name[sizeof(marquee_.last_name) - 1] = '\0';
+            }
+            marquee_.offset_px = 0;
+            marquee_.dir = 1;
+            marquee_.holding = true;
+            marquee_.phase_ms = now_ms;
+            return 0;
+        }
+
+        if (std::strcmp(marquee_.last_name, name) != 0) {
+            std::strncpy(marquee_.last_name, name, sizeof(marquee_.last_name) - 1);
+            marquee_.last_name[sizeof(marquee_.last_name) - 1] = '\0';
+            marquee_.offset_px = 0;
+            marquee_.dir = 1;
+            marquee_.holding = true;
+            marquee_.phase_ms = now_ms;
+            return 0;
+        }
+
+        if (marquee_.offset_px > max_px) {
+            marquee_.offset_px = max_px;
+        }
+
+        const uint32_t elapsed = static_cast<uint32_t>(now_ms - marquee_.phase_ms);
+        if (marquee_.holding) {
+            if (elapsed >= MARQUEE_HOLD_MS) {
+                marquee_.holding = false;
+                marquee_.phase_ms = now_ms;
+                marquee_.offset_px += marquee_.dir;
+                if (marquee_.offset_px >= max_px) {
+                    marquee_.offset_px = max_px;
+                    marquee_.dir = -1;
+                    marquee_.holding = true;
+                } else if (marquee_.offset_px <= 0) {
+                    marquee_.offset_px = 0;
+                    marquee_.dir = 1;
+                    marquee_.holding = true;
+                }
+            }
+        } else if (elapsed >= MARQUEE_STEP_MS) {
+            marquee_.phase_ms = now_ms;
+            marquee_.offset_px += marquee_.dir;
+            if (marquee_.offset_px >= max_px) {
+                marquee_.offset_px = max_px;
+                marquee_.dir = -1;
+                marquee_.holding = true;
+            } else if (marquee_.offset_px <= 0) {
+                marquee_.offset_px = 0;
+                marquee_.dir = 1;
+                marquee_.holding = true;
+            }
+        }
+
+        return marquee_.offset_px;
+    }
+
+    void draw_spine(Adafruit_SSD1306& d,
+                    const Layout& lay,
+                    const suzu::Core& core,
+                    uint32_t now_ms,
+                    bool quiet) const {
         const int16_t bx = lay.band_x();
         if (!core.has_host_name()) {
             // Subtle 2x2 dot when idle without host name
@@ -343,14 +422,21 @@ private:
             return;
         }
 
-        const size_t offset =
-            suzu::bounce_scroll_offset(len, SPINE_VIEW_CHARS, now_ms, 280, quiet);
-        const size_t vis_len =
-            (len - offset > SPINE_VIEW_CHARS) ? SPINE_VIEW_CHARS : (len - offset);
-        const int16_t start = 3;
+        const int32_t offset_px = update_marquee(buf, len, now_ms, quiet);
+        const int16_t v_min = SPINE_PAD;
+        const int16_t v_max = SPINE_PAD + SPINE_VIEW_PX - 1;
 
-        for (size_t i = 0; i < vis_len; ++i) {
-            const uint8_t ch = static_cast<uint8_t>(buf[offset + i]);
+        for (size_t i = 0; i < len; ++i) {
+            const int32_t glyph_v =
+                static_cast<int32_t>(v_min) +
+                static_cast<int32_t>(i * profont12::CHAR_W) - offset_px;
+            if (glyph_v + profont12::CHAR_W <= v_min) {
+                continue;
+            }
+            if (glyph_v > v_max) {
+                break;
+            }
+            const uint8_t ch = static_cast<uint8_t>(buf[i]);
             const uint8_t idx = (ch >= profont12::FIRST_CH && ch <= profont12::LAST_CH)
                                     ? static_cast<uint8_t>(ch - profont12::FIRST_CH)
                                     : static_cast<uint8_t>('?' - profont12::FIRST_CH);
@@ -362,12 +448,15 @@ private:
                 }
                 for (int16_t col = 0; col < profont12::CHAR_W; ++col) {
                     if (bits & (0x80u >> col)) {
-                        const int16_t v =
-                            start + static_cast<int16_t>(i * profont12::CHAR_W) + col;
+                        const int32_t v = glyph_v + col;
+                        if (v < v_min || v > v_max) {
+                            continue;
+                        }
+                        const int16_t vi = static_cast<int16_t>(v);
                         if (lay.text_flip) {
-                            px(d, lay, bx + 1 + row, 127 - v);
+                            px(d, lay, bx + 1 + row, 127 - vi);
                         } else {
-                            px(d, lay, bx + 14 - row, v);
+                            px(d, lay, bx + 14 - row, vi);
                         }
                     }
                 }
