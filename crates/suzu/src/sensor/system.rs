@@ -1,4 +1,4 @@
-//! Built-in OS telemetry sensor (CPU, RAM, disk, Windows GPU).
+//! Built-in OS telemetry sensor (CPU, RAM, disk, Windows/Linux GPU).
 //!
 //! Primes the CPU counter once at startup and discards the initial reading
 //! so the first sample never reports a cold-prime 100% spike.
@@ -190,9 +190,117 @@ mod gpu {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod gpu {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    use super::parse_gpu_percent;
+
+    enum LinuxGpuSource {
+        /// AMD (and compatible DRM drivers) exposing `/sys/class/drm/card*/device/gpu_busy_percent`.
+        Sysfs(Vec<PathBuf>),
+        /// NVIDIA driver queried via `nvidia-smi`.
+        Nvidia(PathBuf),
+        /// No supported GPU telemetry source detected (zero per-tick overhead).
+        None,
+    }
+
+    static SOURCE: OnceLock<LinuxGpuSource> = OnceLock::new();
+
+    fn detect() -> LinuxGpuSource {
+        let mut sysfs_paths = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if !name_str.starts_with("card") || name_str.contains('-') {
+                    continue;
+                }
+                let busy = entry.path().join("device/gpu_busy_percent");
+                if let Ok(raw) = std::fs::read_to_string(&busy)
+                    && parse_gpu_percent(&raw).is_some()
+                {
+                    sysfs_paths.push(busy);
+                }
+            }
+        }
+        if !sysfs_paths.is_empty() {
+            sysfs_paths.sort();
+            return LinuxGpuSource::Sysfs(sysfs_paths);
+        }
+
+        for candidate in [
+            "/usr/bin/nvidia-smi",
+            "/usr/local/bin/nvidia-smi",
+            "nvidia-smi",
+        ] {
+            let path = PathBuf::from(candidate);
+            if query_nvidia(&path).is_some() {
+                return LinuxGpuSource::Nvidia(path);
+            }
+        }
+
+        LinuxGpuSource::None
+    }
+
+    fn query_nvidia(bin: &PathBuf) -> Option<u8> {
+        let output = Command::new(bin)
+            .args([
+                "--query-gpu=utilization.gpu",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_gpu_percent(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    pub fn capture() -> Option<u8> {
+        match SOURCE.get_or_init(detect) {
+            LinuxGpuSource::Sysfs(paths) => paths
+                .iter()
+                .filter_map(|p| std::fs::read_to_string(p).ok())
+                .filter_map(|raw| parse_gpu_percent(&raw))
+                .max(),
+            LinuxGpuSource::Nvidia(bin) => query_nvidia(bin),
+            LinuxGpuSource::None => None,
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod gpu {
     pub fn capture() -> Option<u8> {
         None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_gpu_percent(raw: &str) -> Option<u8> {
+    raw.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim().trim_end_matches('%').trim();
+            let val: f32 = trimmed.parse().ok()?;
+            val.is_finite().then(|| val.clamp(0.0, 100.0).round() as u8)
+        })
+        .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_gpu_percent;
+
+    #[test]
+    fn parses_single_multi_and_invalid_gpu_outputs() {
+        assert_eq!(parse_gpu_percent("0\n"), Some(0));
+        assert_eq!(parse_gpu_percent(" 42 \n"), Some(42));
+        assert_eq!(parse_gpu_percent("15\n88\n32\n"), Some(88));
+        assert_eq!(parse_gpu_percent("104.2%\n"), Some(100));
+        assert_eq!(parse_gpu_percent("[N/A]\n"), None);
+        assert_eq!(parse_gpu_percent(""), None);
     }
 }
