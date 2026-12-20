@@ -6,6 +6,12 @@
 
 **A tiny, plug-and-play presence display service for any computer.**
 
+[![CI](https://github.com/sylin-org/suzu/actions/workflows/ci.yml/badge.svg)](https://github.com/sylin-org/suzu/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/sylin-org/suzu)](https://github.com/sylin-org/suzu/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/suzu)](https://crates.io/crates/suzu)
+[![npm](https://img.shields.io/npm/v/%40sylin-org%2Fsuzu)](https://www.npmjs.com/package/@sylin-org/suzu)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 </div>
 
 Plug a cheap USB display into a server or workstation — or open a console monitor with `suzu pulse` — and get live machine status and timed service alerts out of the box, with zero configuration.
@@ -56,10 +62,16 @@ Uninstall cleanly with `./install.sh --uninstall`.
 ### Windows (`x86_64`)
 
 ```powershell
+irm https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/windows/install.ps1 | iex
+```
+
+Or from a downloaded release zip / repo checkout (pass `-AutoStart` to register a login task, `-Uninstall` to remove cleanly):
+
+```powershell
 .\packaging\windows\install.ps1 -AutoStart
 ```
 
-Installs `suzu.exe` into `%LOCALAPPDATA%\Programs\Suzu`, adds it to your user `PATH`, and (with `-AutoStart`) registers a login task. Uninstall with `-Uninstall`.
+Installs `suzu.exe` into `%LOCALAPPDATA%\Programs\Suzu` and adds it to your user `PATH`.
 
 ### Cargo (`crates.io`)
 
@@ -67,13 +79,16 @@ Installs `suzu.exe` into `%LOCALAPPDATA%\Programs\Suzu`, adds it to your user `P
 cargo install suzu
 ```
 
-Self-contained — includes the `/app/` web UI, `boards.toml`, and all three embedded board firmwares.
+Self-contained — includes the `/app/` web UI, all `devices/*/` manifests, and embedded C++ board firmwares.
 
 ### npm (`@sylin-org/suzu`)
 
 ```sh
 npm install -g @sylin-org/suzu
 suzu serve
+
+# Or run on demand without installing globally:
+npx @sylin-org/suzu pulse
 ```
 
 ## Commands
