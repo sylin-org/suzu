@@ -248,7 +248,10 @@ mod tests {
             ..Default::default()
         });
         let t0 = Instant::now();
-        assert!(mon.evaluate(&sample(100, 100, 100, Some(100)), t0).is_empty());
+        assert!(
+            mon.evaluate(&sample(100, 100, 100, Some(100)), t0)
+                .is_empty()
+        );
         assert!(
             mon.evaluate(
                 &sample(100, 100, 100, Some(100)),
