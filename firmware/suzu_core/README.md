@@ -19,9 +19,27 @@
 From the repository root:
 
 ```sh
+# Linux / macOS (GCC/Clang)
 g++ -std=c++17 -Wall -Wextra -Werror -pedantic \
     firmware/suzu_core/suzu_core.cpp \
     firmware/suzu_core/test_suzu_core.cpp \
     -o test_suzu_core
 ./test_suzu_core
 ```
+
+```powershell
+# Windows (MSVC Developer Command Prompt)
+cl /nologo /std:c++17 /EHsc /W4 /WX firmware\suzu_core\suzu_core.cpp firmware\suzu_core\test_suzu_core.cpp /Fe:test_suzu_core.exe
+.\test_suzu_core.exe
+```
+
+## Building Board Firmwares
+
+Requires PlatformIO (`scripts/setup-dev.ps1 -WithFirmware` or `scripts/setup-dev.sh --with-firmware`):
+
+```sh
+python3 tools/build_firmware.py --board all
+python3 tools/build_firmware.py --board esp8266-oled   # or rp2040-matrix, esp32-tdisplay
+```
+
+Built `.bin`/`.uf2` images are staged into `firmware/dist/` and embedded into `suzu` on the next Rust build.

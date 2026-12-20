@@ -8,25 +8,38 @@
 
 </div>
 
-Plug a cheap USB display into a server or workstation — or open a console monitor with `suzu pulse` — and get useful machine status and timed service alerts out of the box, with zero configuration.
+Plug a cheap USB display into a server or workstation — or open a console monitor with `suzu pulse` — and get live machine status and timed service alerts out of the box, with zero configuration.
 
-## How it works
+## How It Works
 
-1. **Install and run the service:** `suzu serve` (loopback `127.0.0.1:7899`, zero config).
-2. **Plug in a supported USB display:** `suzu list` shows live and candidate devices; `suzu setup` fingerprints and flashes new or outdated boards safely (or `suzu setup auto`). Confirmed Suzu devices auto-update hands-free when newer firmware is embedded.
+1. **Install and run the service:** `suzu serve` binds `127.0.0.1:7899` with zero config.
+2. **Plug in a supported USB display:** `suzu list` shows live and candidate ports. New or non-Suzu boards are never flashed blindly — confirm once via `suzu setup`, `suzu setup auto`, or the **Flash** button in `/app/`. Confirmed Suzu devices auto-update hands-free whenever newer firmware is embedded.
 3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU (Windows PDH, Linux AMD/DRM sysfs, Linux NVIDIA `nvidia-smi`), and any custom metrics.
-4. **Idle mode:** When the host powers down or `suzu serve` stops while USB power remains, displays glide into a quiet ambient idle animation while keeping the server name in RAM until power is lost or the device is unplugged. Fresh power-on starts in unnamed idle.
-5. **Timed event overlays:** Any script, cron job, service, or AI agent can emit an event that briefly overrides monitor mode and returns cleanly:
+4. **Idle mode:** When the host powers down or `suzu serve` stops while USB power remains, displays glide into an ambient idle animation while retaining the server name in RAM until power is lost or the board is unplugged. Fresh power-on starts in unnamed idle.
+5. **Timed event overlays:** Any script, cron job, service, or AI agent can emit an alert that overrides monitor mode for a few seconds and returns cleanly:
    ```sh
    suzu warn cpu.load 96
    suzu ok backup "Finished in 42s"
    suzu run backup -- restic backup /data
    ```
-6. **Zero-hardware displays:** Run `suzu pulse` for a dynamically resizing full-screen console monitor, or open `http://127.0.0.1:7899/app/` for the live web app and virtual display.
+6. **Zero-hardware displays:** Run `suzu pulse` for a full-screen responsive terminal monitor, or open `http://127.0.0.1:7899/app/` for the live web app, virtual display, and device controls.
+
+## Supported Displays
+
+All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only) and embedded directly inside the `suzu` binary.
+
+| Board ID | Hardware | Built-in Face | Highlights |
+| --- | --- | --- | --- |
+| `esp8266-oled` | ESP8266 + 128×64 dual-color SSD1306 OLED | **Slate** | Adaptive 3↔4 row GPU layout, pixel-exact ProFont 12 spine with smooth 1 px marquee & 5 s end holds, ±1 px burn-in orbit, runtime rotation |
+| `esp32-tdisplay` | LilyGO T-Display ESP32 (240×135 ST7789 TFT) | **Aurora** | 2×2 color metric cards, ProFont 12/15/22 typography, midnight aurora idle, WiFi/BT stripped |
+| `rp2040-matrix` | Waveshare RP2040 5×5 WS2812 RGB Matrix | **Lake** | Load-reactive fireflies (speed & color track `sys.*`), dynamic water glow, expanding overlay ripples, hands-free UF2 updates |
+| *(no hardware)* | Any terminal or browser | **Pulse** / **`/app/`** | Full-screen `suzu pulse` TUI with sparklines; zero-build `/app/` web app with virtual display & inline controls |
 
 ## Install
 
-### Linux (`x86_64`, 32-bit `i686`, `aarch64` — Debian, Ubuntu, Arch/CachyOS, Alpine)
+### Linux (`x86_64`, 32-bit `i686`, `aarch64`)
+
+Works on Debian 12/13, Ubuntu 22.04+, Arch/CachyOS, Fedora, and Alpine (`systemd` or `OpenRC`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/linux/install.sh | sh
@@ -48,6 +61,14 @@ Uninstall cleanly with `./install.sh --uninstall`.
 
 Installs `suzu.exe` into `%LOCALAPPDATA%\Programs\Suzu`, adds it to your user `PATH`, and (with `-AutoStart`) registers a login task. Uninstall with `-Uninstall`.
 
+### Cargo (`crates.io`)
+
+```sh
+cargo install suzu
+```
+
+Self-contained — includes the `/app/` web UI, `boards.toml`, and all three embedded board firmwares.
+
 ### npm (`@sylin-org/suzu`)
 
 ```sh
@@ -55,9 +76,36 @@ npm install -g @sylin-org/suzu
 suzu serve
 ```
 
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `suzu serve [--no-ui] [--no-auto-update] [--config PATH] [--firmware-dir DIR]` | Run the loopback daemon on `127.0.0.1:7899` |
+| `suzu pulse [--host URL]` | Full-screen responsive terminal monitor |
+| `suzu list` | List live Suzu devices and candidate/busy ports |
+| `suzu setup` / `suzu setup auto` / `suzu setup --probe-only` | Safe silicon-verified onboarding, flashing, and tuning |
+| `suzu info\|ok\|warn\|error <key> [text…]` | Emit a timed overlay event |
+| `suzu set <key> <value…>` / `suzu del <key>` | Set or clear a custom monitor metric |
+| `suzu run <key> -- <command…>` | Wrap a command; emit start + ok/error overlay automatically |
+| `suzu state` / `suzu log` / `suzu quiet on\|off` | Inspect state, recent 50 events, or toggle quiet mode |
+| `suzu mcp` | Lightweight stdio MCP server (`suzu_cmd`) |
+| `suzu -` | Execute newline-delimited commands from stdin |
+
+## HTTP API & MCP
+
+`suzu serve` listens on loopback only (`127.0.0.1:7899`) and splits the API (`/api/v1/*`) from the optional static web app (`/app/*`, disable with `--no-ui`). See [`docs/protocol.md`](docs/protocol.md) for the full wire and HTTP reference.
+
+- `GET /api/v1/state` — current hostname, metrics, quiet flag, and active overlay
+- `GET /api/v1/devices` — live devices and candidate/busy/updating USB ports
+- `GET /api/v1/events` — Server-Sent Events stream (`state`, `log`, `devices`)
+- `POST /api/v1/cmd` — execute newline-delimited commands (`warn disk.root 94%`)
+- `POST /api/v1/devices/{id}/id` — visually identify a physical unit for 3 s
+- `POST /api/v1/devices/{target}/flash` — silicon-verify and flash a port or device
+- `suzu mcp` — stdio MCP server exposing the same command grammar as `suzu_cmd`
+
 ## Build from Source & Cross-Compile
 
-Prebuilt C++ board firmwares are already committed under `firmware/dist/` and embedded into the `suzu` binary, so you only need Rust (plus Docker if cross-building Linux targets).
+Prebuilt C++ board firmwares are committed under `firmware/dist/` and embedded into the `suzu` binary, so you only need Rust (plus Docker for Linux cross-builds).
 
 ### 1. Set up the dev environment
 
@@ -73,79 +121,44 @@ Prebuilt C++ board firmwares are already committed under `firmware/dist/` and em
 
 ### 2. Build release binaries & clean `target/`
 
-All build scripts stage stripped binaries, release archives, and `SHA256SUMS.txt` into `dist/` and **automatically clean up Rust's `target/` directory** so it doesn't leave gigabytes of build artifacts behind (pass `-KeepTarget` / `--keep-target` to retain it):
+All build scripts stage stripped binaries, release archives, and `SHA256SUMS.txt` into `dist/` and **automatically clean up Rust's `target/` directory** afterwards (pass `-KeepTarget` / `--keep-target` to retain it):
 
 ```powershell
-# Windows: build host binary & clean target/
-.\scripts\build.ps1
-
-# Windows: build the full fleet (windows-x86_64 + linux-x86_64 + 32-bit linux-i686)
-.\scripts\build.ps1 -Target fleet
-
-# Windows: build all targets (adds linux-aarch64)
-.\scripts\build.ps1 -Target all
-
-# Reclaim target/ (and Docker/PlatformIO build caches with -PurgeCaches)
+.\scripts\build.ps1                       # Windows x86_64 release & clean target/
+.\scripts\build.ps1 -Target fleet         # windows-x86_64 + linux-x86_64 + 32-bit linux-i686
+.\scripts\build.ps1 -Target all           # Adds linux-aarch64
 .\scripts\build.ps1 -CleanOnly -PurgeCaches
 ```
 
 ```sh
-# Linux: build host release, fleet (x86_64 + i686), or all targets
-./scripts/build.sh
-./scripts/build.sh --target fleet
-./scripts/build.sh --target all
+./scripts/build.sh                        # Host Linux release & clean target/
+./scripts/build.sh --target fleet         # linux-x86_64 + 32-bit linux-i686
+./scripts/build.sh --target all           # Adds linux-aarch64
 ./scripts/build.sh --clean-only --purge-caches
 ```
 
-Linux targets are built inside `rust:slim-bookworm` (Debian 12, glibc 2.36), so a single `linux-x86_64` binary runs on Debian 12/13, Ubuntu 22.04+, and Arch/CachyOS, and `linux-i686` targets 32-bit x86 machines (like Intel Atom thin clients and laptops).
+Linux targets compile inside `rust:slim-bookworm` (Debian 12, glibc 2.36), so one `linux-x86_64` binary runs across Debian 12/13, Ubuntu 22.04+, and Arch/CachyOS, and `linux-i686` supports 32-bit x86 hardware (such as Intel Atom thin clients and laptops).
 
 ### 3. Publish a Release (GitHub, crates.io, npm)
 
-All publish commands run in **Plan (dry-run) mode by default** and require `--execute` to make remote changes:
+All publish commands run in **Plan (dry-run) mode by default** and require `--execute` to touch remote registries:
 
 ```powershell
-# 1. Build all targets into dist/
 .\scripts\build.ps1 -Target all
-
-# 2. Bake dist/ SHA-256 hashes into npm checksums.json, run launcher tests, and pack .tgz
-.\scripts\publish.ps1 prepare-npm
-
-# 3. Verify crates.io package (stages boards.toml + firmware/dist/* automatically, cleans up after)
-.\scripts\publish.ps1 crate                # dry-run
-.\scripts\publish.ps1 crate --execute      # publish to crates.io
-
-# 4. Create draft GitHub Release, inspect, then publish
-.\scripts\publish.ps1 github               # plan
-.\scripts\publish.ps1 github --execute     # create draft release
-
-# 5. Publish checksum-bound @sylin-org/suzu to npm (verifies GitHub Release exists first)
-.\scripts\publish.ps1 npm                  # plan (supports repo-local local/.npmrc)
-.\scripts\publish.ps1 npm --execute --otp 123456
+.\scripts\publish.ps1 prepare-npm         # Bake SHA-256 checksums, run launcher tests, npm pack
+.\scripts\publish.ps1 crate               # Dry-run crates.io package & verify (--execute to publish)
+.\scripts\publish.ps1 github              # Print GitHub Release plan (--execute to create draft)
+.\scripts\publish.ps1 npm                 # Print npm plan (--execute to publish; checks GitHub Release first)
 ```
-
-## Commands
-
-| Command | Purpose |
-| --- | --- |
-| `suzu serve [--no-ui] [--config PATH]` | Run the daemon on `127.0.0.1:7899` |
-| `suzu pulse [--host URL]` | Full-screen responsive console monitor |
-| `suzu list` | List live Suzu devices and candidate/busy ports |
-| `suzu setup` / `suzu setup auto` | Interactive safe device onboarding, flashing, and tuning |
-| `suzu info\|ok\|warn\|error <key> [text…]` | Emit a timed overlay event |
-| `suzu set <key> <value…>` / `suzu del <key>` | Set or clear a custom monitor metric |
-| `suzu run <key> -- <command…>` | Wrap a command; emit start + ok/error overlay automatically |
-| `suzu state` / `suzu log` / `suzu quiet on\|off` | Inspect state, recent 50 events, or toggle quiet mode |
-| `suzu mcp` | Lightweight stdio MCP server (`suzu_cmd`) |
-| `suzu -` | Execute newline-delimited commands from stdin |
 
 ## Architecture
 
 Suzu is a single-binary **5-context DDD monolith** — see [`DESIGN.md`](DESIGN.md) and [`docs/protocol.md`](docs/protocol.md).
 
 - **`snapshot`** — Pure in-memory state core (`watch<Arc<Snapshot>>`): hostname, expiring metrics, severity-aware timed overlay, 50-event ring, per-device config.
-- **`sensor`** — Built-in OS metrics capture (CPU, RAM, disk, GPU).
+- **`sensor`** — Built-in OS metrics capture (CPU, RAM, disk, Windows/Linux GPU).
 - **`ingest`** — Loopback HTTP API (`/api/v1/*`), optional static web app (`/app/*`), command parser, MCP.
-- **`device`** — Embedded `boards.toml` manifest, USB discovery, silicon-fingerprinted flashing, active device handlers (USB serial, SSE streams, `suzu pulse`).
+- **`device`** — Embedded `boards.toml` manifest, USB discovery, silicon-fingerprinted flashing & auto-update, active device handlers (USB serial, SSE streams, `suzu pulse`).
 - **`composer`** — Watches `Snapshot` and dispatches rate-quantized, capability-filtered deltas to active devices.
 
 ## License
