@@ -50,6 +50,7 @@ pub struct Config {
     pub listen: String,
     pub host_name: Option<String>,
     pub overlay_secs: u64,
+    pub sample_ms: u64,
     #[serde(default = "default_true")]
     pub auto_update: bool,
     pub devices_dir: Option<PathBuf>,
@@ -68,6 +69,7 @@ impl Default for Config {
             listen: DEFAULT_LISTEN.into(),
             host_name: None,
             overlay_secs: 6,
+            sample_ms: 1000,
             auto_update: true,
             devices_dir: None,
             ignored_ports: Vec::new(),
@@ -151,6 +153,10 @@ impl Config {
 
     pub fn overlay_duration(&self) -> Duration {
         Duration::from_secs(self.overlay_secs.clamp(1, 60))
+    }
+
+    pub fn sample_interval(&self) -> Duration {
+        Duration::from_millis(self.sample_ms.clamp(250, 60_000))
     }
 
     pub fn ttl_for_key(&self, key: &str) -> Option<Duration> {
@@ -247,10 +253,14 @@ mod tests {
     fn auto_update_defaults_true_and_parses_false() {
         let minimal: Config = toml::from_str("").unwrap();
         assert!(minimal.auto_update);
+        assert_eq!(minimal.sample_interval(), Duration::from_secs(1));
         assert!(minimal.alerts.enabled);
         assert_eq!(minimal.alerts.cpu_warn, Some(95));
         assert_eq!(minimal.alerts.disk_warn, Some(90));
         assert_eq!(minimal.alerts.gpu_warn, None);
+
+        let fast: Config = toml::from_str("sample_ms = 50\n").unwrap();
+        assert_eq!(fast.sample_interval(), Duration::from_millis(250));
 
         let disabled: Config =
             toml::from_str("auto_update = false\n[alerts]\nenabled = false\ndisk_warn = 85\n")

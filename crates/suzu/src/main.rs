@@ -390,7 +390,7 @@ async fn run_serve(
     // 2. Built-in OS telemetry sensor + zero-config threshold nudges
     let sensor_task = tokio::spawn(sensor::system::run(
         store.clone(),
-        sensor::system::DEFAULT_SAMPLE_INTERVAL,
+        cfg.sample_interval(),
         cfg.alerts.clone(),
         shutdown_rx.clone(),
     ));

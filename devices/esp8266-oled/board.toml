@@ -10,6 +10,6 @@ post_reset_ms = 200
 firmware = "esp8266-oled.bin"
 firmware_version = "0.1.2"
 default_want = ["host.", "sys.", "progress.", "cfg."]
-default_hz = 2
+default_hz = 5
 default_max = 128
 faces = ["slate"]

@@ -12,7 +12,8 @@ use crate::config::AlertsConfig;
 use crate::sensor::alerts::ThresholdMonitor;
 use crate::snapshot::SnapshotStore;
 
-pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const DISK_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 pub struct SystemSample {
     pub cpu: Option<u8>,
@@ -24,6 +25,8 @@ pub struct SystemSample {
 pub struct SystemProbe {
     sys: System,
     disks: Disks,
+    last_disk_refresh: Option<Instant>,
+    cached_disk: Option<u8>,
 }
 
 impl SystemProbe {
@@ -32,13 +35,18 @@ impl SystemProbe {
         sys.refresh_cpu_usage();
         sys.refresh_memory();
         let disks = Disks::new_with_refreshed_list();
-        Self { sys, disks }
+        Self {
+            sys,
+            disks,
+            last_disk_refresh: None,
+            cached_disk: None,
+        }
     }
 
     pub fn sample(&mut self) -> SystemSample {
+        let now = Instant::now();
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.disks.refresh_list();
 
         let raw_cpu = self.sys.global_cpu_info().cpu_usage();
         let cpu = raw_cpu
@@ -49,16 +57,24 @@ impl SystemProbe {
         let mem = (total_mem > 0)
             .then(|| ((self.sys.used_memory().saturating_mul(100)) / total_mem).min(100) as u8);
 
-        let disk = self
-            .disks
-            .list()
-            .iter()
-            .filter(|d| d.total_space() > 0)
-            .max_by_key(|d| d.total_space())
-            .map(|d| {
-                let used = d.total_space().saturating_sub(d.available_space());
-                ((used.saturating_mul(100)) / d.total_space()).min(100) as u8
-            });
+        let disk_due = self
+            .last_disk_refresh
+            .is_none_or(|t| now.saturating_duration_since(t) >= DISK_REFRESH_INTERVAL);
+        if disk_due {
+            self.disks.refresh_list();
+            self.cached_disk = self
+                .disks
+                .list()
+                .iter()
+                .filter(|d| d.total_space() > 0)
+                .max_by_key(|d| d.total_space())
+                .map(|d| {
+                    let used = d.total_space().saturating_sub(d.available_space());
+                    ((used.saturating_mul(100)) / d.total_space()).min(100) as u8
+                });
+            self.last_disk_refresh = Some(now);
+        }
+        let disk = self.cached_disk;
 
         let gpu = gpu::capture();
 
@@ -205,15 +221,18 @@ mod gpu {
 mod gpu {
     use std::path::PathBuf;
     use std::process::Command;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
 
     use super::parse_gpu_percent;
+
+    const NVIDIA_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
     enum LinuxGpuSource {
         /// AMD (and compatible DRM drivers) exposing `/sys/class/drm/card*/device/gpu_busy_percent`.
         Sysfs(Vec<PathBuf>),
-        /// NVIDIA driver queried via `nvidia-smi`.
-        Nvidia(PathBuf),
+        /// NVIDIA driver queried via `nvidia-smi` (throttled to <= 1 Hz).
+        Nvidia(PathBuf, Mutex<Option<(Instant, Option<u8>)>>),
         /// No supported GPU telemetry source detected (zero per-tick overhead).
         None,
     }
@@ -248,8 +267,11 @@ mod gpu {
             "nvidia-smi",
         ] {
             let path = PathBuf::from(candidate);
-            if query_nvidia(&path).is_some() {
-                return LinuxGpuSource::Nvidia(path);
+            if let Some(val) = query_nvidia(&path) {
+                return LinuxGpuSource::Nvidia(
+                    path,
+                    Mutex::new(Some((Instant::now(), Some(val)))),
+                );
             }
         }
 
@@ -277,7 +299,21 @@ mod gpu {
                 .filter_map(|p| std::fs::read_to_string(p).ok())
                 .filter_map(|raw| parse_gpu_percent(&raw))
                 .max(),
-            LinuxGpuSource::Nvidia(bin) => query_nvidia(bin),
+            LinuxGpuSource::Nvidia(bin, cache) => {
+                let now = Instant::now();
+                if let Ok(mut guard) = cache.lock() {
+                    if let Some((at, val)) = *guard
+                        && now.saturating_duration_since(at) < NVIDIA_MIN_INTERVAL
+                    {
+                        return val;
+                    }
+                    let val = query_nvidia(bin);
+                    *guard = Some((now, val));
+                    val
+                } else {
+                    query_nvidia(bin)
+                }
+            }
             LinuxGpuSource::None => None,
         }
     }

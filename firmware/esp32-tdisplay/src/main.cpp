@@ -30,7 +30,7 @@ inline constexpr uint8_t DEFAULT_DUTY     = 191; // 75% of 255
 inline constexpr uint8_t QUIET_MAX_DUTY   = 51;  // 20% of 255
 inline constexpr uint32_t DEBOUNCE_MS      = 35;
 inline constexpr uint32_t HUD_DURATION_MS  = 1200;
-inline constexpr uint32_t HISTORY_STEP_MS  = 2000;
+inline constexpr uint32_t HISTORY_STEP_MS  = 1000;
 inline constexpr uint32_t ECHO_SETTLE_MS   = 600;
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -356,7 +356,7 @@ void loop() {
     }
 
     if (core.tick(now)) {
-        Serial.printf("hi %s esp32-tdisplay 0.1.3 faces=aurora,spark,focus\n", chip_id);
+        Serial.printf("hi %s esp32-tdisplay 0.1.4 faces=aurora,spark,focus\n", chip_id);
     }
 
     sample_history(now);
