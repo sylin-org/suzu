@@ -13,7 +13,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FIRMWARE_DIR = REPO_ROOT / "firmware"
 PIO_BUILD_DIR = FIRMWARE_DIR / ".pio" / "build"
-DIST_DIR = FIRMWARE_DIR / "dist"
+DEVICES_DIR = REPO_ROOT / "devices"
 
 BOARDS = ("esp8266-oled", "rp2040-matrix", "esp32-tdisplay")
 
@@ -110,24 +110,25 @@ def merge_esp32_image(build_dir: Path, out_path: Path) -> None:
 
 
 def package_board(board: str) -> Path:
-    """Stage built firmware artifact for `board` into firmware/dist/."""
-    DIST_DIR.mkdir(parents=True, exist_ok=True)
+    """Stage built firmware artifact for `board` into devices/<board>/."""
+    board_dir = DEVICES_DIR / board
+    board_dir.mkdir(parents=True, exist_ok=True)
     build_dir = PIO_BUILD_DIR / board
 
     if board == "esp8266-oled":
         src = build_dir / "firmware.bin"
-        dst = DIST_DIR / "esp8266-oled.bin"
+        dst = board_dir / "esp8266-oled.bin"
         shutil.copy2(src, dst)
         return dst
 
     if board == "rp2040-matrix":
         src = build_dir / "firmware.uf2"
-        dst = DIST_DIR / "rp2040-matrix.uf2"
+        dst = board_dir / "rp2040-matrix.uf2"
         shutil.copy2(src, dst)
         return dst
 
     if board == "esp32-tdisplay":
-        dst = DIST_DIR / "esp32-tdisplay.bin"
+        dst = board_dir / "esp32-tdisplay.bin"
         merge_esp32_image(build_dir, dst)
         return dst
 
@@ -144,7 +145,7 @@ def report_artifact(path: Path) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build and package Suzu firmware artifacts into firmware/dist/."
+        description="Build and package Suzu firmware artifacts into devices/<board>/."
     )
     parser.add_argument(
         "--board",

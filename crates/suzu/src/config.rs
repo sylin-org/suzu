@@ -16,6 +16,7 @@ pub struct Config {
     pub overlay_secs: u64,
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    pub devices_dir: Option<PathBuf>,
     pub ignored_ports: Vec<String>,
     pub ttl_secs: BTreeMap<String, u64>,
     pub keys: BTreeMap<String, String>,
@@ -31,6 +32,7 @@ impl Default for Config {
             host_name: None,
             overlay_secs: 6,
             auto_update: true,
+            devices_dir: None,
             ignored_ports: Vec::new(),
             ttl_secs,
             keys: BTreeMap::new(),

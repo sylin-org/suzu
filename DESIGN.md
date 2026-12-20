@@ -27,7 +27,7 @@ Suzu is a small, zero-config presence display service for computers (especially 
 | --- | --- | --- |
 | `snapshot` | *(none)* | `Snapshot` assembly, prefix TTLs, timed severity-aware overlay, 50-event ring, per-device `@chip-id/` config, `watch<Arc<Snapshot>>`. |
 | `sensor` | `snapshot` | Primed host telemetry capture (CPU, RAM, disk, Windows PDH GPU, Linux AMD/DRM sysfs & NVIDIA `nvidia-smi` GPU) → `sys.*`. |
-| `device` | *(none)* | `boards.toml` manifest, USB discovery & busy/candidate/updating tracking, silicon-fingerprinted ESP SLIP & RP2040 UF2 flashing, confirmed-device auto-update, port leases, active device handlers (USB serial, SSE virtual streams, `suzu pulse`). |
+| `device` | *(none)* | `devices/*/board.toml` manifest + runtime `devices/` overlays, USB discovery & busy/candidate/updating tracking, silicon-fingerprinted ESP SLIP & RP2040 UF2 flashing, confirmed-device auto-update, port leases, active device handlers (USB serial, SSE virtual streams, `suzu pulse`). |
 | `composer` | `snapshot`, `device` | Watches `Snapshot` and active `DeviceHandle`s; per-device `hz` rate quantization, `want` prefix filtering, `@chip-id/` config resolution, delta diffing, UTF-8 `max` fitting, immediate wake on new overlay `seq`, graceful `bye`. |
 | `ingest` | `snapshot`, `device` | Loopback-only HTTP server cleanly split into `/api/v1/*` (state, devices, SSE events, cmd, identify, flash) and optional static `/app/*` (`--no-ui`), unified command parser, stdio MCP (`suzu mcp`). |
 
@@ -42,7 +42,7 @@ Context boundaries are mechanically enforced by `crates/suzu/tests/architecture.
   1. **Unnamed Idle:** Fresh power-on, ambient animation, no server name.
   2. **Monitor (+ Timed Overlay):** Live host metrics + hostname (pixel-smooth marquee for long names, subtle pixel-orbit on OLEDs for burn-in protection).
   3. **Named Idle:** Entered immediately on graceful `bye` or after 30 s host silence while USB remains powered — drops metrics and shows ambient idle while retaining `host.name` in RAM until power loss or unplug.
-- **Embedded manifest + device overrides:** `boards.toml` defines supported boards, VID/PID hints, flash methods and parameters (`flash_offset`, `spi_attach`, `erase_workaround`, `post_reset_ms`), silicon chip magic, and default capabilities (`want`, `hz`, `max`, `faces`). Fields reported in a device's `hi` line override manifest defaults.
+- **Embedded `devices/` + runtime overlays + device overrides:** Each board lives in `devices/<board-id>/` (`board.toml` + firmware binary), auto-discovered by `crates/suzu/build.rs` with zero Rust edits. The exact same folder layout works as a runtime overlay (`~/.config/suzu/devices/`, `%APPDATA%\suzu\devices\`, `/etc/suzu/devices/`, or `--devices-dir`) so custom boards run immediately without recompiling Suzu. Fields reported in a device's `hi` line override manifest defaults.
 - **Safe onboarding, silicon fingerprinting & confirmed auto-update:**
   - Never auto-flash an unknown or `candidate` port without user confirmation (`suzu setup`, explicit `suzu setup auto`, or `/app/` **Flash**).
   - Always verify silicon identity (`READ_REG` chip magic on ESP8266/ESP32 inside a single ROM session; `INFO_UF2.TXT` on RP2040) before erasing or writing flash.

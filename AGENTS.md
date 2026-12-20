@@ -4,8 +4,8 @@ Suzu is a tiny, loopback-only presence display service built as a 5-context DDD 
 
 ## Workspace Map (Read Only What You Own)
 
-- `DESIGN.md` / `docs/protocol.md` — architecture and normative wire protocol.
-- `boards.toml` — embedded board manifest (VID/PID, chip magic, flash method, default capabilities).
+- `DESIGN.md` / `docs/protocol.md` / `docs/bring-your-own-device.md` — architecture, wire/HTTP protocol, and agent board-onboarding playbook.
+- `devices/<board-id>/` — per-board `board.toml` + prebuilt firmware binary (auto-embedded by `crates/suzu/build.rs`; same layout works as local runtime overlay).
 - `crates/suzu/src/` — single Rust binary with five strictly acyclic contexts:
   - `snapshot/` — pure sync domain core (`watch<Arc<Snapshot>>`), zero I/O.
   - `sensor/` — host OS metrics (`sys.*`) → writes to `snapshot`.

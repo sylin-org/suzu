@@ -43,11 +43,6 @@ RAW_BINARIES = (
     "suzu-linux-i686",
     "suzu-linux-aarch64",
 )
-FIRMWARE_FILES = (
-    "esp8266-oled.bin",
-    "rp2040-matrix.uf2",
-    "esp32-tdisplay.bin",
-)
 
 
 def sha256_file(path: Path) -> str:
@@ -271,7 +266,7 @@ def cmd_crate(args: argparse.Namespace) -> int:
     print(f"  mode:    {'PUBLISH (--execute)' if args.execute else 'dry-run (Plan)'}")
 
     crate_assets = CRATE_DIR / ".crate-assets"
-    fw_dst = crate_assets / "firmware"
+    devices_dst = crate_assets / "devices"
     license_dst = CRATE_DIR / "LICENSE"
     had_license = license_dst.exists()
 
@@ -279,17 +274,12 @@ def cmd_crate(args: argparse.Namespace) -> int:
         try:
             if crate_assets.exists():
                 shutil.rmtree(crate_assets)
-            fw_dst.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(REPO_ROOT / "boards.toml", crate_assets / "boards.toml")
+            crate_assets.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(REPO_ROOT / "devices", devices_dst)
             shutil.copy2(
                 REPO_ROOT / "res" / "suzu-mascot.png",
                 crate_assets / "suzu-mascot.png",
             )
-            for name in FIRMWARE_FILES:
-                src = REPO_ROOT / "firmware" / "dist" / name
-                if not src.is_file():
-                    raise RuntimeError(f"Missing firmware artifact: {src}")
-                shutil.copy2(src, fw_dst / name)
             if not had_license:
                 shutil.copy2(REPO_ROOT / "LICENSE", license_dst)
 

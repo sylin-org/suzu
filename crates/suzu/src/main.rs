@@ -47,6 +47,9 @@ enum Cmd {
         /// Directory containing built firmware images (overrides embedded firmware)
         #[arg(long)]
         firmware_dir: Option<PathBuf>,
+        /// Extra directory of drop-in device folders (`<id>/board.toml` + firmware) overlaid on built-ins
+        #[arg(long)]
+        devices_dir: Option<PathBuf>,
     },
     /// Open the full-screen responsive console display
     Pulse,
@@ -63,12 +66,21 @@ enum Cmd {
         /// Target serial port (e.g. COM20 or /dev/ttyUSB0)
         #[arg(long, global = true)]
         port: Option<String>,
-        /// Target board id from boards.toml (e.g. esp8266-oled, esp32-tdisplay)
+        /// Target board id from devices/*/board.toml (e.g. esp8266-oled, esp32-tdisplay)
         #[arg(long, global = true)]
         board: Option<String>,
-        /// Directory containing built firmware images (defaults to ./firmware/dist)
+        /// Directory containing built firmware images (overrides embedded/overlaid firmware)
         #[arg(long, global = true)]
         firmware_dir: Option<PathBuf>,
+        /// Extra directory of drop-in device folders overlaid on built-ins
+        #[arg(long, global = true)]
+        devices_dir: Option<PathBuf>,
+    },
+    /// List all supported boards (built-in + locally overlaid from devices/)
+    Boards {
+        /// Extra directory of drop-in device folders to include
+        #[arg(long)]
+        devices_dir: Option<PathBuf>,
     },
     /// List live Suzu devices and detected candidate/busy ports
     List,
@@ -147,11 +159,18 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             no_ui,
             no_auto_update,
             firmware_dir,
+            devices_dir,
         } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(run_serve(config, no_ui, no_auto_update, firmware_dir))?;
+            rt.block_on(run_serve(
+                config,
+                no_ui,
+                no_auto_update,
+                firmware_dir,
+                devices_dir,
+            ))?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Pulse => {
@@ -168,6 +187,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             port,
             board,
             firmware_dir,
+            devices_dir,
         } => {
             let is_auto = auto || matches!(action, Some(SetupAction::Auto));
             setup::run(setup::SetupOptions {
@@ -176,8 +196,38 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 port,
                 board,
                 firmware_dir,
+                devices_dir,
                 host: cli.host,
             })?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Boards { devices_dir } => {
+            let extra: Vec<PathBuf> = devices_dir.into_iter().collect();
+            let manifest = BoardManifest::load_with_overlays(&extra);
+            for b in manifest.boards() {
+                let source = match b.source_dir.as_deref() {
+                    Some(dir) => format!("overlay ({})", dir.display()),
+                    None => "embedded".into(),
+                };
+                println!(
+                    "{:<18} {:<8} {:<12} {:<20} {}",
+                    b.id,
+                    b.firmware_version,
+                    b.flash_method,
+                    b.vid_pid.join(","),
+                    source
+                );
+            }
+            println!();
+            println!("Overlay directories:");
+            for dir in BoardManifest::default_overlay_dirs() {
+                let state = if dir.is_dir() {
+                    "exists"
+                } else {
+                    "not created"
+                };
+                println!("  {} ({state})", dir.display());
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::List => {
@@ -276,6 +326,7 @@ async fn run_serve(
     no_ui: bool,
     no_auto_update: bool,
     firmware_dir: Option<PathBuf>,
+    devices_dir: Option<PathBuf>,
 ) -> Result<()> {
     let (cfg, resolved_path) = Config::load(config_path.as_deref())?;
     let addr = cfg.listen_addr()?;
@@ -294,7 +345,14 @@ async fn run_serve(
         cfg.overlay_duration(),
         &cfg.keys,
     );
-    let devices = DeviceManager::new(BoardManifest::embedded());
+    let mut overlay_dirs = Vec::new();
+    if let Some(dir) = cfg.devices_dir.clone() {
+        overlay_dirs.push(dir);
+    }
+    if let Some(dir) = devices_dir {
+        overlay_dirs.push(dir);
+    }
+    let devices = DeviceManager::new(BoardManifest::load_with_overlays(&overlay_dirs));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // 1. Snapshot TTL & overlay sweeper (1 s)
@@ -465,7 +523,16 @@ mod tests {
                 probe_only: false,
                 port: None,
                 board: None,
-                firmware_dir: None
+                firmware_dir: None,
+                devices_dir: None,
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["suzu", "boards", "--devices-dir", "my-devices"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Boards {
+                devices_dir: Some(_),
             }
         ));
 

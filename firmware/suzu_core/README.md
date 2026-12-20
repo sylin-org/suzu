@@ -42,4 +42,4 @@ python3 tools/build_firmware.py --board all
 python3 tools/build_firmware.py --board esp8266-oled   # or rp2040-matrix, esp32-tdisplay
 ```
 
-Built `.bin`/`.uf2` images are staged into `firmware/dist/` and embedded into `suzu` on the next Rust build.
+Built `.bin`/`.uf2` images are staged into `devices/<board-id>/` and auto-embedded into `suzu` on the next Rust build.

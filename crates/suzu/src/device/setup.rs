@@ -29,6 +29,7 @@ pub struct SetupOptions {
     pub port: Option<String>,
     pub board: Option<String>,
     pub firmware_dir: Option<PathBuf>,
+    pub devices_dir: Option<PathBuf>,
     pub host: String,
 }
 
@@ -45,7 +46,8 @@ pub struct DetectedPort {
 
 /// Entrypoint for `suzu setup`.
 pub fn run(opts: SetupOptions) -> Result<()> {
-    let manifest = BoardManifest::embedded();
+    let extra_dirs: Vec<PathBuf> = opts.devices_dir.iter().cloned().collect();
+    let manifest = BoardManifest::load_with_overlays(&extra_dirs);
     let inventory = probe_running_service(&opts.host);
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout();
@@ -1441,6 +1443,7 @@ mod tests {
             port: Some(vol_dir.path().display().to_string()),
             board: Some("rp2040-matrix".into()),
             firmware_dir: Some(fw_dir.path().to_path_buf()),
+            devices_dir: None,
             host: "127.0.0.1:7899".into(),
         };
         let mut stdin = io::Cursor::new(Vec::<u8>::new());

@@ -1,0 +1,11 @@
+id = "rp2040-matrix"
+name = "Waveshare RP2040 5x5 Matrix"
+vid_pid = ["2e8a:*", "239a:*"]
+flash_method = "rp2040-uf2"
+uf2_board_id = "RPI-RP2"
+firmware = "rp2040-matrix.uf2"
+firmware_version = "0.1.0"
+default_want = ["sys.", "cfg."]
+default_hz = 10
+default_max = 128
+faces = ["lake"]

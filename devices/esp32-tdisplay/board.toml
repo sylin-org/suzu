@@ -1,0 +1,15 @@
+id = "esp32-tdisplay"
+name = "LilyGO T-Display ESP32"
+vid_pid = ["1a86:55d4", "10c4:ea60"]
+flash_method = "esp-slip"
+chip_magic = "0x00f01d83"
+flash_offset = "0x1000"
+spi_attach = true
+erase_workaround = false
+post_reset_ms = 300
+firmware = "esp32-tdisplay.bin"
+firmware_version = "0.1.1"
+default_want = ["host.", "sys.", "progress.", "cfg."]
+default_hz = 10
+default_max = 256
+faces = ["aurora"]

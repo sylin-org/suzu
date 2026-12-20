@@ -1,8 +1,10 @@
-//! Embedded `boards.toml` manifest and capability resolution.
+//! Embedded `devices/*/board.toml` manifest, runtime `devices/` overlays, and capability resolution.
+
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-const EMBEDDED_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/boards.toml"));
+const EMBEDDED_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded_boards.toml"));
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -45,6 +47,9 @@ pub struct BoardSpec {
     pub default_hz: u16,
     pub default_max: usize,
     pub faces: Vec<String>,
+    /// Directory this board spec was overlaid from at runtime (`None` for compiled-in boards).
+    #[serde(skip)]
+    pub source_dir: Option<PathBuf>,
 }
 
 impl BoardSpec {
@@ -74,6 +79,13 @@ struct RawManifest {
     board: Vec<BoardSpec>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum OverlayFile {
+    Multi(RawManifest),
+    Single(Box<BoardSpec>),
+}
+
 #[derive(Debug, Clone)]
 pub struct BoardManifest {
     boards: Vec<BoardSpec>,
@@ -81,7 +93,113 @@ pub struct BoardManifest {
 
 impl BoardManifest {
     pub fn embedded() -> Self {
-        Self::parse(EMBEDDED_MANIFEST).expect("embedded boards.toml must be valid")
+        Self::parse(EMBEDDED_MANIFEST).expect("embedded devices/*/board.toml must be valid")
+    }
+
+    /// Standard runtime overlay directories searched in ascending precedence order
+    /// (later entries override earlier ones on matching board `id`):
+    ///
+    /// 1. `/etc/suzu/devices` (Linux/Unix system-wide FHS install)
+    /// 2. `<exe_dir>/devices` (portable / Windows / `/opt/suzu` — lives right beside the binary;
+    ///    omitted when the binary sits in a shared Unix system bin dir like `/usr/local/bin`)
+    /// 3. User config fallback (`~/.config/suzu/devices` on Unix, `%APPDATA%\suzu\devices` on Windows)
+    pub fn default_overlay_dirs() -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        #[cfg(unix)]
+        {
+            dirs.push(PathBuf::from("/etc/suzu/devices"));
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+            && !is_shared_unix_bin_dir(exe_dir)
+        {
+            dirs.push(exe_dir.join("devices"));
+        }
+        #[cfg(unix)]
+        {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(xdg).join("suzu").join("devices"));
+            } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                dirs.push(
+                    PathBuf::from(home)
+                        .join(".config")
+                        .join("suzu")
+                        .join("devices"),
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+                dirs.push(PathBuf::from(appdata).join("suzu").join("devices"));
+            }
+        }
+        dirs
+    }
+
+    /// Load compiled-in boards, then overlay standard `devices/` directories plus
+    /// any explicit `extra_dirs` (e.g. from `--devices-dir` or `suzu.toml`).
+    pub fn load_with_overlays(extra_dirs: &[PathBuf]) -> Self {
+        let mut dirs = Self::default_overlay_dirs();
+        dirs.extend(extra_dirs.iter().cloned());
+        Self::embedded().with_overlay_dirs(&dirs)
+    }
+
+    /// Apply overlay board manifests from `dirs` in order on top of `self`.
+    ///
+    /// Each directory may contain per-board folders (`<dir>/<id>/board.toml`)
+    /// and/or flat `.toml` files (`<dir>/*.toml`). Matching `id` replaces the
+    /// existing entry; new `id` appends. Invalid files warn to stderr and are skipped.
+    pub fn with_overlay_dirs(mut self, dirs: &[PathBuf]) -> Self {
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let Ok(read_dir) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut entries: Vec<PathBuf> = read_dir
+                .filter_map(|e| e.ok().map(|entry| entry.path()))
+                .collect();
+            entries.sort();
+
+            for path in entries {
+                let (toml_path, source_dir) = if path.is_dir() {
+                    let candidate = path.join("board.toml");
+                    if !candidate.is_file() {
+                        continue;
+                    }
+                    (candidate, path)
+                } else if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+                    (path, dir.clone())
+                } else {
+                    continue;
+                };
+
+                match parse_overlay_file(&toml_path, &source_dir) {
+                    Ok(specs) => {
+                        for spec in specs {
+                            self.upsert(spec);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "suzu: ignoring invalid board overlay '{}': {err}",
+                            toml_path.display()
+                        );
+                    }
+                }
+            }
+        }
+        self
+    }
+
+    fn upsert(&mut self, spec: BoardSpec) {
+        if let Some(existing) = self.boards.iter_mut().find(|b| b.id == spec.id) {
+            *existing = spec;
+        } else {
+            self.boards.push(spec);
+        }
     }
 
     pub fn parse(raw: &str) -> Result<Self, toml::de::Error> {
@@ -186,6 +304,39 @@ pub(crate) fn parse_hex_u32(hex_str: &str) -> Result<u32, String> {
     u32::from_str_radix(hex, 16).map_err(|e| format!("invalid hex value '{hex_str}': {e}"))
 }
 
+fn is_shared_unix_bin_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            dir.to_str(),
+            Some(
+                "/bin" | "/sbin" | "/usr/bin" | "/usr/sbin" | "/usr/local/bin" | "/usr/local/sbin"
+            )
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn parse_overlay_file(path: &Path, source_dir: &Path) -> Result<Vec<BoardSpec>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let mut specs = match toml::from_str::<OverlayFile>(&raw) {
+        Ok(OverlayFile::Multi(m)) => m.board,
+        Ok(OverlayFile::Single(spec)) => vec![*spec],
+        Err(e) => return Err(format!("TOML parse error: {e}")),
+    };
+    for spec in &mut specs {
+        if spec.id.trim().is_empty() {
+            return Err("board `id` cannot be empty".into());
+        }
+        spec.source_dir = Some(source_dir.to_path_buf());
+    }
+    Ok(specs)
+}
+
 fn match_vid_pid_pattern(pattern: &str, vid: u16, pid: u16) -> bool {
     let Some((v_str, p_str)) = pattern.split_once(':') else {
         return false;
@@ -282,5 +433,81 @@ mod tests {
         assert!(!semver_is_older("dev", "0.1.0"));
         assert!(!semver_is_older("0.1.0", "dev"));
         assert!(!semver_is_older("0.1", "0.1.0"));
+    }
+
+    #[test]
+    fn runtime_overlay_adds_new_board_overrides_builtin_and_skips_invalid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom_dir = tmp.path().join("esp32s3-amoled");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(
+            custom_dir.join("board.toml"),
+            r#"
+id = "esp32s3-amoled"
+name = "Custom ESP32-S3 AMOLED"
+vid_pid = ["303a:1001"]
+flash_method = "esp-slip"
+chip_magic = "0x000007c6"
+flash_offset = "0x0"
+spi_attach = true
+firmware = "esp32s3-amoled.bin"
+firmware_version = "0.1.0"
+default_want = ["host.", "sys.", "cfg."]
+default_hz = 10
+default_max = 256
+faces = ["amoled"]
+"#,
+        )
+        .unwrap();
+
+        let override_dir = tmp.path().join("esp8266-oled");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        std::fs::write(
+            override_dir.join("board.toml"),
+            r#"
+id = "esp8266-oled"
+name = "ESP8266 Custom Face"
+vid_pid = ["1a86:7523"]
+flash_method = "esp-slip"
+chip_magic = "0xfff0c101"
+flash_offset = "0x0"
+erase_workaround = true
+firmware = "custom-oled.bin"
+firmware_version = "0.9.0"
+default_want = ["host.", "sys."]
+default_hz = 4
+default_max = 128
+faces = ["custom"]
+"#,
+        )
+        .unwrap();
+
+        // Malformed TOML must be skipped cleanly.
+        std::fs::write(tmp.path().join("broken.toml"), "not = [valid toml").unwrap();
+
+        let manifest = BoardManifest::embedded().with_overlay_dirs(&[tmp.path().to_path_buf()]);
+        assert_eq!(manifest.boards().len(), 4);
+
+        let custom = manifest.by_id("esp32s3-amoled").unwrap();
+        assert_eq!(custom.name, "Custom ESP32-S3 AMOLED");
+        assert_eq!(custom.source_dir.as_deref(), Some(custom_dir.as_path()));
+        assert!(custom.matches_vid_pid(0x303a, 0x1001));
+
+        let overridden = manifest.by_id("esp8266-oled").unwrap();
+        assert_eq!(overridden.firmware_version, "0.9.0");
+        assert_eq!(overridden.firmware, "custom-oled.bin");
+        assert_eq!(
+            overridden.source_dir.as_deref(),
+            Some(override_dir.as_path())
+        );
+
+        // Unrelated built-in boards remain intact.
+        assert!(
+            manifest
+                .by_id("rp2040-matrix")
+                .unwrap()
+                .source_dir
+                .is_none()
+        );
     }
 }

@@ -26,7 +26,7 @@ Plug a cheap USB display into a server or workstation — or open a console moni
 
 ## Supported Displays
 
-All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only) and embedded directly inside the `suzu` binary.
+All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only) and auto-embedded from [`devices/`](devices/) directly into the `suzu` binary. Want to add your own display? See [`docs/bring-your-own-device.md`](docs/bring-your-own-device.md) — drop-in `devices/` overlays work with zero Rust recompilation and double as ready-to-PR board packs.
 
 | Board ID | Hardware | Built-in Face | Highlights |
 | --- | --- | --- | --- |
@@ -80,9 +80,10 @@ suzu serve
 
 | Command | Purpose |
 | --- | --- |
-| `suzu serve [--no-ui] [--no-auto-update] [--config PATH] [--firmware-dir DIR]` | Run the loopback daemon on `127.0.0.1:7899` |
+| `suzu serve [--no-ui] [--no-auto-update] [--config PATH] [--devices-dir DIR] [--firmware-dir DIR]` | Run the loopback daemon on `127.0.0.1:7899` |
 | `suzu pulse [--host URL]` | Full-screen responsive terminal monitor |
 | `suzu list` | List live Suzu devices and candidate/busy ports |
+| `suzu boards [--devices-dir DIR]` | List all supported boards (built-in + local overlay directories) |
 | `suzu setup` / `suzu setup auto` / `suzu setup --probe-only` | Safe silicon-verified onboarding, flashing, and tuning |
 | `suzu info\|ok\|warn\|error <key> [text…]` | Emit a timed overlay event |
 | `suzu set <key> <value…>` / `suzu del <key>` | Set or clear a custom monitor metric |
@@ -105,7 +106,7 @@ suzu serve
 
 ## Build from Source & Cross-Compile
 
-Prebuilt C++ board firmwares are committed under `firmware/dist/` and embedded into the `suzu` binary, so you only need Rust (plus Docker for Linux cross-builds).
+Prebuilt C++ board firmwares are committed under `devices/<board-id>/` and embedded into the `suzu` binary, so you only need Rust (plus Docker for Linux cross-builds).
 
 ### 1. Set up the dev environment
 
@@ -158,7 +159,7 @@ Suzu is a single-binary **5-context DDD monolith** — see [`DESIGN.md`](DESIGN.
 - **`snapshot`** — Pure in-memory state core (`watch<Arc<Snapshot>>`): hostname, expiring metrics, severity-aware timed overlay, 50-event ring, per-device config.
 - **`sensor`** — Built-in OS metrics capture (CPU, RAM, disk, Windows/Linux GPU).
 - **`ingest`** — Loopback HTTP API (`/api/v1/*`), optional static web app (`/app/*`), command parser, MCP.
-- **`device`** — Embedded `boards.toml` manifest, USB discovery, silicon-fingerprinted flashing & auto-update, active device handlers (USB serial, SSE streams, `suzu pulse`).
+- **`device`** — Embedded `devices/*/board.toml` manifest + local `devices/` runtime overlays, USB discovery, silicon-fingerprinted flashing & auto-update, active device handlers (USB serial, SSE streams, `suzu pulse`).
 - **`composer`** — Watches `Snapshot` and dispatches rate-quantized, capability-filtered deltas to active devices.
 
 ## License

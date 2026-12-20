@@ -12,32 +12,21 @@ use sha2::{Digest, Sha256};
 
 use crate::device::manifest::BoardSpec;
 
-const EMBEDDED_ESP8266_OLED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/esp8266-oled.bin"));
-const EMBEDDED_RP2040_MATRIX: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/rp2040-matrix.uf2"));
-const EMBEDDED_ESP32_TDISPLAY: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/esp32-tdisplay.bin"));
-
-/// Return compiled-in firmware bytes for supported manifest firmware filenames.
-pub fn embedded_firmware_bytes(filename: &str) -> Option<&'static [u8]> {
-    match filename {
-        "esp8266-oled.bin" => Some(EMBEDDED_ESP8266_OLED),
-        "rp2040-matrix.uf2" => Some(EMBEDDED_RP2040_MATRIX),
-        "esp32-tdisplay.bin" => Some(EMBEDDED_ESP32_TDISPLAY),
-        _ => None,
-    }
-}
+include!(concat!(env!("OUT_DIR"), "/embedded_firmwares.rs"));
 
 /// ESP8266 ROM `CHIP_DETECT_MAGIC_REG` (`0x4000_1000`) value.
 pub const CHIP_MAGIC_ESP8266: u32 = 0xFFF0_C101;
 /// ESP32 ROM `CHIP_DETECT_MAGIC_REG` (`0x4000_1000`) value.
 pub const CHIP_MAGIC_ESP32: u32 = 0x00F0_1D83;
+/// ESP32-S2 ROM `CHIP_DETECT_MAGIC_REG` (`0x4000_1000`) value.
+pub const CHIP_MAGIC_ESP32_S2: u32 = 0x0000_07C6;
 
 /// Identified microcontroller family from silicon registers or UF2 metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChipFamily {
     Esp8266,
     Esp32,
+    Esp32S2,
     Rp2040,
     Unknown(u32),
 }
@@ -47,6 +36,7 @@ impl ChipFamily {
         match magic {
             CHIP_MAGIC_ESP8266 => Self::Esp8266,
             CHIP_MAGIC_ESP32 => Self::Esp32,
+            CHIP_MAGIC_ESP32_S2 => Self::Esp32S2,
             other => Self::Unknown(other),
         }
     }
@@ -57,8 +47,9 @@ impl fmt::Display for ChipFamily {
         match self {
             Self::Esp8266 => write!(f, "ESP8266"),
             Self::Esp32 => write!(f, "ESP32"),
+            Self::Esp32S2 => write!(f, "ESP32-S2"),
             Self::Rp2040 => write!(f, "RP2040"),
-            Self::Unknown(magic) => write!(f, "Unknown({magic:#010x})"),
+            Self::Unknown(magic) => write!(f, "ESP({magic:#010x})"),
         }
     }
 }
@@ -201,11 +192,38 @@ pub fn verify_fingerprint(spec: &BoardSpec, fp: &ChipFingerprint) -> Result<()> 
     Ok(())
 }
 
-/// Load firmware binary bytes from `--firmware-dir`, embedded artifacts, or `./firmware/dist/<spec.firmware>`.
+/// Load firmware binary bytes in precedence order:
+/// 1. Explicit `--firmware-dir` (`<dir>/<firmware>` or `<dir>/<id>/<firmware>`).
+/// 2. Board's runtime overlay folder (`spec.source_dir`, for drop-in `devices/` packs).
+/// 3. Compiled-in embedded firmware bytes.
+/// 4. Local repo fallback (`./devices/<id>/<firmware>`).
 pub fn load_firmware_bytes(spec: &BoardSpec, firmware_dir: Option<&Path>) -> Result<Vec<u8>> {
     let path = match firmware_dir {
-        Some(dir) => dir.join(&spec.firmware),
+        Some(dir) => {
+            let direct = dir.join(&spec.firmware);
+            if direct.is_file() {
+                direct
+            } else {
+                let nested = dir.join(&spec.id).join(&spec.firmware);
+                if nested.is_file() { nested } else { direct }
+            }
+        }
         None => {
+            if let Some(src_dir) = spec.source_dir.as_deref() {
+                let overlay_fw = src_dir.join(&spec.firmware);
+                if overlay_fw.is_file() {
+                    let bytes = std::fs::read(&overlay_fw).with_context(|| {
+                        format!(
+                            "failed to read overlaid firmware image '{}'",
+                            overlay_fw.display()
+                        )
+                    })?;
+                    if bytes.is_empty() {
+                        bail!("firmware image '{}' is empty", overlay_fw.display());
+                    }
+                    return Ok(bytes);
+                }
+            }
             if let Some(embedded) = embedded_firmware_bytes(&spec.firmware) {
                 if embedded.is_empty() {
                     bail!(
@@ -216,15 +234,16 @@ pub fn load_firmware_bytes(spec: &BoardSpec, firmware_dir: Option<&Path>) -> Res
                 }
                 return Ok(embedded.to_vec());
             }
-            Path::new("firmware").join("dist").join(&spec.firmware)
+            Path::new("devices").join(&spec.id).join(&spec.firmware)
         }
     };
     if !path.exists() {
         bail!(
-            "firmware file '{}' not found for board '{}' (checked '{}'). Build the firmware first into firmware/dist/ or pass --firmware-dir <DIR>.",
+            "firmware file '{}' not found for board '{}' (checked '{}'). Place it alongside board.toml in devices/{}/ or pass --firmware-dir <DIR>.",
             spec.firmware,
             spec.id,
-            path.display()
+            path.display(),
+            spec.id,
         );
     }
     let bytes = std::fs::read(&path)
@@ -356,5 +375,35 @@ mod tests {
         assert!(!rp2040_bytes.is_empty());
         assert_eq!(&rp2040_bytes[..4], b"UF2\n");
         rp2040_uf2::validate_uf2_image(&rp2040_bytes).unwrap();
+    }
+
+    #[test]
+    fn load_firmware_bytes_prefers_overlay_source_dir_over_embedded() {
+        let dir = tempfile::tempdir().unwrap();
+        let board_dir = dir.path().join("custom-display");
+        std::fs::create_dir_all(&board_dir).unwrap();
+        std::fs::write(
+            board_dir.join("board.toml"),
+            r#"
+id = "custom-display"
+name = "Custom Display"
+vid_pid = ["303a:1001"]
+flash_method = "esp-slip"
+chip_magic = "0x000007c6"
+firmware = "custom-display.bin"
+firmware_version = "0.1.0"
+default_want = ["host.", "sys."]
+default_hz = 4
+default_max = 128
+faces = ["default"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(board_dir.join("custom-display.bin"), b"\xe9overlay-bin").unwrap();
+
+        let manifest = BoardManifest::embedded().with_overlay_dirs(&[dir.path().to_path_buf()]);
+        let spec = manifest.by_id("custom-display").unwrap();
+        let bytes = load_firmware_bytes(spec, None).unwrap();
+        assert_eq!(bytes, b"\xe9overlay-bin");
     }
 }

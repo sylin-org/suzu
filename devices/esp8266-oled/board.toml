@@ -1,0 +1,15 @@
+id = "esp8266-oled"
+name = "ESP8266 128x64 OLED"
+vid_pid = ["1a86:7523", "10c4:ea60"]
+flash_method = "esp-slip"
+chip_magic = "0xfff0c101"
+flash_offset = "0x0"
+spi_attach = false
+erase_workaround = true
+post_reset_ms = 200
+firmware = "esp8266-oled.bin"
+firmware_version = "0.1.1"
+default_want = ["host.", "sys.", "progress.", "cfg."]
+default_hz = 2
+default_max = 128
+faces = ["slate"]
