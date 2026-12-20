@@ -10,6 +10,42 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:7899";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AlertsConfig {
+    /// Enable zero-config host threshold nudges (timed warn/ok overlays).
+    pub enabled: bool,
+    /// Warn when `sys.cpu` stays at or above this percentage (None disables).
+    pub cpu_warn: Option<u8>,
+    /// Warn when `sys.mem` stays at or above this percentage (None disables).
+    pub mem_warn: Option<u8>,
+    /// Warn when `sys.disk` stays at or above this percentage (None disables).
+    pub disk_warn: Option<u8>,
+    /// Warn when `sys.gpu` stays at or above this percentage (disabled by default).
+    pub gpu_warn: Option<u8>,
+    /// Seconds a metric must stay at or above threshold before nudging.
+    pub hold_secs: u64,
+    /// Minimum seconds between repeated nudges while a metric remains high.
+    pub cooldown_secs: u64,
+    /// Percentage points below threshold required to clear/recover and re-arm.
+    pub hysteresis: u8,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cpu_warn: Some(95),
+            mem_warn: Some(95),
+            disk_warn: Some(90),
+            gpu_warn: None,
+            hold_secs: 10,
+            cooldown_secs: 300,
+            hysteresis: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub listen: String,
     pub host_name: Option<String>,
@@ -18,6 +54,7 @@ pub struct Config {
     pub auto_update: bool,
     pub devices_dir: Option<PathBuf>,
     pub ignored_ports: Vec<String>,
+    pub alerts: AlertsConfig,
     pub ttl_secs: BTreeMap<String, u64>,
     pub keys: BTreeMap<String, String>,
 }
@@ -34,6 +71,7 @@ impl Default for Config {
             auto_update: true,
             devices_dir: None,
             ignored_ports: Vec::new(),
+            alerts: AlertsConfig::default(),
             ttl_secs,
             keys: BTreeMap::new(),
         }
@@ -181,8 +219,16 @@ mod tests {
     fn auto_update_defaults_true_and_parses_false() {
         let minimal: Config = toml::from_str("").unwrap();
         assert!(minimal.auto_update);
+        assert!(minimal.alerts.enabled);
+        assert_eq!(minimal.alerts.cpu_warn, Some(95));
+        assert_eq!(minimal.alerts.disk_warn, Some(90));
+        assert_eq!(minimal.alerts.gpu_warn, None);
 
-        let disabled: Config = toml::from_str("auto_update = false\n").unwrap();
+        let disabled: Config =
+            toml::from_str("auto_update = false\n[alerts]\nenabled = false\ndisk_warn = 85\n")
+                .unwrap();
         assert!(!disabled.auto_update);
+        assert!(!disabled.alerts.enabled);
+        assert_eq!(disabled.alerts.disk_warn, Some(85));
     }
 }

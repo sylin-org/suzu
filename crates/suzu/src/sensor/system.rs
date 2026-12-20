@@ -3,11 +3,13 @@
 //! Primes the CPU counter once at startup and discards the initial reading
 //! so the first sample never reports a cold-prime 100% spike.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sysinfo::{Disks, System};
 use tokio::sync::watch;
 
+use crate::config::AlertsConfig;
+use crate::sensor::alerts::ThresholdMonitor;
 use crate::snapshot::SnapshotStore;
 
 pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -69,8 +71,14 @@ impl SystemProbe {
     }
 }
 
-pub async fn run(store: SnapshotStore, interval: Duration, mut shutdown: watch::Receiver<bool>) {
+pub async fn run(
+    store: SnapshotStore,
+    interval: Duration,
+    alerts: AlertsConfig,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut probe = SystemProbe::new_primed();
+    let mut monitor = ThresholdMonitor::new(alerts);
     // Wait one short prime window before publishing the first real CPU delta.
     tokio::select! {
         _ = tokio::time::sleep(Duration::from_millis(250)) => {}
@@ -94,6 +102,9 @@ pub async fn run(store: SnapshotStore, interval: Duration, mut shutdown: watch::
                 }
                 if let Some(v) = s.gpu {
                     let _ = store.set("sys.gpu", &v.to_string());
+                }
+                for nudge in monitor.evaluate(&s, Instant::now()) {
+                    let _ = store.emit(nudge.level, nudge.key, &nudge.text);
                 }
             }
             changed = shutdown.changed() => {
