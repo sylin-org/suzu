@@ -5,6 +5,8 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod doctor;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
@@ -58,6 +60,12 @@ enum Cmd {
     },
     /// Open the Suzu web UI (/app/) in the default browser when available
     Launch,
+    /// Check daemon health, PATH, board overlays, and serial permissions
+    Doctor {
+        /// Extra directory of drop-in device folders to inspect
+        #[arg(long)]
+        devices_dir: Option<PathBuf>,
+    },
     /// Probe silicon and flash Suzu firmware onto supported USB displays
     Setup {
         #[command(subcommand)]
@@ -186,6 +194,9 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Launch => run_launch(&cli.host),
+        Cmd::Doctor { devices_dir } => Ok(doctor::run(&cli.host, devices_dir, |h, path| {
+            http_request(h, "GET", path, None)
+        })),
         Cmd::Setup {
             action,
             auto,
@@ -710,6 +721,20 @@ mod tests {
         assert!(matches!(
             cli.command,
             Cmd::Pulse { target: Some(ref t) } if t == "stone-a"
+        ));
+    }
+
+    #[test]
+    fn parses_doctor_cli_flags() {
+        let cli = Cli::try_parse_from(["suzu", "doctor"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Doctor { devices_dir: None }));
+
+        let cli = Cli::try_parse_from(["suzu", "doctor", "--devices-dir", "extra"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Doctor {
+                devices_dir: Some(_)
+            }
         ));
     }
 
