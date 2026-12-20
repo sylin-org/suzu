@@ -344,10 +344,17 @@ async fn discover_once(
 
         let open_name = port_name.clone();
         let open_res = tokio::task::spawn_blocking(move || {
-            serialport::new(&open_name, SERIAL_BAUD)
-                .dtr_on_open(false)
-                .timeout(SERIAL_READ_TIMEOUT)
-                .open()
+            let builder = serialport::new(&open_name, SERIAL_BAUD).timeout(SERIAL_READ_TIMEOUT);
+            // On Windows, keep DTR low on open so NodeMCU/ESP auto-reset circuits stay idle.
+            // On Unix/Linux, the kernel raises BOTH DTR=1 and RTS=1 on open(); clearing only
+            // DTR via `dtr_on_open(false)` leaves (DTR=0, RTS=1), which pulls EN low and holds
+            // ESP8266/ESP32 boards in permanent hardware reset. Clear RTS first, then DTR.
+            #[cfg(windows)]
+            let builder = builder.dtr_on_open(false);
+            let mut port = builder.open()?;
+            let _ = port.write_request_to_send(false);
+            let _ = port.write_data_terminal_ready(false);
+            Ok::<Box<dyn SerialPort>, serialport::Error>(port)
         })
         .await;
 
