@@ -1,7 +1,7 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::{Command as ProcessCommand, ExitCode};
+use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,8 @@ enum Cmd {
     },
     /// Open the full-screen responsive console display
     Pulse,
+    /// Open the Suzu web UI (/app/) in the default browser when available
+    Launch,
     /// Probe silicon and flash Suzu firmware onto supported USB displays
     Setup {
         #[command(subcommand)]
@@ -180,6 +182,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             rt.block_on(pulse::run(cli.host))?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Launch => run_launch(&cli.host),
         Cmd::Setup {
             action,
             auto,
@@ -427,6 +430,95 @@ async fn run_serve(
     Ok(())
 }
 
+fn app_url_for_host(host: &str) -> Result<String> {
+    let trimmed = host.trim();
+    let clean = trimmed
+        .strip_prefix("http://")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if clean.is_empty() || clean.contains("://") || clean.chars().any(char::is_whitespace) {
+        bail!("invalid suzu host '{host}'");
+    }
+    Ok(format!("http://{clean}/app/"))
+}
+
+fn run_launch(host: &str) -> Result<ExitCode> {
+    let url = app_url_for_host(host)?;
+
+    // Verify `suzu serve` is reachable and serving `/app/` before opening a browser tab.
+    match http_request(host, "GET", "/app/", None) {
+        Ok(_) => {}
+        Err(err) if err.to_string().starts_with("HTTP 404") => {
+            bail!("web UI is not available at {url} (was `suzu serve` started with --no-ui?)");
+        }
+        Err(err) => return Err(err),
+    }
+
+    match open_in_browser(&url)? {
+        true => println!("Opened {url}"),
+        false => {
+            println!(
+                "No graphical browser available in this session; open {url} or run `suzu pulse`."
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Launch `url` in the OS default browser when a desktop session is available.
+/// Returns `Ok(true)` if launched, or `Ok(false)` when no graphical session/opener is available.
+fn open_in_browser(url: &str) -> Result<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        ProcessCommand::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to open default browser for {url}"))?;
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        ProcessCommand::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to open default browser for {url}"))?;
+        Ok(true)
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_display {
+            return Ok(false);
+        }
+        match ProcessCommand::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err).with_context(|| format!("failed to launch xdg-open for {url}")),
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = url;
+        Ok(false)
+    }
+}
+
 fn run_wrapped(host: &str, key: &str, cmd: &[String]) -> Result<ExitCode> {
     let _ = http_request(
         host,
@@ -597,5 +689,26 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_launch_and_formats_app_url() {
+        let cli = Cli::try_parse_from(["suzu", "launch"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Launch));
+        assert_eq!(cli.host, DEFAULT_LISTEN);
+
+        let cli = Cli::try_parse_from(["suzu", "--host", "127.0.0.1:8080", "launch"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Launch));
+        assert_eq!(
+            app_url_for_host(&cli.host).unwrap(),
+            "http://127.0.0.1:8080/app/"
+        );
+        assert_eq!(
+            app_url_for_host("http://127.0.0.1:7899/").unwrap(),
+            "http://127.0.0.1:7899/app/"
+        );
+        assert!(app_url_for_host("").is_err());
+        assert!(app_url_for_host("127.0.0.1:7899 /bad").is_err());
+        assert!(app_url_for_host("file:///etc/passwd").is_err());
     }
 }

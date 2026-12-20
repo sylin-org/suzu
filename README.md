@@ -96,6 +96,7 @@ npx @sylin-org/suzu pulse
 | Command | Purpose |
 | --- | --- |
 | `suzu serve [--no-ui] [--no-auto-update] [--config PATH] [--devices-dir DIR] [--firmware-dir DIR]` | Run the loopback daemon on `127.0.0.1:7899` |
+| `suzu launch [--host URL]` | Open the Suzu web UI (`/app/`) in your default browser when available |
 | `suzu pulse [--host URL]` | Full-screen responsive terminal monitor |
 | `suzu list` | List live Suzu devices and candidate/busy ports |
 | `suzu boards [--devices-dir DIR]` | List all supported boards (built-in + local overlay directories) |
