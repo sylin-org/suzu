@@ -210,6 +210,16 @@ fn run_for_port(
     }
 
     if opts.auto {
+        if can_delegate_to_daemon(inventory, opts) {
+            writeln!(
+                out,
+                "Flashing {port_name} via running `suzu serve` ({})...",
+                opts.host
+            )?;
+            let summary = flash_via_daemon(&opts.host, port_name, opts.board.as_deref())?;
+            writeln!(out, "{summary}")?;
+            return Ok(());
+        }
         if let Some((vid, pid)) = detected_vid_pid
             && is_rp2040_vid_pid(manifest, vid, pid)
         {
@@ -262,6 +272,25 @@ fn run_auto_all(
                 port.port
             )?;
             skipped += 1;
+            continue;
+        }
+
+        if can_delegate_to_daemon(inventory, opts) {
+            writeln!(
+                out,
+                "Flashing {} via running `suzu serve` ({})...",
+                port.port, opts.host
+            )?;
+            match flash_via_daemon(&opts.host, &port.port, opts.board.as_deref()) {
+                Ok(summary) => {
+                    writeln!(out, "{summary}")?;
+                    flashed += 1;
+                }
+                Err(err) => {
+                    writeln!(out, "Skipping {}: {err:#}.", port.port)?;
+                    skipped += 1;
+                }
+            }
             continue;
         }
 
@@ -416,6 +445,22 @@ fn handle_port_action(
             probe_serial_port(manifest, inventory, port_name, vid_pid, out)?;
         }
         PortAction::Flash => {
+            if can_delegate_to_daemon(inventory, opts) && opts.board.is_none() {
+                write!(
+                    out,
+                    "Flash {} via running `suzu serve` (auto-verifies silicon)? [y/N]: ",
+                    port_name
+                )?;
+                out.flush()?;
+                let reply = read_line_trimmed(stdin)?;
+                if !matches!(reply.to_ascii_lowercase().as_str(), "y" | "yes") {
+                    writeln!(out, "Aborted — no bytes written.")?;
+                    return Ok(());
+                }
+                let summary = flash_via_daemon(&opts.host, port_name, None)?;
+                writeln!(out, "{summary}")?;
+                return Ok(());
+            }
             let spec = match opts.board.as_deref() {
                 Some(id) => resolve_board_by_id(manifest, id)?,
                 None if vid_pid.is_some_and(|(vid, pid)| is_rp2040_vid_pid(manifest, vid, pid)) => {
@@ -642,6 +687,17 @@ fn confirm_and_flash(
             writeln!(out, "Aborted — no bytes written.")?;
             return Ok(());
         }
+    }
+
+    if can_delegate_to_daemon(inventory, opts) {
+        writeln!(
+            out,
+            "Flashing '{}' onto {} via running `suzu serve` ({})...",
+            spec.id, port_name, opts.host
+        )?;
+        let summary = flash_via_daemon(&opts.host, port_name, Some(&spec.id))?;
+        writeln!(out, "{summary}")?;
+        return Ok(());
     }
 
     flash_board_and_report(port_name, spec, &image, &digest, out)
@@ -1292,6 +1348,64 @@ fn scan_ports(
     Ok(out)
 }
 
+fn can_delegate_to_daemon(inventory: Option<&DeviceInventory>, opts: &SetupOptions) -> bool {
+    inventory.is_some() && opts.firmware_dir.is_none() && opts.devices_dir.is_none()
+}
+
+fn percent_encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn build_flash_request_body(board: Option<&str>) -> String {
+    match board.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => serde_json::json!({ "board": b }).to_string(),
+        None => String::new(),
+    }
+}
+
+fn flash_via_daemon(host: &str, target: &str, board: Option<&str>) -> Result<String> {
+    let clean_host = host.trim_start_matches("http://").trim_end_matches('/');
+    let mut stream = TcpStream::connect(clean_host)
+        .with_context(|| format!("could not connect to running `suzu serve` at {clean_host}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    let encoded = percent_encode_path_segment(target);
+    let body = build_flash_request_body(board);
+    let req = format!(
+        "POST /api/v1/devices/{encoded}/flash HTTP/1.1\r\nHost: {clean_host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes())?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
+        bail!("malformed HTTP response from {clean_host}");
+    };
+    let code: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(500);
+    let trimmed = resp_body.trim();
+    if code >= 400 {
+        let msg = trimmed.strip_prefix("err ").unwrap_or(trimmed);
+        bail!("{msg}");
+    }
+    Ok(trimmed.to_string())
+}
+
 fn probe_running_service(host: &str) -> Option<DeviceInventory> {
     let clean_host = host.trim_start_matches("http://").trim_end_matches('/');
     let addr = clean_host.to_socket_addrs().ok()?.next()?;
@@ -1491,5 +1605,40 @@ mod tests {
 
         let rp2040 = manifest.by_id("rp2040-matrix").unwrap();
         assert!(ensure_slip_board(rp2040).is_err());
+    }
+
+    #[test]
+    fn daemon_flash_delegation_encodes_ports_and_payloads() {
+        assert_eq!(
+            percent_encode_path_segment("/dev/ttyACM0"),
+            "%2Fdev%2FttyACM0"
+        );
+        assert_eq!(percent_encode_path_segment("COM20"), "COM20");
+        assert_eq!(build_flash_request_body(None), "");
+        assert_eq!(build_flash_request_body(Some("  ")), "");
+        assert_eq!(
+            build_flash_request_body(Some("esp32-tdisplay")),
+            r#"{"board":"esp32-tdisplay"}"#
+        );
+
+        let inv = DeviceInventory {
+            devices: vec![],
+            ports: vec![],
+        };
+        let opts_default = SetupOptions {
+            auto: true,
+            probe_only: false,
+            port: None,
+            board: None,
+            firmware_dir: None,
+            devices_dir: None,
+            host: "127.0.0.1:7899".into(),
+        };
+        assert!(can_delegate_to_daemon(Some(&inv), &opts_default));
+        assert!(!can_delegate_to_daemon(None, &opts_default));
+
+        let mut opts_custom_fw = opts_default.clone();
+        opts_custom_fw.firmware_dir = Some(PathBuf::from("fw"));
+        assert!(!can_delegate_to_daemon(Some(&inv), &opts_custom_fw));
     }
 }
