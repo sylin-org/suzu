@@ -402,8 +402,10 @@ fn run_linux(
     out: &mut dyn Write,
 ) -> Result<ExitCode> {
     let env = inspect_linux_env(opts)?;
-    writeln!(out, "{}", format_linux_plan(&env, opts))?;
-    writeln!(out)?;
+    if !(env.is_root && opts.yes && !opts.dry_run) {
+        writeln!(out, "{}", format_linux_plan(&env, opts))?;
+        writeln!(out)?;
+    }
 
     if !env.is_root {
         let sudo_args = build_sudo_args(&env.current_exe, &env.target_user, opts);
