@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod doctor;
+mod install;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -65,6 +66,27 @@ enum Cmd {
         /// Extra directory of drop-in device folders to inspect
         #[arg(long)]
         devices_dir: Option<PathBuf>,
+    },
+    /// Set up Suzu on this machine (OS permissions, PATH, and background service)
+    Install {
+        /// Apply the plan without interactive confirmation prompts
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Show what Suzu would configure on this OS without making changes
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove Suzu's installed service, udev rules, shortcuts, and binary
+        #[arg(long)]
+        uninstall: bool,
+        /// Target user account for the Linux background service (defaults to SUDO_USER / current user)
+        #[arg(long)]
+        user: Option<String>,
+        /// Skip installing or enabling the background service
+        #[arg(long)]
+        no_service: bool,
+        /// Register a Windows sign-in task so `suzu serve` starts automatically
+        #[arg(long)]
+        auto_start: bool,
     },
     /// Probe silicon and flash Suzu firmware onto supported USB displays
     Setup {
@@ -197,6 +219,21 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
         Cmd::Doctor { devices_dir } => Ok(doctor::run(&cli.host, devices_dir, |h, path| {
             http_request(h, "GET", path, None)
         })),
+        Cmd::Install {
+            yes,
+            dry_run,
+            uninstall,
+            user,
+            no_service,
+            auto_start,
+        } => install::run(install::InstallOptions {
+            yes,
+            dry_run,
+            uninstall,
+            user,
+            no_service,
+            auto_start,
+        }),
         Cmd::Setup {
             action,
             auto,
@@ -785,6 +822,55 @@ mod tests {
             cli.command,
             Cmd::Doctor {
                 devices_dir: Some(_)
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_install_cli_flags() {
+        let cli = Cli::try_parse_from(["suzu", "install"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Install {
+                yes: false,
+                dry_run: false,
+                uninstall: false,
+                user: None,
+                no_service: false,
+                auto_start: false,
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "suzu",
+            "install",
+            "--yes",
+            "--dry-run",
+            "--user",
+            "leo",
+            "--no-service",
+            "--auto-start",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Install {
+                yes: true,
+                dry_run: true,
+                uninstall: false,
+                user: Some(ref u),
+                no_service: true,
+                auto_start: true,
+            } if u == "leo"
+        ));
+
+        let cli = Cli::try_parse_from(["suzu", "install", "--uninstall", "-y"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Install {
+                yes: true,
+                uninstall: true,
+                ..
             }
         ));
     }

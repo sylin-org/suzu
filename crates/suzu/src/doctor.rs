@@ -129,10 +129,9 @@ fn check_binary_and_path(report: &mut Report) {
         );
     } else {
         #[cfg(windows)]
-        let hint =
-            "run `.\\packaging\\windows\\install.ps1` or add suzu's folder to your User PATH";
+        let hint = "run `suzu install` (or add suzu's folder to your User PATH)";
         #[cfg(not(windows))]
-        let hint = "install to `/usr/local/bin/suzu` or add suzu's directory to PATH";
+        let hint = "run `suzu install` (or install to `/usr/local/bin/suzu`)";
         report.warn("path", "`suzu` was not found on PATH", hint);
     }
 }
@@ -282,7 +281,7 @@ fn check_os_serial(report: &mut Report) {
                     "user not in suzu-hw/dialout/uucp (groups: {})",
                     groups_out.trim()
                 ),
-                "run `sudo usermod -aG dialout $USER` (or install Suzu's udev rules) and re-login",
+                "run `suzu install` (or `sudo usermod -aG dialout $USER`) and re-login",
             );
         }
 
@@ -294,7 +293,7 @@ fn check_os_serial(report: &mut Report) {
             report.warn(
                 "udev",
                 format!("{} not installed", udev_rule.display()),
-                "install via `packaging/linux/install.sh` for plug-and-play USB permissions",
+                "run `suzu install` for plug-and-play USB permissions",
             );
         }
 
@@ -329,7 +328,7 @@ fn check_os_serial(report: &mut Report) {
         } else {
             report.ok(
                 "install",
-                "running portable binary (install via `packaging\\windows\\install.ps1` for Start Menu & PATH)",
+                "running portable binary (run `suzu install` for Start Menu shortcut & User PATH)",
             );
         }
     }
