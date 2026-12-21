@@ -106,7 +106,7 @@ Every official board must respect these rules (learned empirically across real h
 - **RAM-only operation:** Never write metrics, overlays, or hostnames to flash/EEPROM during normal operation.
 - **Clean first `hi`:** On ESP32, emit `Serial.println();` right after `Serial.begin(115200);` so ROM boot garbage never glues onto the first `hi` line.
 - **TinyUSB / RP2040 CDC flow control:** Call `Serial.ignoreFlowControl(true);` before `Serial.begin(115200);` so hosts that keep `DTR` low still receive `hi`. Handle `boot\n` (`core.consume_boot_requested()`) by calling `rp2040.rebootToBootloader()` for hands-free UF2 updates.
-- **Respect `cfg.*`:** Honor `cfg.rotation`, `cfg.brightness` (`0` = display off, `cfg.quiet=1` caps brightness to ~20% and pauses non-essential animations), and `id` (3 s visual identification).
+- **Respect `cfg.*` & physical buttons:** Honor `cfg.rotation`, `cfg.brightness` (`0` = display off, `cfg.quiet=1` caps brightness to ~20% and pauses non-essential animations), and `id` (3 s visual identification). If the board has physical buttons, report user changes upstream via `cfg rotation <deg>` / `cfg face <name>` (with a brief ~600 ms echo-settle guard) so `suzu serve` syncs `/app/` and persists choices to `suzu.toml` while the board stays RAM-only.
 - **Burn-in protection (OLED/AMOLED):** Include subtle ±1 px pixel-orbit and smooth 1 px marquee scrolling with 5 s end-holds for long hostnames.
 - **3 RAM states:** Fresh boot shows unnamed idle; `bye` or 30 s silence enters named idle (keeping `host.name` in RAM until power loss).
 
@@ -115,13 +115,14 @@ Every official board must respect these rules (learned empirically across real h
 Copy `devices/<board-id>/` directly into the user's local Suzu overlay folder (`suzu boards` prints the exact paths for their OS — `<exe_dir>/devices/<board-id>/` on Windows/portable installs, or `~/.config/suzu/devices/<board-id>/` on Linux FHS installs), restart `suzu serve` (with user approval), and verify:
 
 ```sh
+suzu doctor                                   # confirms daemon, PATH, permissions, and overlay dirs
 suzu boards                                   # confirms <board-id> shows as overlay
 suzu list                                     # confirms board detected as candidate
 ```
 
 Ask the user for explicit approval before flashing, then flash and bench-test:
 
-1. Flash via `suzu setup --port <PORT>` (or `POST /api/v1/devices/<PORT>/flash`).
+1. Flash via `suzu setup --port <PORT>` (automatically delegates through a running `suzu serve` via `POST /api/v1/devices/<PORT>/flash` without needing to stop the daemon, or uses direct serial when offline).
 2. Confirm `suzu list` shows the device `live` with the expected `<chip-id>` and version.
 3. Verify live metrics (`sys.cpu`, `sys.mem`, `sys.disk`, and `sys.gpu` if present).
 4. Verify timed overlay: `suzu warn test "Hello from Suzu"` (appears ~6 s, returns cleanly).

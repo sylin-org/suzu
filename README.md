@@ -40,7 +40,7 @@ All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only
 | `esp8266-oled` | ESP8266 + 128×64 dual-color SSD1306 OLED | **Slate** | Adaptive 3↔4 row GPU layout, pixel-exact ProFont 12 spine with smooth 1 px marquee & 5 s end holds, ±1 px burn-in orbit, `FLASH` (`GPIO 0`) button cycles `0°/90°/180°/270°` rotation & persists to `suzu.toml` |
 | `esp32-tdisplay` | LilyGO T-Display ESP32 (240×135 ST7789 TFT) | **Aurora**, **Spark**, **Focus** | Physical buttons cycle rotation (`GPIO 0`: `0°/90°/180°/270°`, adaptive landscape/portrait) and faces (`GPIO 35`: `aurora`/`spark`/`focus`), persisted to `suzu.toml` automatically, midnight aurora idle, WiFi/BT stripped |
 | `rp2040-matrix` | Waveshare RP2040 5×5 WS2812 RGB Matrix | **Lake** | Load-reactive fireflies (speed & color track `sys.*`), dynamic water glow, expanding overlay ripples, hands-free UF2 updates |
-| *(no hardware)* | Any terminal or browser | **Pulse** / **`/app/`** | Full-screen `suzu pulse` TUI (local or over SSH); zero-build `/app/` web app with virtual display & inline controls |
+| *(no hardware)* | Any terminal or browser | **Pulse** / **`/app/`** | Full-screen `suzu pulse` TUI (local or over SSH); zero-build Sylin Night-Garden `/app/` web app (At a glance, Displays, Status, Settings, About) |
 
 ## Install
 
@@ -118,11 +118,14 @@ npx @sylin-org/suzu pulse
 
 `suzu serve` listens on loopback only (`127.0.0.1:7899`) and splits the API (`/api/v1/*`) from the optional static web app (`/app/*`, disable with `--no-ui`). See [`docs/protocol.md`](docs/protocol.md) for the full wire and HTTP reference.
 
+- `GET /api/v1/info` — service version, uptime, config path, loaded boards, and overlay status
 - `GET /api/v1/state` — current hostname, metrics, quiet flag, and active overlay
+- `GET /api/v1/log` — recent 50-event ring buffer
 - `GET /api/v1/devices` — live devices and candidate/busy/updating USB ports
 - `GET /api/v1/events` — Server-Sent Events stream (`state`, `log`, `devices`)
 - `POST /api/v1/cmd` — execute newline-delimited commands (`warn disk.root 94%`)
 - `POST /api/v1/devices/{id}/id` — visually identify a physical unit for 3 s
+- `POST /api/v1/devices/{id}/config` — update per-device brightness, rotation, face, or quiet mode (persisted to `suzu.toml`)
 - `POST /api/v1/devices/{target}/flash` — silicon-verify and flash a port or device
 - `suzu mcp` — stdio MCP server exposing the same command grammar as `suzu_cmd`
 

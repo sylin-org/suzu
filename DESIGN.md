@@ -26,16 +26,17 @@ Suzu is a small, zero-config presence display service for computers (especially 
 | Context | Depends On | Owns |
 | --- | --- | --- |
 | `snapshot` | *(none)* | `Snapshot` assembly, prefix TTLs, timed severity-aware overlay, 50-event ring, per-device `@chip-id/` config, `watch<Arc<Snapshot>>`. |
-| `sensor` | `snapshot` | Primed host telemetry capture (CPU, RAM, disk, Windows PDH GPU, Linux AMD/DRM sysfs & NVIDIA `nvidia-smi` GPU) → `sys.*`. |
-| `device` | *(none)* | `devices/*/board.toml` manifest + runtime `devices/` overlays, USB discovery & busy/candidate/updating tracking, silicon-fingerprinted ESP SLIP & RP2040 UF2 flashing, confirmed-device auto-update, port leases, active device handlers (USB serial, SSE virtual streams, `suzu pulse`). |
+| `sensor` | `snapshot` | Primed 1 Hz host telemetry capture (CPU, RAM, disk, Windows PDH GPU, Linux AMD/DRM sysfs & NVIDIA `nvidia-smi` GPU) → `sys.*`, plus calm zero-config threshold nudges (`[alerts]`: sustained hold, hysteresis, cooldown, recovery). |
+| `device` | *(none)* | `devices/*/board.toml` manifest + runtime `devices/` overlays, pure-Rust sysfs/Win32 USB discovery & busy/candidate/updating tracking, silicon-fingerprinted ESP SLIP & RP2040 UF2 flashing (delegating through running `suzu serve` when active), confirmed-device auto-update, port leases, active device handlers (USB serial, SSE virtual streams, `suzu pulse` local/SSH). |
 | `composer` | `snapshot`, `device` | Watches `Snapshot` and active `DeviceHandle`s; per-device `hz` rate quantization, `want` prefix filtering, `@chip-id/` config resolution, delta diffing, UTF-8 `max` fitting, immediate wake on new overlay `seq`, graceful `bye`. |
-| `ingest` | `snapshot`, `device` | Loopback-only HTTP server cleanly split into `/api/v1/*` (state, devices, SSE events, cmd, identify, flash) and optional static `/app/*` (`--no-ui`), unified command parser, stdio MCP (`suzu mcp`). |
+| `ingest` | `snapshot`, `device` | Loopback-only HTTP server cleanly split into `/api/v1/*` (`info`, `state`, `log`, `devices`, SSE `events`, `cmd`, `identify`, `config`, `flash`) and optional static Sylin Night-Garden `/app/*` (`--no-ui`), unified command parser, stdio MCP (`suzu mcp`). |
 
 Context boundaries are mechanically enforced by `crates/suzu/tests/architecture.rs`. Contexts communicate via plain structs and `watch`/`mpsc` channels — no internal event bus or trait soup.
 
 ## 3. Core Decisions
 
-- **No database:** Live metrics, overlays, and the 50-event ring are strictly RAM-only. Rich consumers (`suzu pulse`, `/app/`) maintain their own tiny in-memory ring buffers for sparklines. Only user setup choices (rotation, brightness, face, quiet, ignored ports, `auto_update`) persist in an optional human-readable `suzu.toml` via atomic write-then-rename.
+- **No database:** Live metrics, overlays, and the 50-event ring are strictly RAM-only. Rich consumers (`suzu pulse`, `/app/`) maintain their own tiny in-memory ring buffers for sparklines. Only user setup choices (rotation, brightness, face, quiet, ignored ports, `auto_update`, `[alerts]`) — including changes initiated from physical hardware buttons via upstream `cfg` lines — persist in an optional human-readable `suzu.toml` via atomic write-then-rename.
+- **Zero-dependency portability & interactive host setup:** Linux builds use pure-Rust `/sys/class/tty` USB enumeration (no `libudev` C dependency) and ship as 100% static musl binaries (`x86_64`, `i686`, `aarch64`) that run identically across Alpine, Debian, Ubuntu, Arch, Fedora, and immutable/OSTree + SELinux hosts. `suzu install` embeds OS templates (`60-suzu.rules` with `ID_MM_DEVICE_IGNORE`, hardened `suzu@.service` with writable `StateDirectory=suzu/%i`, OpenRC init script, macOS LaunchAgent, and Windows user-profile install) and explains its plan before requesting elevation.
 - **Loopback-only security:** `suzu serve` binds `127.0.0.1:7899` before opening any serial port (single-instance guard) and validates `Origin` on mutating endpoints to block browser CSRF.
 - **Timed overlays only:** Events (`info`, `ok`, `warn`, `error`) override monitor mode for a few seconds and return cleanly. Higher or equal severity preempts an active overlay; lower severity never clobbers an active error. No stuck alerts.
 - **Three RAM-only device states:**

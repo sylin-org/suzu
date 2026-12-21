@@ -13,8 +13,8 @@ log <text…>
 - `hi` is emitted every **2 s** while in Idle (unnamed or named) and may be sent on boot or reconnect.
 - `cfg` is optionally emitted by a live device when the user changes a preference directly on hardware (e.g. physical buttons cycling `cfg rotation 90` or `cfg face spark`). The host applies it as `@<chip-id>/cfg.<field>` and persists it atomically to `suzu.toml` so devices stay 100% RAM-only.
 - `chip-id` is derived from silicon (e.g. `esp8266-a1b2c3`, `esp32-d4e5f6`, `rp2040-1234abcd`).
-- `board` matches a `boards.toml` entry (`esp8266-oled`, `esp32-tdisplay`, `rp2040-matrix`) or `custom`.
-- Optional `key=value` fields override `boards.toml` defaults (`hz`, `max`, `want`, `faces`). Unknown fields are ignored.
+- `board` matches a `devices/*/board.toml` entry (`esp8266-oled`, `esp32-tdisplay`, `rp2040-matrix`) or `custom`.
+- Optional `key=value` fields override `board.toml` defaults (`hz`, `max`, `want`, `faces`). Unknown fields are ignored.
 - **Host rules:**
   - The host never writes to a serial port before receiving a valid `hi` (except during explicit user-confirmed flashing or confirmed-device auto-update).
   - On Unix/Linux, opening a TTY asserts both `DTR` and `RTS`; hosts must deassert `RTS` *before* `DTR` right after `open()` so NodeMCU/CH340 auto-reset circuits do not hold ESP chips in reset.
@@ -40,7 +40,7 @@ log <text…>
 - Standard configuration keys (`cfg.*`, never expire):
   - `cfg.rotation` — `0`, `90`, `180`, or `270` (or `0`–`3`)
   - `cfg.brightness` — `0`–`255` (`0` turns OLED off; `cfg.quiet=1` caps brightness to ~20%)
-  - `cfg.face` — active face id (e.g. `slate`, `aurora`, `lake`)
+  - `cfg.face` — active face id (e.g. `slate`, `aurora`, `spark`, `focus`, `lake`)
   - `cfg.quiet` — `0` or `1` (dims display and pauses non-essential animations)
 
 ## 4. Device States (Pure RAM)
@@ -64,10 +64,13 @@ Mutating `POST` endpoints reject cross-origin browser requests (`Origin` must be
 
 | Method & Path | Purpose |
 | --- | --- |
+| `GET /api/v1/info` | Service metadata: version, host, uptime, config path, loaded boards & overlay status. |
 | `GET /api/v1/state` | JSON snapshot: `host_name`, `quiet`, `metrics`, `overlay`. |
+| `GET /api/v1/log` | Recent 50-event ring buffer (JSON array). |
 | `GET /api/v1/devices` | JSON inventory: live `devices` (with `update_available`) and serial `ports` (`live`, `candidate`, `busy`, `updating`, `ignored`). |
 | `GET /api/v1/events[?client=pulse]` | Server-Sent Events stream emitting `state`, `log`, and `devices` JSON frames. |
 | `POST /api/v1/cmd` | Execute one or more newline-delimited inbound commands (plain text body). |
 | `POST /api/v1/devices/{id}/id` | Send `id` to a live device for 3 s visual identification. |
+| `POST /api/v1/devices/{id}/config` | Update per-device `brightness`, `rotation`, `face`, or `quiet` live and persist to `suzu.toml`. |
 | `POST /api/v1/devices/{target}/flash` | Silicon-verify and flash a serial port or live `chip-id` (optional JSON body `{"board":"..."}`). |
 | `GET /app/*` | Optional zero-build static web app (disabled when started with `suzu serve --no-ui`). |
