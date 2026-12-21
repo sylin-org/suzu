@@ -46,19 +46,26 @@ All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only
 
 ### Linux (`x86_64`, 32-bit `i686`, `aarch64`)
 
-Works on Debian 12/13, Ubuntu 22.04+, Arch/CachyOS, Fedora, and Alpine (`systemd` or `OpenRC`):
+Works on Debian 12/13, Ubuntu 22.04+, Arch/CachyOS, Fedora, Bluefin / Fedora Atomic (SELinux Enforcing), and Alpine (`systemd` or `OpenRC`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/linux/install.sh | sh
 ```
 
-Or from a downloaded release tarball (installs `/usr/local/bin/suzu`, udev rules, `suzu-hw` group, and enables `suzu@<user>.service`):
+Or from a downloaded release tarball (installs `/usr/local/bin/suzu`, udev rules, `suzu-hw` group, SELinux label, and enables `suzu@<user>.service`):
 
 ```sh
 tar -xzf suzu-linux-x86_64.tar.gz && cd suzu-linux-x86_64 && ./install.sh
 ```
 
-Uninstall cleanly with `./install.sh --uninstall`.
+Uninstall cleanly with `suzu install --uninstall` (or `./install.sh --uninstall`).
+
+### Homebrew (Linux / Bluefin / Fedora Atomic)
+
+```sh
+brew install sylin-org/tap/suzu
+suzu install    # explains what your OS needs (udev, SELinux, systemd) and offers to run with sudo
+```
 
 ### Windows (`x86_64`)
 
@@ -66,18 +73,13 @@ Uninstall cleanly with `./install.sh --uninstall`.
 irm https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/windows/install.ps1 | iex
 ```
 
-Or from a downloaded release zip / repo checkout (pass `-AutoStart` to register a login task, `-Uninstall` to remove cleanly):
-
-```powershell
-.\packaging\windows\install.ps1 -AutoStart
-```
-
-Installs `suzu.exe` into `%LOCALAPPDATA%\Programs\Suzu`, adds it to your user `PATH` immediately, and creates a **Suzu Dashboard** Start Menu shortcut (`suzu launch`; pass `-NoShortcut` to skip).
+Or run `suzu install` from any downloaded `suzu.exe` (no Administrator rights needed — installs into `%LOCALAPPDATA%\Programs\Suzu`, updates your User `PATH`, creates the **Suzu Dashboard** Start Menu shortcut, and optionally registers a login task; `--uninstall` removes everything cleanly).
 
 ### Cargo (`crates.io`)
 
 ```sh
 cargo install suzu
+suzu install    # optional: set up udev rules, PATH, or background service interactively
 ```
 
 Self-contained — includes the `/app/` web UI, all `devices/*/` manifests, and embedded C++ board firmwares.
@@ -86,6 +88,7 @@ Self-contained — includes the `/app/` web UI, all `devices/*/` manifests, and 
 
 ```sh
 npm install -g @sylin-org/suzu
+suzu install    # optional: set up OS permissions & background service
 suzu serve
 
 # Or run on demand without installing globally:
@@ -99,6 +102,7 @@ npx @sylin-org/suzu pulse
 | `suzu serve [--no-ui] [--no-auto-update] [--config PATH] [--devices-dir DIR] [--firmware-dir DIR]` | Run the loopback daemon on `127.0.0.1:7899` |
 | `suzu launch [--host URL]` | Open the Suzu web UI (`/app/`) in your default browser when available |
 | `suzu pulse [this \| <ssh-host>]` | Full-screen responsive terminal monitor (local or over loopback SSH tunnel) |
+| `suzu install [--dry-run] [--yes] [--uninstall]` | Transparent OS setup (udev/SELinux/systemd on Linux, PATH/Start Menu on Windows, LaunchAgent on macOS) |
 | `suzu doctor [--devices-dir DIR]` | Check daemon health, `PATH`, board overlays, and serial permissions/conflicts |
 | `suzu list` | List live Suzu devices and candidate/busy ports |
 | `suzu boards [--devices-dir DIR]` | List all supported boards (built-in + local overlay directories) |
@@ -158,7 +162,7 @@ All build scripts stage stripped binaries, release archives, and `SHA256SUMS.txt
 
 Linux targets compile inside `rust:slim-bookworm` (Debian 12, glibc 2.36), so one `linux-x86_64` binary runs across Debian 12/13, Ubuntu 22.04+, and Arch/CachyOS, and `linux-i686` supports 32-bit x86 hardware (such as Intel Atom thin clients and laptops).
 
-### 3. Publish a Release (GitHub, crates.io, npm)
+### 3. Publish a Release (GitHub, crates.io, npm, Homebrew)
 
 All publish commands run in **Plan (dry-run) mode by default** and require `--execute` to touch remote registries:
 
@@ -168,6 +172,7 @@ All publish commands run in **Plan (dry-run) mode by default** and require `--ex
 .\scripts\publish.ps1 crate               # Dry-run crates.io package & verify (--execute to publish)
 .\scripts\publish.ps1 github              # Print GitHub Release plan (--execute to create draft)
 .\scripts\publish.ps1 npm                 # Print npm plan (--execute to publish; checks GitHub Release first)
+.\scripts\publish.ps1 homebrew            # Print Homebrew tap formula plan (--execute to update ../homebrew-tap)
 ```
 
 ## Architecture

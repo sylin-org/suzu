@@ -3,7 +3,7 @@
 name="suzu"
 description="Suzu Presence Display Service"
 command="${SUZU_BIN:-/usr/local/bin/suzu}"
-command_args="serve --config ${SUZU_CONFIG:-/etc/suzu/suzu.toml}"
+command_args="serve --config ${SUZU_CONFIG:-/var/lib/suzu/suzu.toml}"
 command_user="${SUZU_USER:-suzu}:${SUZU_GROUP:-suzu-hw}"
 command_background="yes"
 pidfile="/run/${RC_SVCNAME}.pid"
@@ -19,4 +19,5 @@ depend() {
 
 start_pre() {
 	checkpath --directory --owner "${command_user}" --mode 0750 /var/log/suzu
+	checkpath --directory --owner "${command_user}" --mode 0750 /var/lib/suzu
 }

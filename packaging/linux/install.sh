@@ -158,6 +158,9 @@ elif command -v addgroup >/dev/null 2>&1; then
 fi
 
 $SUDO install -m 0755 -o root -g root "$BINARY" "$BIN_DEST"
+if command -v restorecon >/dev/null 2>&1; then
+  $SUDO restorecon -v "$BIN_DEST" || true
+fi
 
 # Install udev rules (from package dir or embedded fallback)
 if [ -n "$PKG_DIR" ] && [ -f "${PKG_DIR}/60-suzu.rules" ]; then
@@ -165,11 +168,11 @@ if [ -n "$PKG_DIR" ] && [ -f "${PKG_DIR}/60-suzu.rules" ]; then
 else
   $SUDO tee "$UDEV_DEST" >/dev/null <<'EOF'
 # Supported Suzu companion display serial/USB ports. Never grant world-write access.
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", GROUP="suzu-hw", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d4", GROUP="suzu-hw", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", GROUP="suzu-hw", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", GROUP="suzu-hw", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="239a", GROUP="suzu-hw", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", GROUP="suzu-hw", MODE="0660", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d4", GROUP="suzu-hw", MODE="0660", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", GROUP="suzu-hw", MODE="0660", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", GROUP="suzu-hw", MODE="0660", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="239a", GROUP="suzu-hw", MODE="0660", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
 EOF
 fi
 
@@ -183,8 +186,42 @@ if [ "$NO_SERVICE" -eq 0 ]; then
     if [ -n "$PKG_DIR" ] && [ -f "${PKG_DIR}/suzu@.service" ]; then
       $SUDO install -m 0644 -o root -g root "${PKG_DIR}/suzu@.service" "$SYSTEMD_DEST"
     else
-      echo "error: suzu@.service not found alongside installer" >&2
-      exit 1
+      $SUDO tee "$SYSTEMD_DEST" >/dev/null <<'EOF'
+[Unit]
+Description=Suzu Presence Display Service (user %i)
+Documentation=https://github.com/sylin-org/suzu
+After=systemd-udevd.service local-fs.target
+
+[Service]
+Type=simple
+User=%i
+SupplementaryGroups=suzu-hw
+ExecStart=/usr/local/bin/suzu serve --config /var/lib/suzu/%i/suzu.toml
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+KillSignal=SIGINT
+StandardInput=null
+StateDirectory=suzu/%i
+StateDirectoryMode=0750
+UMask=0077
+
+# Loopback-only HTTP, udev discovery, and supported serial ports.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      $SUDO chmod 0644 "$SYSTEMD_DEST"
     fi
     $SUDO systemctl daemon-reload
     $SUDO systemctl enable --now "suzu@${TARGET_USER}.service"
@@ -199,4 +236,4 @@ if [ "$NO_SERVICE" -eq 0 ]; then
 fi
 
 echo "==> Installed: $("$BIN_DEST" --version)"
-echo "    Run 'suzu list' to inspect displays or 'suzu pulse' for the terminal monitor."
+echo "    Run 'suzu doctor' to check health, 'suzu launch' for /app/, or 'suzu pulse' for the terminal monitor."

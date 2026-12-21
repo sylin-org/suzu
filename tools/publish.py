@@ -16,6 +16,7 @@ Subcommands:
   github        Plan / create draft / publish GitHub Release via `gh`
   crate         Dry-run or publish `suzu` to crates.io (self-contained .crate)
   npm           Plan or publish packed `@sylin-org/suzu` tarball to npm
+  homebrew      Plan or update `Formula/suzu.rb` in the sibling Homebrew tap
 """
 
 from __future__ import annotations
@@ -354,9 +355,100 @@ def cmd_npm(args: argparse.Namespace) -> int:
     return 0
 
 
+def read_dist_tarball_sha(filename: str) -> str:
+    tarball = DIST_DIR / filename
+    if tarball.is_file():
+        return sha256_file(tarball)
+    sums_path = DIST_DIR / "SHA256SUMS.txt"
+    if sums_path.is_file():
+        for line in sums_path.read_text(encoding="utf-8").splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[1] == filename:
+                return parts[0]
+    raise RuntimeError(
+        f"Missing {filename} in {DIST_DIR} (and no matching entry in SHA256SUMS.txt). "
+        "Run the release build for Linux x86_64 and aarch64 first."
+    )
+
+
+def render_homebrew_formula(
+    version: str, repo: str, sha_x86_64: str, sha_aarch64: str
+) -> str:
+    return f'''# Suzu — a tiny bell for your machines ({repo}).
+# Linux x86_64 and aarch64 release tarballs (macOS bottles planned).
+# Users: brew install sylin-org/tap/suzu
+class Suzu < Formula
+  desc "Tiny, zero-config presence display service for USB displays and terminals"
+  homepage "https://github.com/{repo}"
+  version "{version}"
+  license "MIT"
+
+  on_linux do
+    if Hardware::CPU.intel?
+      url "https://github.com/{repo}/releases/download/v#{{version}}/suzu-linux-x86_64.tar.gz"
+      sha256 "{sha_x86_64}"
+    elsif Hardware::CPU.arm?
+      url "https://github.com/{repo}/releases/download/v#{{version}}/suzu-linux-aarch64.tar.gz"
+      sha256 "{sha_aarch64}"
+    end
+  end
+
+  def install
+    bin.install "suzu"
+  end
+
+  def caveats
+    <<~EOS
+      The binary carries its own hardware manifests, embedded firmware,
+      and web UI (/app/). To set up udev rules, serial permissions,
+      SELinux labels, and the background service interactively:
+        suzu install
+
+      Quick commands:
+        suzu doctor   # verify service, PATH, and USB permissions
+        suzu launch   # open http://127.0.0.1:7899/app/
+        suzu setup    # silicon-verify and flash a plugged-in USB display
+        suzu pulse    # full-screen terminal presence display
+    EOS
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{{bin}}/suzu --version")
+  end
+end
+'''
+
+
+def cmd_homebrew(args: argparse.Namespace) -> int:
+    version = verify_version_parity()
+    sha_x86_64 = read_dist_tarball_sha("suzu-linux-x86_64.tar.gz")
+    sha_aarch64 = read_dist_tarball_sha("suzu-linux-aarch64.tar.gz")
+    tap_dir = Path(args.tap_dir).resolve()
+    formula_path = tap_dir / "Formula" / "suzu.rb"
+    formula = render_homebrew_formula(version, args.repo, sha_x86_64, sha_aarch64)
+
+    print("Homebrew tap formula plan")
+    print(f"  version:       {version}")
+    print(f"  repo:          {args.repo}")
+    print(f"  formula:       {formula_path}")
+    print(f"  linux-x86_64:  {sha_x86_64}")
+    print(f"  linux-aarch64: {sha_aarch64}")
+
+    if not args.execute:
+        print("Plan only; pass --execute to write Formula/suzu.rb.")
+        return 0
+
+    if not tap_dir.is_dir():
+        raise RuntimeError(f"Homebrew tap directory not found at {tap_dir}")
+    formula_path.parent.mkdir(parents=True, exist_ok=True)
+    formula_path.write_text(formula, encoding="utf-8", newline="\n")
+    print(f"==> Wrote {formula_path} (version {version}).")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Plan-by-default release publisher for Suzu (GitHub, crates.io, npm)."
+        description="Plan-by-default release publisher for Suzu (GitHub, crates.io, npm, Homebrew)."
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -400,6 +492,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_npm.add_argument("--otp", default="")
     p_npm.add_argument("--execute", action="store_true")
     p_npm.set_defaults(func=cmd_npm)
+
+    p_brew = sub.add_parser(
+        "homebrew",
+        help="Plan or update Formula/suzu.rb in the sibling Homebrew tap repository.",
+    )
+    p_brew.add_argument("--repo", default=DEFAULT_REPO)
+    p_brew.add_argument(
+        "--tap-dir",
+        default=str(REPO_ROOT.parent / "homebrew-tap"),
+        help="Path to local sylin-org/homebrew-tap checkout (default: ../homebrew-tap).",
+    )
+    p_brew.add_argument("--execute", action="store_true")
+    p_brew.set_defaults(func=cmd_homebrew)
 
     return p
 
