@@ -226,8 +226,38 @@ EOF
     $SUDO systemctl daemon-reload
     $SUDO systemctl enable --now "suzu@${TARGET_USER}.service"
     echo "==> Service active: $(systemctl is-active "suzu@${TARGET_USER}.service")"
-  elif command -v rc-service >/dev/null 2>&1 && [ -n "$PKG_DIR" ] && [ -f "${PKG_DIR}/openrc-suzu" ]; then
-    $SUDO install -m 0755 -o root -g root "${PKG_DIR}/openrc-suzu" "$OPENRC_DEST"
+  elif command -v rc-service >/dev/null 2>&1; then
+    if [ -n "$PKG_DIR" ] && [ -f "${PKG_DIR}/openrc-suzu" ]; then
+      sed "s/\${SUZU_USER:-suzu}/\${SUZU_USER:-${TARGET_USER}}/g" "${PKG_DIR}/openrc-suzu" | $SUDO tee "$OPENRC_DEST" >/dev/null
+    else
+      $SUDO tee "$OPENRC_DEST" >/dev/null <<EOF
+#!/sbin/openrc-run
+
+name="suzu"
+description="Suzu Presence Display Service"
+command="\${SUZU_BIN:-/usr/local/bin/suzu}"
+command_args="serve --config \${SUZU_CONFIG:-/var/lib/suzu/suzu.toml}"
+command_user="\${SUZU_USER:-${TARGET_USER}}:\${SUZU_GROUP:-suzu-hw}"
+command_background="yes"
+pidfile="/run/\${RC_SVCNAME}.pid"
+stopsig="SIGINT"
+retry="SIGINT/10/SIGTERM/5"
+output_log="/var/log/suzu/serve.log"
+error_log="/var/log/suzu/serve.err.log"
+umask 0077
+
+depend() {
+	after localmount
+	use udev-postmount udev-settle
+}
+
+start_pre() {
+	checkpath --directory --owner "\${command_user}" --mode 0750 /var/log/suzu
+	checkpath --directory --owner "\${command_user}" --mode 0750 /var/lib/suzu
+}
+EOF
+    fi
+    $SUDO chmod 0755 "$OPENRC_DEST"
     $SUDO rc-update add suzu default
     $SUDO rc-service suzu start
   else

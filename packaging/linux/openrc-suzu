@@ -14,7 +14,8 @@ error_log="/var/log/suzu/serve.err.log"
 umask 0077
 
 depend() {
-	after localmount udev-settle
+	after localmount
+	use udev-postmount udev-settle
 }
 
 start_pre() {

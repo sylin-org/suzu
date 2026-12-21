@@ -63,33 +63,38 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 WantedBy=multi-user.target
 ";
 
-/// OpenRC init script for Alpine / Gentoo / Devuan hosts.
+/// Render the OpenRC init script for Alpine / Gentoo / Devuan hosts.
 #[cfg(any(target_os = "linux", test))]
-pub const OPENRC_SCRIPT: &str = "\
+pub fn render_openrc_script(target_user: &str) -> String {
+    format!(
+        "\
 #!/sbin/openrc-run
 
 name=\"suzu\"
 description=\"Suzu Presence Display Service\"
-command=\"${SUZU_BIN:-/usr/local/bin/suzu}\"
-command_args=\"serve --config ${SUZU_CONFIG:-/var/lib/suzu/suzu.toml}\"
-command_user=\"${SUZU_USER:-suzu}:${SUZU_GROUP:-suzu-hw}\"
+command=\"${{SUZU_BIN:-/usr/local/bin/suzu}}\"
+command_args=\"serve --config ${{SUZU_CONFIG:-/var/lib/suzu/suzu.toml}}\"
+command_user=\"${{SUZU_USER:-{target_user}}}:${{SUZU_GROUP:-suzu-hw}}\"
 command_background=\"yes\"
-pidfile=\"/run/${RC_SVCNAME}.pid\"
+pidfile=\"/run/${{RC_SVCNAME}}.pid\"
 stopsig=\"SIGINT\"
 retry=\"SIGINT/10/SIGTERM/5\"
 output_log=\"/var/log/suzu/serve.log\"
 error_log=\"/var/log/suzu/serve.err.log\"
 umask 0077
 
-depend() {
-\tafter localmount udev-settle
-}
+depend() {{
+\tafter localmount
+\tuse udev-postmount udev-settle
+}}
 
-start_pre() {
-\tcheckpath --directory --owner \"${command_user}\" --mode 0750 /var/log/suzu
-\tcheckpath --directory --owner \"${command_user}\" --mode 0750 /var/lib/suzu
+start_pre() {{
+\tcheckpath --directory --owner \"${{command_user}}\" --mode 0750 /var/log/suzu
+\tcheckpath --directory --owner \"${{command_user}}\" --mode 0750 /var/lib/suzu
+}}
+"
+    )
 }
-";
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -402,7 +407,17 @@ fn run_linux(
 
     if !env.is_root {
         let sudo_args = build_sudo_args(&env.current_exe, &env.target_user, opts);
-        let cmd_preview = format!("sudo {}", shell_join(&sudo_args));
+        let elevator = if command_exists("sudo") {
+            Some("sudo")
+        } else if command_exists("doas") {
+            Some("doas")
+        } else {
+            None
+        };
+        let cmd_preview = match elevator {
+            Some(bin) => format!("{bin} {}", shell_join(&sudo_args)),
+            None => shell_join(&sudo_args),
+        };
 
         if opts.dry_run {
             writeln!(out, "Dry run — nothing changed.")?;
@@ -410,23 +425,22 @@ fn run_linux(
             return Ok(ExitCode::SUCCESS);
         }
 
-        if !command_exists("sudo") {
+        let Some(elevator) = elevator else {
             writeln!(
                 out,
-                "`sudo` is not installed. Re-run this command as root:\n  {}",
-                shell_join(&sudo_args)
+                "Neither `sudo` nor `doas` is installed. Re-run this command as root:\n  {cmd_preview}"
             )?;
             return Ok(ExitCode::FAILURE);
-        }
+        };
 
         writeln!(
             out,
-            "If you let me elevate via sudo, I can set this up for you right now."
+            "If you let me elevate via {elevator}, I can set this up for you right now."
         )?;
         let proceed = if opts.yes {
             true
         } else {
-            prompt_yes_no("Run with sudo now?", true, stdin, out)?
+            prompt_yes_no(&format!("Run with {elevator} now?"), true, stdin, out)?
         };
         if !proceed {
             writeln!(out, "No changes made. Whenever you're ready, run:")?;
@@ -434,10 +448,10 @@ fn run_linux(
             return Ok(ExitCode::SUCCESS);
         }
 
-        let status = std::process::Command::new("sudo")
+        let status = std::process::Command::new(elevator)
             .args(&sudo_args)
             .status()
-            .context("failed to invoke sudo")?;
+            .with_context(|| format!("failed to invoke {elevator}"))?;
         return Ok(ExitCode::from(
             status.code().unwrap_or(1).clamp(0, 255) as u8
         ));
@@ -572,7 +586,8 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
                 writeln!(out, "==> Service {unit_name}: {active}")?;
             }
             LinuxInit::OpenRc => {
-                std::fs::write(openrc_dest, OPENRC_SCRIPT)
+                let script = render_openrc_script(&env.target_user);
+                std::fs::write(openrc_dest, script)
                     .with_context(|| format!("failed to write {}", openrc_dest.display()))?;
                 std::fs::set_permissions(openrc_dest, std::fs::Permissions::from_mode(0o755))?;
                 run_cmd_checked("rc-update", &["add", "suzu", "default"])?;
@@ -1055,7 +1070,10 @@ mod tests {
             )
         );
         assert!(SYSTEMD_UNIT_TEMPLATE.contains("ProtectSystem=full"));
-        assert!(OPENRC_SCRIPT.contains("/var/lib/suzu/suzu.toml"));
+        let openrc = render_openrc_script("test");
+        assert!(openrc.contains("/var/lib/suzu/suzu.toml"));
+        assert!(openrc.contains("SUZU_USER:-test"));
+        assert!(openrc.contains("use udev-postmount udev-settle"));
     }
 
     #[test]

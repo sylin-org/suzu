@@ -160,7 +160,7 @@ All build scripts stage stripped binaries, release archives, and `SHA256SUMS.txt
 ./scripts/build.sh --clean-only --purge-caches
 ```
 
-Linux targets compile inside `rust:slim-bookworm` (Debian 12, glibc 2.36), so one `linux-x86_64` binary runs across Debian 12/13, Ubuntu 22.04+, and Arch/CachyOS, and `linux-i686` supports 32-bit x86 hardware (such as Intel Atom thin clients and laptops).
+Linux targets compile as **fully static musl binaries** (`x86_64-unknown-linux-musl`, `i686-unknown-linux-musl`, `aarch64-unknown-linux-musl`) with zero `libudev` or glibc runtime dependencies — one binary runs across **Alpine Linux**, Debian 12/13, Ubuntu, Fedora / Bluefin, Arch / CachyOS, and 32-bit x86 hardware (such as Intel Atom thin clients and laptops).
 
 ### 3. Publish a Release (GitHub, crates.io, npm, Homebrew)
 

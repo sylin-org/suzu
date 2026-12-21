@@ -19,10 +19,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux serial dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -39,34 +35,22 @@ jobs:
         run: cargo test --all-targets
 
   rust-i686:
-    name: Rust cross-check (linux-i686)
+    name: Rust cross-check (linux-i686-musl)
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install 32-bit x86 cross dependencies
-        run: |
-          sudo dpkg --add-architecture i386
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config gcc-multilib libc6-dev:i386 libudev-dev:i386
-
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: i686-unknown-linux-gnu
+          targets: i686-unknown-linux-musl
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: i686
+          key: i686-musl
 
-      - name: Check 32-bit i686 compilation
-        env:
-          PKG_CONFIG_ALLOW_CROSS: "1"
-          PKG_CONFIG_PATH: /usr/lib/i386-linux-gnu/pkgconfig
-          CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER: gcc
-          CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-m32"
-        run: cargo check --locked --target i686-unknown-linux-gnu
+      - name: Check 32-bit i686 musl compilation
+        run: cargo check --locked --target i686-unknown-linux-musl
 
   suzu-core:
     name: suzu_core golden transcripts

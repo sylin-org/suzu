@@ -7,9 +7,9 @@ and cleans up Rust's `target/` build bloat automatically.
 
 Supported targets:
   windows-x86_64   Native Windows MSVC binary (`suzu.exe` + `.zip`)
-  linux-x86_64     Debian 12 (glibc 2.36) x86_64 ELF via Docker (or native Linux)
-  linux-i686       Debian 12 (glibc 2.36) 32-bit x86 ELF via Docker (Atom/VAIO)
-  linux-aarch64    Debian 12 (glibc 2.36) ARM64 ELF via Docker (Raspberry Pi, etc.)
+  linux-x86_64     Static musl x86_64 ELF via Docker (Alpine, Debian, Fedora, Arch, Bluefin)
+  linux-i686       Static musl 32-bit x86 ELF via Docker (Atom/VAIO, 32-bit Linux)
+  linux-aarch64    Static musl ARM64 ELF via Docker (Raspberry Pi, ARM64 Linux)
 
 Shortcuts:
   host             Current platform binary (default)
@@ -257,52 +257,25 @@ def build_linux_docker(target: str, keep_docker_cache: bool) -> Path:
     out_name = f"suzu-{target}"
 
     if target == "linux-x86_64":
-        inner = (
-            "set -euo pipefail; "
-            "apt-get update -qq && "
-            "apt-get install -y -qq --no-install-recommends pkg-config libudev-dev >/dev/null; "
-            "CARGO_TARGET_DIR=/build-target cargo build --release --locked; "
-            f"cp /build-target/release/suzu /out/{out_name}; "
-            f"strip /out/{out_name}; "
-            f"chmod 0755 /out/{out_name}; "
-            f"ldd /out/{out_name}"
-        )
+        triple = "x86_64-unknown-linux-musl"
     elif target == "linux-i686":
-        inner = (
-            "set -euo pipefail; "
-            "dpkg --add-architecture i386; "
-            "apt-get update -qq && "
-            "apt-get install -y -qq --no-install-recommends pkg-config gcc-multilib libc6-dev:i386 libudev-dev:i386 >/dev/null; "
-            "rustup target add i686-unknown-linux-gnu >/dev/null; "
-            "PKG_CONFIG_ALLOW_CROSS=1 "
-            "PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig "
-            "CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=gcc "
-            "CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_RUSTFLAGS='-C link-arg=-m32' "
-            "CARGO_TARGET_DIR=/build-target "
-            "cargo build --release --locked --target i686-unknown-linux-gnu; "
-            f"cp /build-target/i686-unknown-linux-gnu/release/suzu /out/{out_name}; "
-            f"strip /out/{out_name}; "
-            f"chmod 0755 /out/{out_name}; "
-            f"ldd /out/{out_name}"
-        )
+        triple = "i686-unknown-linux-musl"
     elif target == "linux-aarch64":
-        inner = (
-            "set -euo pipefail; "
-            "dpkg --add-architecture arm64; "
-            "apt-get update -qq && "
-            "apt-get install -y -qq --no-install-recommends pkg-config gcc-aarch64-linux-gnu libc6-dev:arm64 libudev-dev:arm64 >/dev/null; "
-            "rustup target add aarch64-unknown-linux-gnu >/dev/null; "
-            "PKG_CONFIG_ALLOW_CROSS=1 "
-            "PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig "
-            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc "
-            "CARGO_TARGET_DIR=/build-target "
-            "cargo build --release --locked --target aarch64-unknown-linux-gnu; "
-            f"cp /build-target/aarch64-unknown-linux-gnu/release/suzu /out/{out_name}; "
-            f"aarch64-linux-gnu-strip /out/{out_name}; "
-            f"chmod 0755 /out/{out_name}"
-        )
+        triple = "aarch64-unknown-linux-musl"
     else:
         raise ValueError(f"Unsupported Linux Docker target: {target}")
+
+    rustflags = "-C target-feature=+crt-static -C linker=rust-lld -C linker-flavor=ld.lld -C strip=symbols"
+    inner = (
+        "set -euo pipefail; "
+        f"rustup target add {triple} >/dev/null; "
+        f'RUSTFLAGS="{rustflags}" '
+        "CARGO_TARGET_DIR=/build-target "
+        f"cargo build --release --locked --target {triple}; "
+        f"cp /build-target/{triple}/release/suzu /out/{out_name}; "
+        f"chmod 0755 /out/{out_name}; "
+        f"ldd /out/{out_name} 2>&1 || true"
+    )
 
     vol_args: list[str] = [
         "-v",
