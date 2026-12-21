@@ -1069,7 +1069,7 @@ fn find_port_vid_pid(
     {
         return Some(vp);
     }
-    let available = serialport::available_ports().ok()?;
+    let available = super::serial::available_serial_ports().ok()?;
     available.into_iter().find_map(|info| {
         if !info.port_name.eq_ignore_ascii_case(port_name) {
             return None;
@@ -1299,7 +1299,8 @@ fn scan_ports(
     manifest: &BoardManifest,
     inventory: Option<&DeviceInventory>,
 ) -> Result<Vec<DetectedPort>> {
-    let available = serialport::available_ports().context("failed to enumerate serial ports")?;
+    let available =
+        super::serial::available_serial_ports().context("failed to enumerate serial ports")?;
     let mut out = Vec::new();
     for info in available {
         let SerialPortType::UsbPort(usb) = info.port_type else {

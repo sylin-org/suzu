@@ -1,11 +1,13 @@
 //! Event-driven USB serial discovery, hi-first session loop, and blocking-I/O bridge.
 
+#[cfg(any(target_os = "freebsd", test))]
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
-use serialport::{SerialPort, SerialPortType};
+use serialport::{SerialPort, SerialPortInfo, SerialPortType};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -266,6 +268,141 @@ pub async fn run_discovery(
     while workers.join_next().await.is_some() {}
 }
 
+/// Enumerate serial ports across platforms, enriching FreeBSD `/dev/cuaU*`
+/// devices with USB VID:PID metadata from `sysctl` (since `serialport` reports
+/// `SerialPortType::Unknown` on FreeBSD).
+pub(crate) fn available_serial_ports() -> serialport::Result<Vec<SerialPortInfo>> {
+    #[allow(unused_mut)]
+    let mut ports = serialport::available_ports()?;
+    #[cfg(target_os = "freebsd")]
+    enrich_freebsd_usb_ports(&mut ports);
+    Ok(ports)
+}
+
+#[cfg(any(target_os = "freebsd", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FreeBsdUsbMeta {
+    vid: u16,
+    pid: u16,
+    sernum: Option<String>,
+    product: Option<String>,
+}
+
+/// Parse FreeBSD `sysctl dev` output to map `/dev/cua<ttyname>` paths to USB VID:PID metadata.
+#[cfg(any(target_os = "freebsd", test))]
+fn parse_freebsd_sysctl_usb_ports(sysctl_output: &str) -> HashMap<String, FreeBsdUsbMeta> {
+    let mut descs: HashMap<String, String> = HashMap::new();
+    let mut pnp_entries: Vec<(String, String)> = Vec::new();
+
+    for line in sysctl_output.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if let Some(prefix) = key.strip_suffix(".%desc") {
+            descs.insert(prefix.to_string(), val.to_string());
+        } else if let Some(prefix) = key.strip_suffix(".%pnpinfo")
+            && val.contains("ttyname=")
+        {
+            pnp_entries.push((prefix.to_string(), val.to_string()));
+        }
+    }
+
+    let mut out = HashMap::new();
+    for (prefix, pnp) in pnp_entries {
+        let mut vid: Option<u16> = None;
+        let mut pid: Option<u16> = None;
+        let mut ttyname: Option<String> = None;
+        let mut ttyports: usize = 1;
+        let mut sernum: Option<String> = None;
+
+        for tok in pnp.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("vendor=") {
+                vid = parse_hex_u16(v);
+            } else if let Some(v) = tok.strip_prefix("product=") {
+                pid = parse_hex_u16(v);
+            } else if let Some(v) = tok.strip_prefix("ttyname=") {
+                let clean = v.trim_matches('"');
+                if !clean.is_empty() {
+                    ttyname = Some(clean.to_string());
+                }
+            } else if let Some(v) = tok.strip_prefix("ttyports=") {
+                if let Ok(n) = v.parse::<usize>() {
+                    ttyports = n.max(1);
+                }
+            } else if let Some(v) = tok.strip_prefix("sernum=") {
+                let clean = v.trim_matches('"');
+                if !clean.is_empty() {
+                    sernum = Some(clean.to_string());
+                }
+            }
+        }
+
+        let (Some(vid), Some(pid), Some(ttyname)) = (vid, pid, ttyname) else {
+            continue;
+        };
+        let meta = FreeBsdUsbMeta {
+            vid,
+            pid,
+            sernum,
+            product: descs.get(&prefix).cloned(),
+        };
+        if ttyports == 1 {
+            out.insert(format!("/dev/cua{ttyname}"), meta);
+        } else {
+            for idx in 0..ttyports {
+                out.insert(format!("/dev/cua{ttyname}.{idx}"), meta.clone());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "freebsd", test))]
+fn parse_hex_u16(raw: &str) -> Option<u16> {
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    u16::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(any(target_os = "freebsd", test))]
+fn apply_freebsd_usb_meta(
+    ports: &mut [SerialPortInfo],
+    meta_map: &HashMap<String, FreeBsdUsbMeta>,
+) {
+    for info in ports.iter_mut() {
+        if matches!(info.port_type, SerialPortType::UsbPort(_)) {
+            continue;
+        }
+        if let Some(meta) = meta_map.get(&info.port_name) {
+            info.port_type = SerialPortType::UsbPort(serialport::UsbPortInfo {
+                vid: meta.vid,
+                pid: meta.pid,
+                serial_number: meta.sernum.clone(),
+                manufacturer: None,
+                product: meta.product.clone(),
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn enrich_freebsd_usb_ports(ports: &mut [SerialPortInfo]) {
+    let Ok(out) = std::process::Command::new("sysctl").arg("dev").output() else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let meta_map = parse_freebsd_sysctl_usb_ports(&text);
+    apply_freebsd_usb_meta(ports, &meta_map);
+}
+
 async fn discover_once(
     devices: &DeviceManager,
     ignored_ports: &[String],
@@ -274,7 +411,7 @@ async fn discover_once(
     shutdown: &watch::Receiver<bool>,
     workers: &mut JoinSet<()>,
 ) {
-    let available = match tokio::task::spawn_blocking(serialport::available_ports).await {
+    let available = match tokio::task::spawn_blocking(available_serial_ports).await {
         Ok(Ok(ports)) => ports,
         Ok(Err(_)) | Err(_) => return,
     };
@@ -1001,5 +1138,44 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn parses_freebsd_sysctl_usb_serial_metadata_and_enriches_ports() {
+        let sample = "\
+dev.uchcom.0.%desc: vendor 0x1a86 USB Serial, rev 1.10/2.64, addr 7
+dev.uchcom.0.%pnpinfo: vendor=0x1a86 product=0x7523 devclass=0xff sernum=\"\" ttyname=U0 ttyports=1
+dev.umodem.0.%desc: USB Single Serial
+dev.umodem.0.%pnpinfo: vendor=0x1a86 product=0x55d4 sernum=\"ABC123\" ttyname=U1 ttyports=1
+dev.uslcom.0.%desc: Dual CP2105
+dev.uslcom.0.%pnpinfo: vendor=0x10c4 product=0xea60 ttyname=U2 ttyports=2
+";
+        let map = parse_freebsd_sysctl_usb_ports(sample);
+        assert_eq!(map.len(), 4);
+        assert_eq!(map["/dev/cuaU0"].vid, 0x1a86);
+        assert_eq!(map["/dev/cuaU0"].pid, 0x7523);
+        assert_eq!(map["/dev/cuaU1"].sernum.as_deref(), Some("ABC123"));
+        assert_eq!(map["/dev/cuaU2.0"].vid, 0x10c4);
+        assert_eq!(map["/dev/cuaU2.1"].pid, 0xea60);
+
+        let mut ports = vec![
+            SerialPortInfo {
+                port_name: "/dev/cuaU0".into(),
+                port_type: SerialPortType::Unknown,
+            },
+            SerialPortInfo {
+                port_name: "/dev/cuau0".into(),
+                port_type: SerialPortType::Unknown,
+            },
+        ];
+        apply_freebsd_usb_meta(&mut ports, &map);
+        match &ports[0].port_type {
+            SerialPortType::UsbPort(u) => {
+                assert_eq!((u.vid, u.pid), (0x1a86, 0x7523));
+                assert!(u.product.as_deref().unwrap().contains("0x1a86"));
+            }
+            other => panic!("expected UsbPort, got {other:?}"),
+        }
+        assert!(matches!(ports[1].port_type, SerialPortType::Unknown));
     }
 }

@@ -75,14 +75,14 @@ irm https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/windows/inst
 
 Or run `suzu install` from any downloaded `suzu.exe` (no Administrator rights needed — installs into `%LOCALAPPDATA%\Programs\Suzu`, updates your User `PATH`, creates the **Suzu Dashboard** Start Menu shortcut, and optionally registers a login task; `--uninstall` removes everything cleanly).
 
-### Cargo (`crates.io`)
+### Cargo (`crates.io`) — Linux, FreeBSD, macOS, Windows
 
 ```sh
 cargo install suzu
-suzu install    # optional: set up udev rules, PATH, or background service interactively
+suzu install    # optional: set up udev/rc.d/PATH/background service interactively
 ```
 
-Self-contained — includes the `/app/` web UI, all `devices/*/` manifests, and embedded C++ board firmwares.
+Self-contained — includes the `/app/` web UI, all `devices/*/` manifests, and embedded C++ board firmwares. On FreeBSD, `suzu install` adds your user to `dialer` and registers a native `/usr/local/etc/rc.d/suzu` service.
 
 ### npm (`@sylin-org/suzu`)
 
@@ -102,7 +102,7 @@ npx @sylin-org/suzu pulse
 | `suzu serve [--no-ui] [--no-auto-update] [--config PATH] [--devices-dir DIR] [--firmware-dir DIR]` | Run the loopback daemon on `127.0.0.1:7899` |
 | `suzu launch [--host URL]` | Open the Suzu web UI (`/app/`) in your default browser when available |
 | `suzu pulse [this \| <ssh-host>]` | Full-screen responsive terminal monitor (local or over loopback SSH tunnel) |
-| `suzu install [--dry-run] [--yes] [--uninstall]` | Transparent OS setup (udev/SELinux/systemd on Linux, PATH/Start Menu on Windows, LaunchAgent on macOS) |
+| `suzu install [--dry-run] [--yes] [--uninstall]` | Transparent OS setup (udev/SELinux/systemd/OpenRC on Linux, `dialer` + `rc.d` on FreeBSD, PATH/Start Menu on Windows, LaunchAgent on macOS) |
 | `suzu doctor [--devices-dir DIR]` | Check daemon health, `PATH`, board overlays, and serial permissions/conflicts |
 | `suzu list` | List live Suzu devices and candidate/busy ports |
 | `suzu boards [--devices-dir DIR]` | List all supported boards (built-in + local overlay directories) |

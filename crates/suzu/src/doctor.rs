@@ -1,7 +1,7 @@
 //! `suzu doctor` — one-command environment, daemon, overlay, and serial health check.
 
 use std::ffi::OsStr;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -337,6 +337,43 @@ fn check_os_serial(report: &mut Report) {
     {
         report.ok("serial", "macOS /dev/cu.* requires no extra serial group");
     }
+
+    #[cfg(target_os = "freebsd")]
+    {
+        let groups_out = std::process::Command::new("id")
+            .arg("-Gn")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        if has_serial_group(&groups_out) {
+            report.ok(
+                "serial",
+                format!("user groups include serial access ({})", groups_out.trim()),
+            );
+        } else {
+            report.warn(
+                "serial",
+                format!(
+                    "user not in dialer/uucp/wheel (groups: {})",
+                    groups_out.trim()
+                ),
+                "run `suzu install` (or `doas pw groupmod dialer -m $USER`) and re-login",
+            );
+        }
+
+        let rc_script = Path::new("/usr/local/etc/rc.d/suzu");
+        if rc_script.exists() {
+            report.ok("rc.d", format!("{} present", rc_script.display()));
+        } else {
+            report.warn(
+                "rc.d",
+                format!("{} not installed", rc_script.display()),
+                "run `suzu install` to register the FreeBSD background service",
+            );
+        }
+    }
 }
 
 fn exe_filename() -> &'static str {
@@ -382,12 +419,12 @@ fn read_linux_proc_comms() -> Vec<String> {
     comms
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
 fn has_serial_group(groups_output: &str) -> bool {
     groups_output.split_whitespace().any(|g| {
         matches!(
             g,
-            "root" | "suzu-hw" | "dialout" | "uucp" | "plugdev" | "wheel"
+            "root" | "suzu-hw" | "dialout" | "dialer" | "uucp" | "plugdev" | "wheel"
         )
     })
 }
