@@ -2,6 +2,17 @@
 
 Suzu is a tiny, loopback-only presence display service built as a 5-context DDD monolith in Rust plus native C++ firmware for supported USB displays.
 
+## Scope and Design Rules
+
+**Does this change help Suzu communicate state, or does it give Suzu another job?** Apply the [design principles](DESIGN.md) when choosing an implementation. The [roadmap](ROADMAP.md) describes proposed work. It does not authorize unrelated changes.
+
+- Keep the core focused on host metrics, reported activity, timed events, display preferences, and the devices that present them. Leave scheduling, retries, workflow control, credentials, and provider-specific logic to external producers.
+- Preserve a single native executable that works offline. Embed UI assets and official board packs. Do not add accounts, cloud calls, analytics, runtime downloads, remote assets, or required external services or runtimes.
+- Prefer existing code and OS facilities. Justify new build or compiled dependencies against the cost in size, portability, and maintenance. Keep optional host tools optional and test the missing-tool case when changing those paths.
+- Prefer a CLI, stdin, loopback HTTP, or stdio MCP example over adding an integration to the daemon. Keep the service independent of any particular producer.
+- Bound live data and let stale activity expire. Preserve quiet mode, alert priority, and automatic return to monitoring. Keep board-specific rendering in firmware and respect each display's limits.
+- Exercise changed host-to-display behavior with in-memory streams or firmware transcripts. Cover the smallest applicable display, a missing producer, or a disconnected client where relevant.
+
 ## Workspace Map (Read Only What You Own)
 
 - `DESIGN.md` / `docs/protocol.md` / `docs/bring-your-own-device.md` — architecture, wire/HTTP protocol, and agent board-onboarding playbook.

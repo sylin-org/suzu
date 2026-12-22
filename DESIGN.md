@@ -2,9 +2,29 @@
 
 ## 1. Purpose
 
-Suzu is a small, zero-config presence display service for computers (especially headless servers). Sources write current state and timed events to an in-memory snapshot; active displays — physical USB microcontrollers, the `suzu pulse` console face, or the `/app/*` web UI — receive rate-quantized updates matched to their capabilities.
+Suzu gives a computer a visible presence, even on a headless server with no configuration. A glance at a USB display, `suzu pulse`, or the local web app should tell you how the machine is doing, what it is working on, and whether anything needs attention.
+
+**Does this change help Suzu communicate state, or does it give Suzu another job?** Use that question to decide what belongs in the core. The [roadmap](ROADMAP.md) applies it to upcoming work.
+
+### Design principles
+
+1. **One responsibility.** Suzu samples basic host metrics, accepts reports, and presents them on displays it manages. A backup tool owns scheduling, retries, and recovery. Suzu can show the backup's progress and announce its outcome. The same boundary applies to builds, agents, and home automation.
+2. **Self-contained and offline.** One native executable carries the web app, board definitions, and official firmware. Once obtained, it must work with the internet disconnected. No accounts, cloud services, phone-home analytics, remote assets, update checks against external services, or required companion processes. Firmware updates use locally available images.
+3. **Local control.** The host owns its data and settings. HTTP stays on loopback. Users can opt into remote viewing through their own SSH connection. Suzu needs no public listener, relay, or hosted control plane.
+4. **Simple composition.** Producers report metrics, activity, and timed events through the [local interfaces](docs/protocol.md). Keep tool-specific interpretation, credentials, and lifecycle hooks with the producer. Prefer a short example using existing commands over another built-in integration.
+5. **Ephemeral by default.** Keep live state and recent events bounded in RAM. Give producer-reported activity an expiry so a crashed producer cannot leave a job running on screen forever. Persist only user choices. History, audit logs, and job queues belong with their owners.
+6. **Hardware independence.** Describe what each display can show through capabilities. Keep layout, animation, and board-specific behavior in the display implementation. A terminal, a browser, and a tiny LED matrix should each communicate the same essential state in a form they can represent.
+7. **Quiet by design.** Reserve interruptions for meaningful changes. Let brief spikes pass, prioritize serious events, and return to the normal display automatically. Quiet mode and idle behavior are part of the experience.
+
+### Dependency boundary
+
+Test the native release on a clean host with only loopback networking available. Local monitoring, command input, Pulse, the web UI, and support for bundled boards must work without installing a language runtime, database, broker, or vendor SDK. USB displays are optional.
+
+Build and distribution tools stay outside the running service. Existing optional features can use host tools such as `ssh` for a requested tunnel or `nvidia-smi` for a GPU reading. If a tool is absent, only that feature should be affected. Never download a missing tool at runtime.
 
 ## 2. Five Bounded Contexts (DDD Monolith)
+
+Sources write current state and timed events to an in-memory snapshot. The composer filters and rate-limits updates for each serial display. Pulse and the browser subscribe to snapshot and inventory updates over loopback SSE.
 
 ```text
                 ┌──────────────┐
@@ -36,7 +56,7 @@ Context boundaries are mechanically enforced by `crates/suzu/tests/architecture.
 ## 3. Core Decisions
 
 - **No database:** Live metrics, overlays, and the 50-event ring are strictly RAM-only. Rich consumers (`suzu pulse`, `/app/`) maintain their own tiny in-memory ring buffers for sparklines. Only user setup choices (rotation, brightness, face, quiet, ignored ports, `auto_update`, `[alerts]`) — including changes initiated from physical hardware buttons via upstream `cfg` lines — persist in an optional human-readable `suzu.toml` via atomic write-then-rename.
-- **Zero-dependency portability & interactive host setup:** Linux builds use pure-Rust `/sys/class/tty` USB enumeration (no `libudev` C dependency) and ship as 100% static musl binaries (`x86_64`, `i686`, `aarch64`) that run identically across Alpine, Debian, Ubuntu, Arch, Fedora, and immutable/OSTree + SELinux hosts. `suzu install` embeds OS templates (`60-suzu.rules` with `ID_MM_DEVICE_IGNORE`, hardened `suzu@.service` with writable `StateDirectory=suzu/%i`, OpenRC init script, macOS LaunchAgent, and Windows user-profile install) and explains its plan before requesting elevation.
+- **Portable installation.** Linux builds use pure-Rust `/sys/class/tty` USB enumeration without `libudev` and static musl binaries (`x86_64`, `i686`, `aarch64`). Supported systems include Alpine, Debian, Ubuntu, Arch, Fedora, NixOS, immutable OSTree hosts with SELinux, FreeBSD (`sysctl` USB discovery + `rc.d`), Windows, and macOS. `suzu install` embeds setup templates (`60-suzu.rules` with `ID_MM_DEVICE_IGNORE`, hardened `suzu@.service` with writable `StateDirectory=suzu/%i`, OpenRC init script, FreeBSD `rc.d` script, macOS LaunchAgent, and Windows user-profile install) and explains its plan before requesting elevation.
 - **Loopback-only security:** `suzu serve` binds `127.0.0.1:7899` before opening any serial port (single-instance guard) and validates `Origin` on mutating endpoints to block browser CSRF.
 - **Timed overlays only:** Events (`info`, `ok`, `warn`, `error`) override monitor mode for a few seconds and return cleanly. Higher or equal severity preempts an active overlay; lower severity never clobbers an active error. No stuck alerts.
 - **Three RAM-only device states:**
