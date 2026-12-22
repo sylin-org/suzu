@@ -5,6 +5,7 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod demo;
 mod doctor;
 mod install;
 
@@ -61,6 +62,21 @@ enum Cmd {
     },
     /// Open the Suzu web UI (/app/) in the default browser when available
     Launch,
+    /// Try Suzu offline without hardware (isolated synthetic demo on Pulse or /app/)
+    Demo {
+        /// Serve the /app/ web dashboard and open your browser instead of Pulse TUI
+        #[arg(long)]
+        web: bool,
+        /// With --web, print the URL without auto-opening the browser
+        #[arg(long)]
+        no_open: bool,
+        /// Run a single deterministic demo cycle and exit (useful for scripts/CI)
+        #[arg(long)]
+        once: bool,
+        /// Duration of each synthetic storyboard step in milliseconds
+        #[arg(long, default_value_t = 1000)]
+        step_ms: u64,
+    },
     /// Check daemon health, PATH, board overlays, and serial permissions
     Doctor {
         /// Extra directory of drop-in device folders to inspect
@@ -222,6 +238,18 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Launch => run_launch(&cli.host),
+        Cmd::Demo {
+            web,
+            no_open,
+            once,
+            step_ms,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(demo::run(web, no_open, once, step_ms))?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Doctor { devices_dir } => Ok(doctor::run(&cli.host, devices_dir, |h, path| {
             http_request(h, "GET", path, None)
         })),
@@ -594,7 +622,7 @@ fn run_launch(host: &str) -> Result<ExitCode> {
 
 /// Launch `url` in the OS default browser when a desktop session is available.
 /// Returns `Ok(true)` if launched, or `Ok(false)` when no graphical session/opener is available.
-fn open_in_browser(url: &str) -> Result<bool> {
+pub(crate) fn open_in_browser(url: &str) -> Result<bool> {
     #[cfg(target_os = "windows")]
     {
         ProcessCommand::new("rundll32.exe")
