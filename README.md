@@ -34,7 +34,7 @@ To exercise work-in-progress bars, waiting-for-input states, and timed overlays 
 
 ## Install
 
-These instructions describe **0.4.0**. Check `suzu --version` if a command is missing. To run this checkout directly, use `cargo run --locked -- serve` from the repository root.
+These instructions describe **0.4.1**. Check `suzu --version` if a command is missing. To run this checkout directly, use `cargo run --locked -- serve` from the repository root.
 
 ### Native executable
 
