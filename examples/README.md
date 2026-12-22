@@ -1,35 +1,56 @@
-# Suzu Integration Recipes
+# Report work to Suzu
 
-Small, inspectable examples showing how external producers report work in progress and outcomes to Suzu over loopback (`127.0.0.1:7899`) — with **zero daemon coupling, zero accounts, and zero cleanup on crashes**.
+These examples send short updates to a local Suzu service. The script or application owns the work, including decisions and retries. Suzu displays the latest activity and forgets it if updates stop.
 
-Every recipe can be copied, customized, or deleted without touching Suzu itself.
+## Try a sample
 
-| Recipe | Purpose | Interface used | Scripts |
-| --- | --- | --- | --- |
-| **1. Backup progress** | Percentage progress for incremental backups, with safe interruption handling | `suzu` CLI or loopback HTTP `/api/v1/cmd` | [backup-progress.sh](backup-progress.sh) · [backup-progress.ps1](backup-progress.ps1) |
-| **2. Build & test run** | Transparent `suzu run` wrapper + multi-stage pipeline progress | `suzu run`, stdin (`suzu -`), loopback HTTP | [build-test.sh](build-test.sh) · [build-test.ps1](build-test.ps1) |
-| **3. Coding agent hook** | Show when an AI coding agent is running or waiting for your approval | CLI / HTTP hook + stdio MCP (`suzu mcp`) | [agent-hook.sh](agent-hook.sh) · [agent-hook.ps1](agent-hook.ps1) · [mcp-client.json](mcp-client.json) |
+Use a running `suzu serve` and open `suzu pulse` or [the dashboard](http://127.0.0.1:7899/app/). Run a sample from the repository root in another terminal. Each sample uses simulated work. The scripts continue if the service is unavailable, so successful script output alone does not confirm delivery. Use `suzu log` to check the completion event.
 
-## Quick local test (no external services required)
+| Recipe | POSIX shell | PowerShell |
+| --- | --- | --- |
+| Backup | `sh examples/backup-progress.sh --sample` | `pwsh -File examples/backup-progress.ps1 -Sample` |
+| Build and tests | `sh examples/build-test.sh --sample` | `pwsh -File examples/build-test.ps1 -Sample` |
+| Agent approval | `sh examples/agent-hook.sh --sample` | `pwsh -File examples/agent-hook.ps1 -Sample` |
 
-All three recipes include a `--sample` / `-Sample` mode that runs locally against loopback alone (and succeeds cleanly even if `suzu serve` is stopped):
+The default destination is `http://127.0.0.1:7899/api/v1/cmd`. The PowerShell scripts accept `-SuzuUrl`. The shell scripts prefer `suzu -` on `PATH` and use `curl` with `SUZU_URL` as a fallback. The separate `suzu demo` instance uses a temporary port.
+
+## Adapt a recipe
+
+**Backup** · [Shell](backup-progress.sh) · [PowerShell](backup-progress.ps1)
+
+The sample reports progress across four items. Outside sample mode, supplying paths copies files to a destination that defaults to `./backup-out`. Review the destination before copying. For an existing backup program, leave file handling to it and send these messages at the corresponding stages.
 
 ```sh
-# Linux / macOS (POSIX sh / bash)
-sh examples/backup-progress.sh --sample
-sh examples/build-test.sh --sample
-sh examples/agent-hook.sh --sample
+suzu progress backup 25% "Copying photos"
+suzu progress backup 80% "Checking archive"
+suzu progress backup done "Archive verified"
 ```
 
-```powershell
-# Windows (PowerShell)
-pwsh -File examples/backup-progress.ps1 -Sample
-pwsh -File examples/build-test.ps1 -Sample
-pwsh -File examples/agent-hook.ps1 -Sample
+**Build and tests** · [Shell](build-test.sh) · [PowerShell](build-test.ps1)
+
+Use `suzu run tests -- cargo test` to follow a real command in a Rust project. The wrapper refreshes every ten seconds. Use the staged samples when you can report meaningful percentages yourself. See [command exit status](../docs/compatibility.md#command-exit-status) for wrapper behavior and label privacy.
+
+**Agent approval** · [Shell](agent-hook.sh) · [PowerShell](agent-hook.ps1) · [MCP client example](mcp-client.json)
+
+Call a hook when the originating tool changes state. The prompt is informational. Approval stays in the tool that requested it.
+
+```sh
+sh examples/agent-hook.sh start "Reviewing changes"
+sh examples/agent-hook.sh wait "Approve edit?"
+sh examples/agent-hook.sh resume "Checking the result"
+sh examples/agent-hook.sh done "Ready for review"
 ```
 
-## Design guarantees
+Send a fresh update within 30 seconds for long steps, including waits. Use a distinct ID for each concurrent task. `wait` takes priority over running work. `done` and `fail` end the activity with a timed event. `clear` removes it silently. Use short, single-line labels without sensitive arguments or prompts.
 
-- **Offline transparency:** If `suzu serve` is not running, every recipe still finishes its job and returns the underlying command's exact exit code without noisy errors.
-- **No stuck state on crashes:** Even if a script is hard-killed (`SIGKILL` / power cut) before its `done` or `fail` trap runs, Suzu's 30-second activity TTL expires the entry automatically and returns displays to normal monitoring.
-- **Approvals stay in your tool:** Suzu only *shows* that an agent is waiting (`progress agent wait "Approve edit?"`). Your coding agent or shell hook remains solely responsible for prompting and approving actions.
+## Send a batch
+
+Use `suzu -` to read raw commands from stdin. Omit the `suzu` prefix and shell quoting inside each line.
+
+```sh
+printf '%s\n' 'set build.tests 38' 'progress build 90% Linking' | suzu -
+```
+
+The same lines work in the [HTTP and MCP interfaces](../docs/protocol.md#5-producer-commands). A failed line does not undo successful commands.
+
+[Back to Suzu](../README.md)

@@ -1,62 +1,43 @@
-# Suzu Local Interface Compatibility & Migration Policy
+# Compatibility and upgrades
 
-Suzu is a single-binary, offline, loopback-only presence display service. This document defines the stability and migration contract across all local interfaces as Suzu moves from `0.x` to `1.0`.
+This guide describes Suzu **0.4.0** and the compatibility goals for 1.0. Check the installed version with `suzu --version`. See the [roadmap](../ROADMAP.md) for outstanding work.
 
----
+## Upgrading from 0.3.x
 
-## 1. CLI Contract (`suzu`)
+Suzu reads existing `suzu.toml` files. Missing top-level fields use defaults, and explicit warning thresholds remain in effect. Before upgrading, check the [configuration path](configuration.md#find-the-active-file) used by your service.
 
-### Stable commands
-- **Service & display:** `serve`, `demo`, `launch`, `pulse`, `install`, `doctor`
-- **Hardware & board packs:** `boards`, `validate`, `list`, `setup`
-- **Producers & inspection:** `progress`, `info`, `ok`, `warn`, `error`, `set`, `del`, `quiet`, `state`, `log`, `run`, `mcp`, `-`
+| Area | What to check |
+| --- | --- |
+| Disk | Suzu now requests the system drive or root filesystem by default. Set `disk_mount` to follow a specific volume. A missing mount falls back to the largest available filesystem. |
+| Thresholds | Readings now highlight immediately. CPU, RAM, disk, and GPU default to 90%, clearing at 85% or below. Legacy `hold_secs` and `cooldown_secs` still parse but are inactive. Use explicit `warn` or `ok` events if you need messages in the log. |
+| Brightness | The dashboard and HTTP `brightness` use percentages. Stored `cfg.brightness` and HTTP `brightness_raw` use 0–255. An existing raw value of 100 means about 39%. Reapply the desired percentage in the dashboard if needed. |
+| Activity expiry | `progress` commands expire after 30 seconds by default. If you maintain a custom `[ttl_secs]` table, add `"progress." = 30` so raw `set progress.*` entries also expire promptly. |
+| Firmware | A confirmed board can update automatically from a newer local image. To inspect the installation first, set `auto_update = false` or start with `suzu serve --no-auto-update`. |
 
-### Exit code guarantees
-- `0` — command succeeded (or `suzu validate` passed every board pack).
-- Non-zero — invalid arguments, unreachable daemon (for direct client commands), or failed validation.
-- **`suzu run <key> -- <cmd…>`:** always returns the wrapped `<cmd…>`'s exact exit code (or `127` if the executable cannot be spawned). If `suzu serve` is unreachable, `<cmd…>` still runs silently with zero stderr noise from Suzu.
-- **Missing optional host tools:** Optional utilities (`nvidia-smi`, `rocm-smi`, `ssh`, `xdg-open`, `pio`, `udevadm`, `restorecon`) are never required for core operation. When absent, the affected optional capability degrades cleanly or prints an actionable hint without crashing `suzu serve`.
+## Command exit status
 
----
+Use `suzu --help` and `suzu <command> --help` for the exact options supported by your executable. Direct client commands such as `state` need a reachable daemon. `demo`, `boards`, and `validate` can run independently. `validate` exits successfully only if every selected pack passes.
 
-## 2. Loopback HTTP API (`/api/v1/*`) & SSE
+`suzu run <key> -- <command…>` attempts to start the child even if the service is unreachable. Its current exit behavior is as follows.
 
-- **Binding:** Strictly loopback (`127.0.0.1` / `::1`, default `127.0.0.1:7899`). Non-loopback listen addresses are rejected at startup.
-- **Cross-origin protection:** All mutating `POST` routes require `Origin` to be either absent (native CLI, scripts, curl, MCP) or a parsed loopback origin (`http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]`). Prefix-spoofed origins like `http://localhost.evil.com` are rejected with `403`.
-- **Additive JSON evolution:** New optional fields may be added to `GET /api/v1/info`, `GET /api/v1/state`, `GET /api/v1/log`, `GET /api/v1/devices`, and SSE `state`/`log`/`devices` payloads without breaking `/api/v1/*`. Existing field names and types remain stable throughout `v1`.
-- **Canonical endpoints & aliases:**
-  - `POST /api/v1/devices/{id}/id` is canonical (`POST /api/v1/devices/{id}/identify` remains supported as an alias).
-  - `POST /api/v1/devices/{id}/config` accepts `brightness` (`0..=100` → `round(pct * 255 / 100)`) or `brightness_raw` (`0..=255`). If applying in RAM succeeds but writing `suzu.toml` fails, it responds with HTTP `500` and `{ applied: true, saved: false, error }`.
+| Child result | Suzu exit status |
+| --- | --- |
+| Success | 0 |
+| Code 1–255 | Same code |
+| Positive code above 255 | 255 |
+| Launch failure, negative code, or no numeric status | 1 |
 
----
+For a program that relies on a wider exit range, run it directly and report progress separately. Suzu uses up to the first 48 UTF-8 bytes of the joined command and arguments as a label. Use explicit progress messages when arguments contain private information.
 
-## 3. Serial Wire Protocol (v1)
+## Local interfaces
 
-- **Line framing:** Plain UTF-8 lines terminated by `\n` (`\r` ignored). Unknown verbs, unknown `hi` key=value overrides, empty lines, and overlong lines are silently ignored — allowing newer hosts and older firmwares (and vice versa) to interoperate safely.
-- **Older firmware compatibility:**
-  - Hosts never write to a port before receiving a valid `hi <chip-id> <board> <fw-ver>`.
-  - Newer host features (`progress.*`, `sys.hot`) project onto ordinary `put`/`del` keys within each device's declared `want` prefixes and `max_entries` / `max_key` / `max_val` / `max_line` budget.
-  - Confirmed devices running older firmware trigger hands-free auto-updates only when the embedded/overlaid `board.toml` version is strictly newer (semver comparison; Suzu never downgrades firmware).
-- **Restart & reconnect behavior:**
-  - On graceful `suzu serve` stop, the host sends `bye`; displays clear live metrics/overlays and enter `NamedIdle` (retaining `host.name` in RAM).
-  - On unexpected host silence (`30 s`), displays also enter `NamedIdle` and emit `hi` every `2 s` until the host returns and sends a fresh atomic `snap … end`.
-  - Devices remain 100% RAM-only during normal operation; unplugging or losing power resets to `UnnamedIdle`.
+- **HTTP v1 and SSE.** Clients should tolerate added fields and absent optional data. Use `POST /api/v1/devices/{id}/id` for identification. The previous `/identify` suffix remains an alias. Check both `applied` and `saved` when updating a device.
+- **Serial v1.** An older `hi` without optional capabilities uses manifest defaults. The host sends `progress.*` and `sys.hot` as ordinary keys. Older firmware can ignore them. Text faces shipped with 0.4.0 show only one progress field, so verify labels and percentages in Pulse or the dashboard.
+- **Reconnects.** A fresh connection gets a full snapshot. Displays clear readings on `bye` or after 30 seconds of silence. A powered board can retain the hostname until it loses power.
+- **Board packs.** The same folder works as a local overlay or a build input for supported transports. Check it with `suzu validate devices --firmware-src firmware` from a checkout. Source version checks require matching source files. Validation cannot verify physical wiring or the image's behavior on a board.
 
----
+## Toward 1.0
 
-## 4. Board Packs (`devices/<board-id>/`)
+The goal is to preserve existing v1 field names, types, and command meanings, document migrations for incompatible changes, and exercise reconnects, old configurations, and older firmware before release. The [compatibility tests](../crates/suzu/tests/compatibility.rs) exercise simulated serial sessions, local HTTP, and configuration migration. Physical board checks are separate.
 
-- Every board pack is a self-contained folder with `board.toml` and its firmware image (`.bin` or `.uf2`).
-- The exact same folder layout works both as a runtime overlay (`--devices-dir`, `<exe_dir>/devices/`, `~/.config/suzu/devices/`, `/etc/suzu/devices/`) and when embedded into the binary via `crates/suzu/build.rs`.
-- Additive optional keys in `board.toml` (such as `default_max_entries`, `default_max_key`, `default_max_val`) default safely when omitted.
-- Run `suzu validate <path>` to verify manifests, capabilities, binary headers, overlay loadability, and firmware source version agreement offline.
-
----
-
-## 5. Configuration File (`suzu.toml`)
-
-- **Optional & minimal:** `suzu.toml` is never required to start `suzu serve` and is only created lazily when a user saves a preference (atomic temp-file write + rename).
-- **Migration expectations:**
-  - All sections and keys use `#[serde(default)]`, so older `suzu.toml` files (e.g. from `0.2.x` / `0.3.x` without `auto_update`, `disk_mount`, or `progress.` TTL) continue loading cleanly with current defaults.
-  - Legacy `[alerts]` keys (`hold_secs`, `cooldown_secs`) are preserved for backward-compatible parsing while `[alerts]` now drives immediate in-place hot-number blinking (`sys.hot`, default `90%` for CPU/RAM/Disk/GPU with `5%` hysteresis).
-  - Changing defaults (such as alert thresholds from `95%` to `90%`) never overwrites explicit values already present in a user's `suzu.toml`.
+[Protocol reference](protocol.md) · [Board guide](bring-your-own-device.md) · [Back to Suzu](../README.md)

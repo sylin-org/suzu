@@ -2,7 +2,18 @@
 
 Suzu makes the current state of a computer easy to understand at a glance. The [design principles](DESIGN.md) set the boundaries for every milestone.
 
-This plan starts from **0.3.2**. Version numbers indicate a proposed sequence, with no fixed dates. The [protocol reference](docs/protocol.md) describes the interfaces available today.
+## Status in 0.4.0
+
+Several features landed earlier than planned. The numbered sections below preserve the original goals and completion criteria. They are planning milestones with no fixed dates. See the [current protocol](docs/protocol.md) and [upgrade notes](docs/compatibility.md) for shipped behavior.
+
+| Goal | Available now | Remaining work |
+| --- | --- | --- |
+| Trustworthy displays | Mount selection safeguards, exact origin checks, save errors, brightness conversion, and capacity limits | Exercise physical updates and recovery across supported boards. |
+| Work in progress | Expiring activities, command wrapper, browser and Pulse views | Render structured activity fields together on ESP faces and resolve the wrapper's exit status limits. |
+| Integration recipes | [Backup, build, and approval examples](examples/README.md) in shell and PowerShell | Keep samples aligned with the command grammar. |
+| Hardware-free demo | `suzu demo` and `suzu demo --web` with synthetic data and a temporary port | Exclude device-writing routes from the demo server and test that boundary. |
+| Board contributions | [Offline validation](docs/bring-your-own-device.md), pinned board dependencies and firmware builds in CI | Verify new packs on their intended hardware. |
+| Stable interfaces | [Compatibility guide](docs/compatibility.md) and simulated integration tests | Gather release-target and physical-board evidence before declaring 1.0. |
 
 ## 0.3.x — Make the display trustworthy
 
