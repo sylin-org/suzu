@@ -67,6 +67,7 @@ impl Default for Config {
     fn default() -> Self {
         let mut ttl_secs = BTreeMap::new();
         ttl_secs.insert("sys.".into(), 10);
+        ttl_secs.insert("progress.".into(), 30);
         ttl_secs.insert("*".into(), 3600);
         Self {
             listen: DEFAULT_LISTEN.into(),
