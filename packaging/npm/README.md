@@ -4,7 +4,7 @@ Suzu shows system health, work in progress, status badges, and timed alerts on a
 
 ## Install and monitor a host
 
-The launcher requires Node.js 18 or later. Choose Windows x64 or Linux x64, ia32 (32-bit x86), or arm64.
+The launcher requires Node.js 18 or later. Choose Windows x64, Linux x64 / ia32 (32-bit x86) / arm64, or FreeBSD x64.
 
 ```sh
 npm install -g @sylin-org/suzu

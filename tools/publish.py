@@ -43,6 +43,7 @@ RAW_BINARIES = (
     "suzu-linux-x86_64",
     "suzu-linux-i686",
     "suzu-linux-aarch64",
+    "suzu-freebsd-x86_64",
 )
 
 

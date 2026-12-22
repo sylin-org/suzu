@@ -49,17 +49,17 @@ The build scripts stage binaries, archives, and `SHA256SUMS.txt` in `dist/`. **T
 
 ```powershell
 .\scripts\build.ps1                       # Windows x86_64 release & clean target/
-.\scripts\build.ps1 -Target fleet         # windows-x86_64 + linux-x86_64 + 32-bit linux-i686
+.\scripts\build.ps1 -Target fleet         # windows-x86_64 + linux-x86_64 + linux-i686 + freebsd-x86_64
 .\scripts\build.ps1 -Target all           # Adds linux-aarch64
 ```
 
 ```sh
 ./scripts/build.sh                        # Host Linux release & clean target/
-./scripts/build.sh --target fleet         # linux-x86_64 + 32-bit linux-i686
+./scripts/build.sh --target fleet         # linux-x86_64 + linux-i686 + freebsd-x86_64
 ./scripts/build.sh --target all           # Adds linux-aarch64
 ```
 
-The Docker builds use static musl targets for x86-64, i686, and ARM64. They require no runtime installation of glibc or libudev.
+The Docker builds use static musl targets for Linux (x86-64, i686, and ARM64) with zero runtime glibc or libudev dependency, and a cached `clang` + `lld` + official FreeBSD 15.0 amd64 sysroot builder for `freebsd-x86_64`.
 
 ### 3. Publish a Release (GitHub, crates.io, npm, Homebrew)
 

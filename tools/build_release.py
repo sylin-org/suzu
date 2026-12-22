@@ -10,10 +10,11 @@ Supported targets:
   linux-x86_64     Static musl x86_64 ELF via Docker (Alpine, Debian, Fedora, Arch, Bluefin)
   linux-i686       Static musl 32-bit x86 ELF via Docker (Atom/VAIO, 32-bit Linux)
   linux-aarch64    Static musl ARM64 ELF via Docker (Raspberry Pi, ARM64 Linux)
+  freebsd-x86_64   FreeBSD 15.x amd64 ELF via Docker (clang + lld + official FreeBSD sysroot)
 
 Shortcuts:
   host             Current platform binary (default)
-  fleet            windows-x86_64 (on Windows) + linux-x86_64 + linux-i686
+  fleet            windows-x86_64 (on Windows) + linux-x86_64 + linux-i686 + freebsd-x86_64
   all              All supported targets buildable from this host
 """
 
@@ -40,9 +41,18 @@ WIN_PKG_DIR = REPO_ROOT / "packaging" / "windows"
 
 DOCKER_IMAGE = "rust:slim-bookworm"
 DOCKER_CARGO_VOL = "suzu-build-cargo-registry"
+FREEBSD_RELEASE = "15.0-RELEASE"
+FREEBSD_BUILDER_IMAGE = "suzu-freebsd-builder:15.0"
+FREEBSD_SYSROOT_VOL = "suzu-freebsd-sysroot"
 
-ALL_TARGETS = ("windows-x86_64", "linux-x86_64", "linux-i686", "linux-aarch64")
-FLEET_TARGETS = ("windows-x86_64", "linux-x86_64", "linux-i686")
+ALL_TARGETS = (
+    "windows-x86_64",
+    "linux-x86_64",
+    "linux-i686",
+    "linux-aarch64",
+    "freebsd-x86_64",
+)
+FLEET_TARGETS = ("windows-x86_64", "linux-x86_64", "linux-i686", "freebsd-x86_64")
 
 
 def host_target() -> str:
@@ -57,6 +67,8 @@ def host_target() -> str:
             return "linux-i686"
         if machine in ("aarch64", "arm64"):
             return "linux-aarch64"
+    if sys_name == "freebsd" and machine in ("x86_64", "amd64"):
+        return "freebsd-x86_64"
     raise RuntimeError(f"Unsupported host platform: {sys_name}/{machine}")
 
 
@@ -156,9 +168,11 @@ def clean_workspace(purge_caches: bool = False) -> None:
         if shutil.which("docker"):
             vols = [
                 DOCKER_CARGO_VOL,
+                FREEBSD_SYSROOT_VOL,
                 "suzu-build-target-linux-x86_64",
                 "suzu-build-target-linux-i686",
                 "suzu-build-target-linux-aarch64",
+                "suzu-build-target-freebsd-x86_64",
                 "suzu-linux-cargo",
                 "suzu-linux-target",
                 "suzu-linux-i686-target",
@@ -171,6 +185,13 @@ def clean_workspace(purge_caches: bool = False) -> None:
                 )
                 if res.returncode == 0 and res.stdout.strip():
                     print(f"    docker volume removed: {vol}")
+            res = subprocess.run(
+                ["docker", "image", "rm", "-f", FREEBSD_BUILDER_IMAGE],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                print(f"    docker image removed: {FREEBSD_BUILDER_IMAGE}")
 
 
 def ensure_docker() -> str:
@@ -302,6 +323,94 @@ def build_linux_docker(target: str, keep_docker_cache: bool) -> Path:
     return dst
 
 
+def ensure_freebsd_builder_image(docker: str) -> None:
+    inspect = subprocess.run(
+        [docker, "image", "inspect", FREEBSD_BUILDER_IMAGE],
+        capture_output=True,
+        text=True,
+    )
+    if inspect.returncode == 0:
+        return
+    print(f"==> Building cached FreeBSD cross-builder image ({FREEBSD_BUILDER_IMAGE})...")
+    dockerfile = (
+        f"FROM {DOCKER_IMAGE}\n"
+        "RUN apt-get update -qq && "
+        "apt-get install -y -qq --no-install-recommends clang lld curl xz-utils ca-certificates && "
+        "rm -rf /var/lib/apt/lists/* && "
+        "rustup target add x86_64-unknown-freebsd\n"
+    )
+    subprocess.run(
+        [docker, "build", "-q", "-t", FREEBSD_BUILDER_IMAGE, "-"],
+        input=dockerfile.encode("utf-8"),
+        check=True,
+    )
+
+
+def build_freebsd_docker(keep_docker_cache: bool) -> Path:
+    docker = ensure_docker()
+    ensure_freebsd_builder_image(docker)
+    out_name = "suzu-freebsd-x86_64"
+    triple = "x86_64-unknown-freebsd"
+    sysroot_url = f"https://download.freebsd.org/releases/amd64/{FREEBSD_RELEASE}/base.txz"
+    marker = f"/freebsd-sysroot/.ready-{FREEBSD_RELEASE}"
+
+    inner = (
+        "set -euo pipefail; "
+        f'if [ ! -f "{marker}" ]; then '
+        f'  echo "==> Caching FreeBSD {FREEBSD_RELEASE} amd64 sysroot libraries (one-time)..."; '
+        "  rm -rf /freebsd-sysroot/*; "
+        f'  curl -fsSL "{sysroot_url}" | tar -xJf - -C /freebsd-sysroot ./lib ./usr/lib ./usr/include; '
+        f'  touch "{marker}"; '
+        "fi; "
+        'printf \'#!/bin/sh\\nexec clang --target=x86_64-unknown-freebsd15 --sysroot=/freebsd-sysroot -fuse-ld=lld "$@"\\n\' > /tmp/freebsd-cc; '
+        "chmod +x /tmp/freebsd-cc; "
+        "CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER=/tmp/freebsd-cc "
+        'RUSTFLAGS="-C strip=symbols" '
+        "CARGO_TARGET_DIR=/build-target "
+        f"cargo build --release --locked --target {triple}; "
+        f"cp /build-target/{triple}/release/suzu /out/{out_name}; "
+        f"chmod 0755 /out/{out_name}"
+    )
+
+    vol_args: list[str] = [
+        "-v",
+        f"{REPO_ROOT}:/src:ro",
+        "-v",
+        f"{DIST_DIR}:/out",
+    ]
+    if keep_docker_cache:
+        vol_args.extend([
+            "-v",
+            f"{DOCKER_CARGO_VOL}:/usr/local/cargo/registry",
+            "-v",
+            "suzu-build-target-freebsd-x86_64:/build-target",
+            "-v",
+            f"{FREEBSD_SYSROOT_VOL}:/freebsd-sysroot",
+        ])
+
+    print(f"==> Building freebsd-x86_64 in Docker ({FREEBSD_BUILDER_IMAGE}, FreeBSD {FREEBSD_RELEASE})...")
+    subprocess.run(
+        [docker, "run", "--rm", *vol_args, "-w", "/src", FREEBSD_BUILDER_IMAGE, "bash", "-c", inner],
+        check=True,
+    )
+    dst = DIST_DIR / out_name
+    if not dst.is_file():
+        raise RuntimeError(f"Docker FreeBSD build did not produce {dst}")
+    return dst
+
+
+def package_freebsd_tarball(binary: Path) -> Path:
+    archive = DIST_DIR / "suzu-freebsd-x86_64.tar.gz"
+    root = "suzu-freebsd-x86_64"
+    with tarfile.open(archive, "w:gz") as tf:
+        add_tar_bytes(tf, f"{root}/suzu", binary.read_bytes(), 0o755)
+        for doc in ("README.md", "LICENSE"):
+            src = REPO_ROOT / doc
+            if src.is_file():
+                add_tar_bytes(tf, f"{root}/{doc}", src.read_bytes(), 0o644)
+    return archive
+
+
 def add_tar_bytes(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) -> None:
     info = tarfile.TarInfo(name=arcname)
     info.size = len(data)
@@ -367,7 +476,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--target",
         action="append",
-        help="Target(s) to build: host (default), fleet, all, windows-x86_64, linux-x86_64, linux-i686, linux-aarch64",
+        help="Target(s) to build: host (default), fleet, all, windows-x86_64, linux-x86_64, linux-i686, linux-aarch64, freebsd-x86_64",
     )
     parser.add_argument(
         "--with-firmware",
@@ -428,6 +537,13 @@ def main(argv: list[str] | None = None) -> int:
             bin_path = build_windows_x86_64(keep_target=args.keep_target)
             zip_path = package_windows_zip(bin_path)
             artifacts.extend([bin_path, zip_path])
+        elif target == "freebsd-x86_64":
+            if args.native and local_host == "freebsd-x86_64":
+                bin_path = build_linux_native(target, keep_target=args.keep_target)
+            else:
+                bin_path = build_freebsd_docker(keep_docker_cache=not args.no_docker_cache)
+            tar_path = package_freebsd_tarball(bin_path)
+            artifacts.extend([bin_path, tar_path])
         elif args.native and target == local_host and platform.system().lower() == "linux":
             bin_path = build_linux_native(target, keep_target=args.keep_target)
             tar_path = package_linux_tarball(target, bin_path)
