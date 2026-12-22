@@ -73,7 +73,15 @@ pub fn slip_decode(buf: &[u8]) -> Slip {
     let mut i = start + 1;
     while i < buf.len() {
         match buf[i] {
-            0xC0 => return Slip::Frame(payload, i + 1),
+            0xC0 => {
+                if payload.is_empty() {
+                    // Consecutive 0xC0 delimiters (e.g. a trailing 0xC0 from a partial
+                    // prior frame followed by the opening 0xC0 of the next reply):
+                    // drop only up to the second 0xC0 so the real frame keeps its header.
+                    return Slip::Garbage(i);
+                }
+                return Slip::Frame(payload, i + 1);
+            }
             0xDB => match buf.get(i + 1) {
                 Some(0xDC) => {
                     payload.push(0xC0);
@@ -403,9 +411,22 @@ impl<S: Read + Write> SlipSession<S> {
     }
 
     /// Read one 32-bit memory/register word from the ROM (`READ_REG`).
+    /// Retries once on silence because idempotent register reads right after `SYNC`
+    /// can lose a single packet on USB-UART bridges with slow FIFO flushes (e.g. FreeBSD `uchcom`).
     pub fn read_reg(&mut self, addr: u32) -> Result<u32> {
-        let resp = self.command(READ_REG, &addr.to_le_bytes(), 0, self.timeouts.command_ms)?;
-        Ok(resp.val)
+        let payload = addr.to_le_bytes();
+        let mut last_err = None;
+        for attempt in 0..2 {
+            match self.command(READ_REG, &payload, 0, self.timeouts.command_ms) {
+                Ok(resp) => return Ok(resp.val),
+                Err(err) if attempt == 0 => {
+                    self.pending.clear();
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap())
     }
 
     /// Read `CHIP_DETECT_MAGIC_REG` and family-specific factory MAC registers when applicable.
@@ -1103,6 +1124,20 @@ mod tests {
         let mut session2 = SlipSession::with_timeouts(io2, fast_timeouts());
         assert_eq!(
             session2.read_reg(CHIP_DETECT_MAGIC_REG).unwrap(),
+            CHIP_MAGIC_ESP8266
+        );
+
+        // Case 3: stray trailing 0xC0 from a partial prior SYNC reply immediately precedes
+        // the opening 0xC0 of the READ_REG reply (`... 0xC0 0xC0 <payload> 0xC0`).
+        let mut back_to_back = vec![0x55, 0x00, 0xC0];
+        back_to_back.extend_from_slice(&slip_reply);
+        let io3 = ChunkedGarbageRom {
+            chunks: vec![back_to_back],
+            idx: 0,
+        };
+        let mut session3 = SlipSession::with_timeouts(io3, fast_timeouts());
+        assert_eq!(
+            session3.read_reg(CHIP_DETECT_MAGIC_REG).unwrap(),
             CHIP_MAGIC_ESP8266
         );
     }
