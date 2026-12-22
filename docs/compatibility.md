@@ -1,8 +1,8 @@
 # Compatibility and upgrades
 
-This guide describes Suzu **0.4.2** and the compatibility goals for 1.0. Check the installed version with `suzu --version`. See the [roadmap](../ROADMAP.md) for outstanding work.
+This guide describes Suzu **0.5.0** and the compatibility goals for 1.0. Check the installed version with `suzu --version`. See the [roadmap](../ROADMAP.md) for outstanding work.
 
-## Upgrading from 0.3.x
+## Upgrading from 0.3.x / 0.4.x
 
 Suzu reads existing `suzu.toml` files. Missing top-level fields use defaults, and explicit warning thresholds remain in effect. Before upgrading, check the [configuration path](configuration.md#find-the-active-file) used by your service.
 
@@ -12,6 +12,8 @@ Suzu reads existing `suzu.toml` files. Missing top-level fields use defaults, an
 | Thresholds | Readings now highlight immediately. CPU, RAM, disk, and GPU default to 90%, clearing at 85% or below. Legacy `hold_secs` and `cooldown_secs` still parse but are inactive. Use explicit `warn` or `ok` events if you need messages in the log. |
 | Brightness | The dashboard and HTTP `brightness` use percentages. Stored `cfg.brightness` and HTTP `brightness_raw` use 0–255. An existing raw value of 100 means about 39%. Reapply the desired percentage in the dashboard if needed. |
 | Activity expiry | `progress` commands expire after 30 seconds by default. If you maintain a custom `[ttl_secs]` table, add `"progress." = 30` so raw `set progress.*` entries also expire promptly. |
+| Status badges | `badge` commands expire after 600 seconds by default (`"badge." = 600`). Include `"badge."` if you override `[ttl_secs]`. Active badges project onto a single `badge.active` wire key. |
+| Windows service | On Windows, `suzu install --service` installs a native Windows Service (`Suzu`, config at `C:\ProgramData\Suzu\suzu.toml`) that starts at boot without a console window. |
 | Firmware | A confirmed board can update automatically from a newer local image. To inspect the installation first, set `auto_update = false` or start with `suzu serve --no-auto-update`. |
 
 ## Command exit status
@@ -32,7 +34,7 @@ For a program that relies on a wider exit range, run it directly and report prog
 ## Local interfaces
 
 - **HTTP v1 and SSE.** Clients should tolerate added fields and absent optional data. Use `POST /api/v1/devices/{id}/id` for identification. The previous `/identify` suffix remains an alias. Check both `applied` and `saved` when updating a device.
-- **Serial v1.** An older `hi` without optional capabilities uses manifest defaults. The host sends `progress.*` and `sys.hot` as ordinary keys. Older firmware can ignore them. Official board firmwares render structured `progress.*` activity directly in their header/ribbon (ESP8266 OLED `0.1.4+`, ESP32 T-Display `0.1.6+`) or bottom LED row (RP2040 Matrix `0.1.1+`) without shrinking telemetry.
+- **Serial v1.** An older `hi` without optional capabilities uses manifest defaults. The host sends `progress.*`, `badge.active`, and `sys.hot` as ordinary keys. Older firmware can ignore them. Official board firmwares render structured `progress.*` activity and curated status badges natively (ESP8266 OLED `0.1.6+`, ESP32 T-Display `0.1.9+`, RP2040 Matrix `0.1.2+`) without shrinking telemetry.
 - **Reconnects.** A fresh connection gets a full snapshot. Displays clear readings on `bye` or after 30 seconds of silence. A powered board can retain the hostname until it loses power.
 - **Board packs.** The same folder works as a local overlay or a build input for supported transports. Check it with `suzu validate devices --firmware-src firmware` from a checkout. Source version checks require matching source files. Validation cannot verify physical wiring or the image's behavior on a board.
 

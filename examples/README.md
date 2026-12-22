@@ -12,7 +12,7 @@ Use a running `suzu serve` and open `suzu pulse` or [the dashboard](http://127.0
 | Build and tests | `sh examples/build-test.sh --sample` | `pwsh -File examples/build-test.ps1 -Sample` |
 | Agent approval | `sh examples/agent-hook.sh --sample` | `pwsh -File examples/agent-hook.ps1 -Sample` |
 
-The default destination is `http://127.0.0.1:7899/api/v1/cmd`. The PowerShell scripts accept `-SuzuUrl`. The shell scripts prefer `suzu -` on `PATH` and use `curl` with `SUZU_URL` as a fallback. The separate `suzu demo` instance uses a temporary port.
+The default destination is `http://127.0.0.1:7899/api/v1/cmd`. The PowerShell scripts accept `-SuzuUrl`. The shell scripts prefer `suzu -` on `PATH` and use `curl` with `SUZU_URL` as a fallback.
 
 ## Adapt a recipe
 
@@ -43,12 +43,30 @@ sh examples/agent-hook.sh done "Ready for review"
 
 Send a fresh update within 30 seconds for long steps, including waits. Use a distinct ID for each concurrent task. `wait` takes priority over running work. `done` and `fail` end the activity with a timed event. `clear` removes it silently. Use short, single-line labels without sensitive arguments or prompts.
 
+## Show status badges
+
+Use `suzu badge` from a cron job, systemd timer, VPN hook, or maintenance script to surface an ongoing condition on every attached display:
+
+```sh
+# Example: keep a padlock visible while a VPN tunnel is up (renew every 5 min)
+suzu badge lock --ttl 600
+
+# Combine an event with a lasting badge when something needs attention
+suzu error vpn "Tunnel disconnected"
+suzu badge alert
+
+# Clear the alert and restore the padlock when connectivity returns
+suzu badge alert off
+suzu badge lock
+suzu ok vpn "Tunnel restored"
+```
+
 ## Send a batch
 
 Use `suzu -` to read raw commands from stdin. Omit the `suzu` prefix and shell quoting inside each line.
 
 ```sh
-printf '%s\n' 'set build.tests 38' 'progress build 90% Linking' | suzu -
+printf '%s\n' 'badge sync --ttl 120' 'set build.tests 38' 'progress build 90% Linking' | suzu -
 ```
 
 The same lines work in the [HTTP and MCP interfaces](../docs/protocol.md#5-producer-commands). A failed line does not undo successful commands.

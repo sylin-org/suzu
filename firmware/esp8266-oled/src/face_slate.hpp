@@ -24,24 +24,42 @@ public:
             return 0;
         }
         const suzu::State st = core.state();
+        const suzu::BadgeList badges =
+            (st == suzu::State::Monitor && !core.overlay().active)
+                ? suzu::read_badges(core)
+                : suzu::BadgeList{};
+        const int16_t text_view_px = spine_text_view_px(badges.count);
+
+        uint32_t fastest = 0;
+        auto want = [&](uint32_t ms) {
+            if (ms > 0u && (fastest == 0u || ms < fastest)) {
+                fastest = ms;
+            }
+        };
+
         if ((st == suzu::State::Monitor || st == suzu::State::NamedIdle) &&
             core.has_host_name() &&
             static_cast<int32_t>(sanitized_len(core.host_name())) * profont12::CHAR_W >
-                SPINE_VIEW_PX) {
-            return marquee_.holding ? MARQUEE_HOLD_POLL_MS : MARQUEE_STEP_MS;
+                text_view_px) {
+            want(marquee_.holding ? MARQUEE_HOLD_POLL_MS : MARQUEE_STEP_MS);
+        }
+        if (badges.count > BADGE_MAX_VIS) {
+            const uint32_t cycle = BADGE_HOLD_MS + BADGE_PITCH * BADGE_STEP_MS;
+            const uint32_t phase = badge_phase_ms_ % cycle;
+            want(phase < BADGE_HOLD_MS ? BADGE_HOLD_POLL_MS : BADGE_STEP_MS);
         }
         if (st == suzu::State::Monitor && !core.overlay().active) {
             const suzu::ProgressView prog = suzu::read_progress(core);
             if (prog.active) {
-                if (!prog.has_pct) {
-                    return 60;
-                }
-                return 125;
+                want(!prog.has_pct ? 60u : 125u);
             }
             const char* hot = core.get("sys.hot");
             if (hot != nullptr && hot[0] != '\0') {
-                return 125;
+                want(125u);
             }
+        }
+        if (fastest > 0u) {
+            return fastest;
         }
         if (st == suzu::State::UnnamedIdle || st == suzu::State::NamedIdle) {
             return 2000;
@@ -97,8 +115,35 @@ private:
     static constexpr uint32_t MARQUEE_STEP_MS = 55;
     static constexpr uint32_t MARQUEE_HOLD_MS = 5000;
     static constexpr uint32_t MARQUEE_HOLD_POLL_MS = 100;
+    static constexpr int16_t BADGE_W = 9;
+    static constexpr int16_t BADGE_H = 8;
+    static constexpr int16_t BADGE_GAP = 2;
+    static constexpr int16_t BADGE_PITCH = BADGE_W + BADGE_GAP; // 11 px
+    static constexpr uint8_t BADGE_MAX_VIS = 3;
+    static constexpr uint32_t BADGE_HOLD_MS = 3000;
+    static constexpr uint32_t BADGE_STEP_MS = 55;
+    static constexpr uint32_t BADGE_HOLD_POLL_MS = 100;
     static constexpr int16_t CANVAS_W = 48;
     static constexpr size_t MAX_SYS_ROWS = 4;
+
+    static int16_t badge_region_start(uint8_t badge_count) {
+        if (badge_count == 0u) {
+            return 128;
+        }
+        const uint8_t vis = badge_count > BADGE_MAX_VIS ? BADGE_MAX_VIS : badge_count;
+        const int16_t win_w = static_cast<int16_t>(vis * BADGE_W + (vis - 1u) * BADGE_GAP);
+        // Layout: [text 0..div_v) | 1px divider at div_v | 2px gap | badges | 2px right pad
+        return static_cast<int16_t>(128 - 2 - win_w - 3);
+    }
+
+    static int16_t spine_text_view_px(uint8_t badge_count) {
+        if (badge_count == 0u) {
+            return SPINE_VIEW_PX;
+        }
+        const int16_t div_v = badge_region_start(badge_count);
+        const int16_t view = static_cast<int16_t>(div_v - 4);
+        return view > 16 ? view : 16;
+    }
 
     struct MarqueeState {
         char last_name[suzu::MAX_VAL + 1] = {};
@@ -108,6 +153,7 @@ private:
         uint32_t phase_ms = 0;
     };
     mutable MarqueeState marquee_{};
+    mutable uint32_t badge_phase_ms_ = 0;
 
     struct Layout {
         bool invert;
@@ -365,10 +411,11 @@ private:
 
     int32_t update_marquee(const char* name,
                            size_t len,
+                           int16_t view_px,
                            uint32_t now_ms,
                            bool quiet) const {
         const int32_t total_px = static_cast<int32_t>(len) * profont12::CHAR_W;
-        const int32_t max_px = total_px - SPINE_VIEW_PX;
+        const int32_t max_px = total_px - view_px;
         if (max_px <= 0 || quiet) {
             if (std::strcmp(marquee_.last_name, name) != 0) {
                 std::strncpy(marquee_.last_name, name, sizeof(marquee_.last_name) - 1);
@@ -442,6 +489,73 @@ private:
         rect_color(d, lay, lay.band_x(), y, 16, span, SSD1306_INVERSE);
     }
 
+    void draw_spine_badges(Adafruit_SSD1306& d,
+                           const Layout& lay,
+                           const suzu::BadgeList& badges,
+                           uint32_t now_ms,
+                           bool quiet) const {
+        if (badges.count == 0u) {
+            return;
+        }
+        const int16_t bx = lay.band_x();
+        const uint8_t vis = badges.count > BADGE_MAX_VIS ? BADGE_MAX_VIS : badges.count;
+        const int16_t win_w = static_cast<int16_t>(vis * BADGE_W + (vis - 1u) * BADGE_GAP);
+        const int16_t win_v0 = static_cast<int16_t>(128 - 2 - win_w);
+        const int16_t win_v1 = 126;
+        const int16_t div_v = static_cast<int16_t>(win_v0 - 3);
+
+        // Crisp 1 px vertical divider matched to ProFont 12's exact 8 px cap-height (rows 2..9).
+        for (int16_t r = 2; r <= 9; ++r) {
+            if (lay.text_flip) {
+                px(d, lay, bx + 1 + r, 127 - div_v);
+            } else {
+                px(d, lay, bx + 14 - r, div_v);
+            }
+        }
+
+        uint8_t base_slot = 0u;
+        int16_t slide_px = 0;
+        const bool scrolling = (badges.count > BADGE_MAX_VIS) && !quiet;
+        if (scrolling) {
+            badge_phase_ms_ = now_ms;
+            const uint32_t cycle = BADGE_HOLD_MS + BADGE_PITCH * BADGE_STEP_MS;
+            const uint32_t step_idx = now_ms / cycle;
+            const uint32_t rem = now_ms % cycle;
+            base_slot = static_cast<uint8_t>(step_idx % badges.count);
+            if (rem >= BADGE_HOLD_MS) {
+                slide_px = static_cast<int16_t>((rem - BADGE_HOLD_MS) / BADGE_STEP_MS);
+                if (slide_px >= BADGE_PITCH) {
+                    slide_px = BADGE_PITCH - 1;
+                }
+            }
+        }
+
+        const uint8_t draw_count = scrolling ? static_cast<uint8_t>(vis + 1u) : vis;
+        for (uint8_t i = 0; i < draw_count; ++i) {
+            const suzu::BadgeId bid =
+                badges.ids[static_cast<uint8_t>((base_slot + i) % badges.count)];
+            const int16_t icon_v0 = static_cast<int16_t>(win_v0 + i * BADGE_PITCH - slide_px);
+            for (int16_t gy = 0; gy < BADGE_H; ++gy) {
+                for (int16_t gx = 0; gx < BADGE_W; ++gx) {
+                    if (!suzu::badge_9x8_px(bid, gx, gy)) {
+                        continue;
+                    }
+                    const int16_t v = static_cast<int16_t>(icon_v0 + gx);
+                    if (v < win_v0 || v >= win_v1) {
+                        continue;
+                    }
+                    // Align strictly to ProFont 12 cap-height (rows 2..9).
+                    const int16_t row = static_cast<int16_t>(2 + gy);
+                    if (lay.text_flip) {
+                        px(d, lay, bx + 1 + row, 127 - v);
+                    } else {
+                        px(d, lay, bx + 14 - row, v);
+                    }
+                }
+            }
+        }
+    }
+
     void draw_spine(Adafruit_SSD1306& d,
                     const Layout& lay,
                     const suzu::Core& core,
@@ -452,12 +566,23 @@ private:
             (core.state() == suzu::State::Monitor && !core.overlay().active)
                 ? suzu::read_progress(core)
                 : suzu::ProgressView{};
+        const suzu::BadgeList badges =
+            (core.state() == suzu::State::Monitor && !core.overlay().active)
+                ? suzu::read_badges(core)
+                : suzu::BadgeList{};
 
-        if (!core.has_host_name() && !prog.active) {
+        if (!core.has_host_name() && !prog.active && badges.count == 0u) {
             // Subtle 2x2 dot when idle without host name
             rect(d, lay, bx + 7, 3, 2, 2);
             return;
         }
+
+        const int16_t text_span = badge_region_start(badges.count);
+        const int16_t v_min = (badges.count > 0u) ? 2 : SPINE_PAD;
+        const int16_t v_max = (badges.count > 0u)
+                                  ? static_cast<int16_t>(text_span - 3)
+                                  : static_cast<int16_t>(SPINE_PAD + SPINE_VIEW_PX - 1);
+        const int16_t view_px = static_cast<int16_t>(v_max - v_min + 1);
 
         // Toggle spine text every 3.5 s between host name and active progress label.
         char raw_text[suzu::MAX_VAL + 16] = {};
@@ -475,16 +600,14 @@ private:
             } else {
                 std::snprintf(raw_text, sizeof(raw_text), "%s", prog.label);
             }
-        } else {
+        } else if (core.has_host_name()) {
             std::snprintf(raw_text, sizeof(raw_text), "%s", core.host_name());
         }
 
         char buf[suzu::MAX_VAL + 16];
         const size_t len = sanitize_spine(raw_text, buf, sizeof(buf));
-        if (len > 0) {
-            const int32_t offset_px = update_marquee(buf, len, now_ms, quiet);
-            const int16_t v_min = SPINE_PAD;
-            const int16_t v_max = SPINE_PAD + SPINE_VIEW_PX - 1;
+        if (len > 0 && view_px > 0) {
+            const int32_t offset_px = update_marquee(buf, len, view_px, now_ms, quiet);
 
             for (size_t i = 0; i < len; ++i) {
                 const int32_t glyph_v =
@@ -524,34 +647,39 @@ private:
             }
         }
 
-        // Overlay the yellow ribbon itself as an XOR progress bar (zero metric area lost).
-        if (prog.active) {
+        // Overlay the text portion of the yellow ribbon as an XOR progress bar,
+        // keeping the trailing badge window visually calm and stable.
+        if (prog.active && text_span > 4) {
             if (prog.has_pct) {
-                int16_t fill = static_cast<int16_t>((static_cast<int32_t>(prog.pct) * 128) / 100);
+                int16_t fill =
+                    static_cast<int16_t>((static_cast<int32_t>(prog.pct) * text_span) / 100);
                 if (prog.pct > 0 && fill < 4) {
                     fill = 4;
                 }
                 xor_spine_span(d, lay, 0, fill);
             } else if (prog.waiting) {
                 if (quiet) {
-                    xor_spine_span(d, lay, 0, 12);
+                    xor_spine_span(d, lay, 0, text_span < 12 ? text_span : 12);
                 } else if ((now_ms % 1200u) < 650u) {
-                    xor_spine_span(d, lay, 0, 128);
+                    xor_spine_span(d, lay, 0, text_span);
                 }
             } else {
-                // Indeterminate running: smooth 28 px ping-pong XOR pill along the spine.
-                constexpr int16_t PILL_W = 28;
-                constexpr int16_t SPAN = 128 - PILL_W;
+                // Indeterminate running: smooth XOR pill along the text portion of the spine.
+                const int16_t pill_w = (text_span >= 48) ? 24 : static_cast<int16_t>(text_span / 3);
+                const int16_t span = static_cast<int16_t>(text_span - pill_w);
                 int16_t pos = 0;
-                if (!quiet) {
-                    const uint32_t step = (now_ms / 18u) % static_cast<uint32_t>(SPAN * 2);
-                    pos = (step <= static_cast<uint32_t>(SPAN))
+                if (!quiet && span > 0) {
+                    const uint32_t step = (now_ms / 18u) % static_cast<uint32_t>(span * 2);
+                    pos = (step <= static_cast<uint32_t>(span))
                               ? static_cast<int16_t>(step)
-                              : static_cast<int16_t>(SPAN * 2 - step);
+                              : static_cast<int16_t>(span * 2 - step);
                 }
-                xor_spine_span(d, lay, pos, static_cast<int16_t>(pos + PILL_W));
+                xor_spine_span(d, lay, pos, static_cast<int16_t>(pos + pill_w));
             }
         }
+
+        // Draw trailing pixel-perfect 9x8 badge window + 1px divider aligned to ProFont 12.
+        draw_spine_badges(d, lay, badges, now_ms, quiet);
     }
 
     // --- Idle constellation ---

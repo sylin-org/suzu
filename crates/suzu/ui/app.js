@@ -277,6 +277,71 @@
     });
   }
 
+  const BADGE_CATALOG = [
+    {
+      name: "lock",
+      color: "#38d4e8",
+      svg: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M8 1a3.5 3.5 0 0 0-3.5 3.5V7A1.5 1.5 0 0 0 3 8.5v5A1.5 1.5 0 0 0 4.5 15h7a1.5 1.5 0 0 0 1.5-1.5v-5A1.5 1.5 0 0 0 11.5 7V4.5A3.5 3.5 0 0 0 8 1Zm2 6V4.5a2 2 0 1 0-4 0V7h4Z" clip-rule="evenodd"/></svg>`,
+    },
+    {
+      name: "alert",
+      color: "#ffa830",
+      svg: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M6.701 2.25c.577-1 2.02-1 2.598 0l5.196 9a1.5 1.5 0 0 1-1.299 2.25H2.804a1.5 1.5 0 0 1-1.3-2.25l5.197-9ZM8 4a.75.75 0 0 1 .75.75v3a.75.75 0 1 1-1.5 0v-3A.75.75 0 0 1 8 4Zm0 8a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z" clip-rule="evenodd"/></svg>`,
+    },
+    {
+      name: "bell",
+      color: "#f8d458",
+      svg: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M12 5a4 4 0 0 0-8 0v2.379a1.5 1.5 0 0 1-.44 1.06L2.294 9.707a1 1 0 0 0-.293.707V11a1 1 0 0 0 1 1h2a3 3 0 1 0 6 0h2a1 1 0 0 0 1-1v-.586a1 1 0 0 0-.293-.707L12.44 8.44A1.5 1.5 0 0 1 12 7.38V5Zm-5.5 7a1.5 1.5 0 0 0 3 0h-3Z" clip-rule="evenodd"/></svg>`,
+    },
+    {
+      name: "sync",
+      color: "#58a8ff",
+      svg: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M13.836 2.477a.75.75 0 0 1 .75.75v3.182a.75.75 0 0 1-.75.75h-3.182a.75.75 0 0 1 0-1.5h1.37l-.84-.841a4.5 4.5 0 0 0-7.08.932.75.75 0 0 1-1.3-.75 6 6 0 0 1 9.44-1.242l.842.84V3.227a.75.75 0 0 1 .75-.75Zm-.911 7.5A.75.75 0 0 1 13.199 11a6 6 0 0 1-9.44 1.241l-.84-.84v1.371a.75.75 0 0 1-1.5 0V9.591a.75.75 0 0 1 .75-.75H5.35a.75.75 0 0 1 0 1.5H3.98l.841.841a4.5 4.5 0 0 0 7.08-.932.75.75 0 0 1 1.025-.273Z" clip-rule="evenodd"/></svg>`,
+    },
+    {
+      name: "eye",
+      color: "#b888ff",
+      svg: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"/><path fill-rule="evenodd" d="M1.38 8.28a.87.87 0 0 1 0-.566 7.003 7.003 0 0 1 13.238.006.87.87 0 0 1 0 .566A7.003 7.003 0 0 1 1.379 8.28ZM11 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" clip-rule="evenodd"/></svg>`,
+    },
+    {
+      name: "bolt",
+      color: "#ffe048",
+      svg: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M9.58 1.077a.75.75 0 0 1 .405.82L9.165 6h4.085a.75.75 0 0 1 .567 1.241l-6.5 7.5a.75.75 0 0 1-1.302-.638L6.835 10H2.75a.75.75 0 0 1-.567-1.241l6.5-7.5a.75.75 0 0 1 .897-.182Z" clip-rule="evenodd"/></svg>`,
+    },
+    {
+      name: "heart",
+      color: "#ff5878",
+      svg: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M2 6.342a3.375 3.375 0 0 1 6-2.088 3.375 3.375 0 0 1 5.997 2.26c-.063 2.134-1.618 3.76-2.955 4.784a14.437 14.437 0 0 1-2.676 1.61c-.02.01-.038.017-.05.022l-.014.006-.004.002h-.002a.75.75 0 0 1-.592.001h-.002l-.004-.003-.015-.006a5.528 5.528 0 0 1-.232-.107 14.395 14.395 0 0 1-2.535-1.557C3.564 10.22 1.999 8.558 1.999 6.38L2 6.342Z"/></svg>`,
+    },
+    {
+      name: "wrench",
+      color: "#b8c8d8",
+      svg: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M11.5 8a3.5 3.5 0 0 0 3.362-4.476c-.094-.325-.497-.39-.736-.15L12.099 5.4a.48.48 0 0 1-.653.033 8.554 8.554 0 0 1-.879-.879.48.48 0 0 1 .033-.653l2.027-2.028c.24-.239.175-.642-.15-.736a3.502 3.502 0 0 0-4.476 3.427c.018.99-.133 2.093-.914 2.7l-5.31 4.13a2.015 2.015 0 1 0 2.828 2.827l4.13-5.309c.607-.78 1.71-.932 2.7-.914L11.5 8ZM3 13.75a.75.75 0 1 0 0-1.5.75.75 0 0 0 0 1.5Z" clip-rule="evenodd"/></svg>`,
+    },
+  ];
+  const BADGE_BY_NAME = new Map(BADGE_CATALOG.map((b) => [b.name, b]));
+
+  function activeBadges(snap) {
+    if (!snap) return [];
+    if (Array.isArray(snap.badges) && snap.badges.length) {
+      return snap.badges
+        .filter((b) => BADGE_BY_NAME.has(b.name))
+        .map((b) => ({ name: b.name, remaining_ms: b.remaining_ms || 0 }));
+    }
+    const raw = snap.metrics?.["badge.active"];
+    if (!raw) return [];
+    return String(raw)
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter((n) => BADGE_BY_NAME.has(n))
+      .map((name) => ({ name, remaining_ms: 0 }));
+  }
+
+  function formatBadgeRemaining(ms) {
+    const secs = Math.max(1, Math.ceil((ms || 0) / 1000));
+    return secs >= 60 ? `${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, "0")}s` : `${secs}s`;
+  }
+
   function hotMetricsSet(snap) {
     const raw = snap?.metrics?.["sys.hot"];
     const out = new Set();
@@ -305,11 +370,36 @@
     };
   }
 
+  function renderVirtualBadgesHtml(badges, isSlate) {
+    if (!badges.length) return "";
+    const maxVis = isSlate ? 3 : 4;
+    const step = badges.length > maxVis ? Math.floor(Date.now() / 3200) % badges.length : 0;
+    const visCount = Math.min(badges.length, maxVis);
+    const icons = [];
+    for (let i = 0; i < visCount; i++) {
+      const b = badges[(step + i) % badges.length];
+      const def = BADGE_BY_NAME.get(b.name);
+      if (!def) continue;
+      const col = isSlate ? "#fbbf24" : def.color;
+      icons.push(`<span class="vbar-icon" title="${esc(b.name)}" style="color:${col}">${def.svg}</span>`);
+    }
+    return `<span class="vbar-badges" aria-label="Active badges">${icons.join("")}</span>`;
+  }
+
   function renderVirtualHeader(vbar, snap, prog) {
     vbar.className = "vscreen-bar";
     vbar.style.removeProperty("--prog-pct");
+    const badges = snap.overlay ? [] : activeBadges(snap);
+    const isSlate = state.previewFace === "slate";
+    const badgesHtml = renderVirtualBadgesHtml(badges, isSlate);
+
     if (!prog || snap.overlay) {
-      vbar.textContent = (snap.host_name || "SUZU") + (snap.quiet ? "  · QUIET" : "");
+      const host = (snap.host_name || "SUZU") + (snap.quiet ? "  · QUIET" : "");
+      if (badgesHtml) {
+        vbar.innerHTML = `<span class="vbar-main"><span class="vbar-label">${esc(host)}</span></span>${badgesHtml}`;
+      } else {
+        vbar.textContent = host;
+      }
       return;
     }
 
@@ -321,7 +411,7 @@
     const showProgText = (Math.floor(Date.now() / 3500) % 2) === 1;
     const rightBadge = pct !== null ? `${pct}%` : (waiting ? "WAIT" : (snap.quiet ? "QUIET" : ""));
     const leftText = showProgText
-      ? (waiting && state.previewFace === "slate" ? `WAIT ${prog.label}` : prog.label)
+      ? (waiting && isSlate ? `WAIT ${prog.label}` : prog.label)
       : host;
     const slateText = showProgText && pct !== null ? `${leftText} ${pct}%` : leftText;
 
@@ -333,19 +423,23 @@
       vbar.classList.add("is-indet");
     }
 
-    if (state.previewFace === "slate") {
-      vbar.innerHTML = `<span class="vbar-fill" aria-hidden="true"></span><span class="vbar-text">${esc(slateText)}</span>`;
+    if (isSlate) {
+      vbar.innerHTML = `<span class="vbar-main"><span class="vbar-fill" aria-hidden="true"></span><span class="vbar-text">${esc(slateText)}</span></span>${badgesHtml}`;
     } else {
-      vbar.innerHTML = `<span class="vbar-fill" aria-hidden="true"></span><span class="vbar-label">${esc(leftText)}</span>${rightBadge ? `<span class="vbar-badge">${esc(rightBadge)}</span>` : ""}`;
+      vbar.innerHTML = `<span class="vbar-fill" aria-hidden="true"></span><span class="vbar-label">${esc(leftText)}</span>${badgesHtml}${rightBadge ? `<span class="vbar-badge">${esc(rightBadge)}</span>` : ""}`;
     }
   }
 
-  // Toggle virtual header between hostname and progress label every 3.5 s while progress is active.
+  // Advance virtual header alternation (hostname/progress) and badge carousel cleanly.
   setInterval(() => {
-    if (state.connected && state.snapshot && !state.snapshot.overlay && activeProgress(state.snapshot)) {
-      renderVirtualHeader($("v-bar"), state.snapshot, activeProgress(state.snapshot));
+    if (state.connected && state.snapshot && !state.snapshot.overlay) {
+      const prog = activeProgress(state.snapshot);
+      const badges = activeBadges(state.snapshot);
+      if (prog || badges.length > 3) {
+        renderVirtualHeader($("v-bar"), state.snapshot, prog);
+      }
     }
-  }, 1750);
+  }, 1600);
 
   function renderVirtualScreen() {
     const vscreen = $("vscreen");
@@ -430,6 +524,7 @@
       $("hero-stat").textContent = "—";
       $("hero-outcome").textContent = "OFFLINE";
       $("overlay-strip").hidden = true;
+      $("badge-strip").hidden = true;
       $("metrics-grid").innerHTML = "";
       $("hero-meta").innerHTML = "";
       renderVirtualScreen();
@@ -476,9 +571,43 @@
       $("overlay-strip").hidden = true;
     }
 
+    const badges = activeBadges(snap);
+    const activeBadgeSet = new Set(badges.map((b) => b.name));
+    const badgeStrip = $("badge-strip");
+    if (badges.length) {
+      badgeStrip.hidden = false;
+      badgeStrip.innerHTML = badges.map((b) => {
+        const def = BADGE_BY_NAME.get(b.name);
+        const rem = b.remaining_ms > 0 ? ` <span class="badge-ttl">${esc(formatBadgeRemaining(b.remaining_ms))}</span>` : "";
+        return `<button class="badge-chip" type="button" data-badge-off="${esc(b.name)}" title="Click to remove ${esc(b.name)}" style="--bcol:${def.color}">${def.svg}<span>${esc(b.name)}</span>${rem}</button>`;
+      }).join("");
+      badgeStrip.querySelectorAll("[data-badge-off]").forEach((btn) => {
+        btn.addEventListener("click", () => sendCmd(`badge ${btn.dataset.badgeOff} off`));
+      });
+    } else {
+      badgeStrip.hidden = true;
+      badgeStrip.innerHTML = "";
+    }
+
+    const picker = $("badge-picker");
+    if (picker) {
+      picker.innerHTML = `<span class="badge-picker-label">Badges</span>` + BADGE_CATALOG.map((b) => {
+        const on = activeBadgeSet.has(b.name);
+        return `<button class="badge-toggle${on ? " is-on" : ""}" type="button" data-badge-toggle="${esc(b.name)}" style="--bcol:${b.color}" aria-pressed="${on}">${b.svg}<span>${esc(b.name)}</span></button>`;
+      }).join("") + (badges.length ? `<button class="badge-clear" type="button" id="badge-clear-btn">Clear</button>` : "");
+      picker.querySelectorAll("[data-badge-toggle]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const name = btn.dataset.badgeToggle;
+          sendCmd(activeBadgeSet.has(name) ? `badge ${name} off` : `badge ${name}`);
+        });
+      });
+      const clearBtn = $("badge-clear-btn");
+      if (clearBtn) clearBtn.addEventListener("click", () => sendCmd("badge clear"));
+    }
+
     const hotSet = hotMetricsSet(snap);
     const entries = Object.entries(snap.metrics || {})
-      .filter(([k]) => !k.startsWith("cfg.") && k !== "host.name" && k !== "sys.hot" && !k.startsWith("@") && !(prog && k.startsWith("progress.")));
+      .filter(([k]) => !k.startsWith("cfg.") && k !== "host.name" && k !== "sys.hot" && !k.startsWith("badge.") && !k.startsWith("@") && !(prog && k.startsWith("progress.")));
 
     if (!entries.length) {
       $("metrics-grid").innerHTML = `<div class="empty">Waiting for host metrics…</div>`;

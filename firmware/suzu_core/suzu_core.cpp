@@ -729,4 +729,8 @@ ProgressView read_progress(const Core& core) {
     return out;
 }
 
+BadgeList read_badges(const Core& core) {
+    return parse_badge_csv(core.get("badge.active"));
+}
+
 } // namespace suzu

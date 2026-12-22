@@ -61,6 +61,10 @@ public:
             if (prog.active) {
                 render_progress_row(prog, now_ms, quiet, rot, out);
             }
+            const BadgeList badges = read_badges(core);
+            if (badges.count > 0u) {
+                render_badge_corners(badges, now_ms, quiet, rot, out);
+            }
         }
     }
 
@@ -414,6 +418,77 @@ private:
                 out.add_xy(x, ROW, COL_RUN, rot, gain);
             }
         }
+    }
+
+    static Rgb badge_rgb(BadgeId id) {
+        const uint32_t c = BADGE_RGB888[static_cast<uint8_t>(id)];
+        return Rgb{
+            static_cast<uint8_t>((c >> 16) & 0xFFu),
+            static_cast<uint8_t>((c >> 8) & 0xFFu),
+            static_cast<uint8_t>(c & 0xFFu),
+        };
+    }
+
+    static void render_badge_corners(const BadgeList& badges,
+                                     uint32_t now_ms,
+                                     bool quiet,
+                                     uint8_t rot,
+                                     Matrix5x5& out) {
+        if (badges.count == 0u) {
+            return;
+        }
+        auto scale = [](Rgb c, float g) {
+            return Rgb{
+                static_cast<uint8_t>(static_cast<float>(c.r) * g),
+                static_cast<uint8_t>(static_cast<float>(c.g) * g),
+                static_cast<uint8_t>(static_cast<float>(c.b) * g),
+            };
+        };
+        auto mix = [](Rgb a, Rgb b, float t) {
+            return Rgb{
+                lerp_u8(a.r, b.r, t),
+                lerp_u8(a.g, b.g, t),
+                lerp_u8(a.b, b.b, t),
+            };
+        };
+
+        float gain = 0.45f;
+        if (!quiet) {
+            const float phase = static_cast<float>(now_ms % 2600u) / 2600.0f;
+            const float wave = 0.5f - 0.5f * std::cos(phase * 6.2831853f);
+            gain = 0.45f + 0.50f * wave;
+        }
+
+        if (badges.count == 1u) {
+            out.set_xy(0, 0, scale(badge_rgb(badges.ids[0]), gain), rot);
+            return;
+        }
+        if (badges.count == 2u || quiet) {
+            out.set_xy(0, 0, scale(badge_rgb(badges.ids[0]), gain), rot);
+            out.set_xy(4, 0, scale(badge_rgb(badges.ids[1]), gain), rot);
+            return;
+        }
+
+        // 3+ badges: gently rotate pairs across the two upper corners every 3 s with 400 ms crossfade.
+        static constexpr uint32_t PERIOD_MS = 3000u;
+        static constexpr uint32_t FADE_MS = 400u;
+        const uint32_t step = now_ms / PERIOD_MS;
+        const uint32_t rem = now_ms % PERIOD_MS;
+        const uint8_t cur0 = static_cast<uint8_t>(step % badges.count);
+        const uint8_t cur1 = static_cast<uint8_t>((step + 1u) % badges.count);
+        const uint8_t nxt0 = static_cast<uint8_t>((step + 1u) % badges.count);
+        const uint8_t nxt1 = static_cast<uint8_t>((step + 2u) % badges.count);
+
+        Rgb col0 = badge_rgb(badges.ids[cur0]);
+        Rgb col1 = badge_rgb(badges.ids[cur1]);
+        if (rem >= PERIOD_MS - FADE_MS) {
+            const float t = static_cast<float>(rem - (PERIOD_MS - FADE_MS)) /
+                            static_cast<float>(FADE_MS);
+            col0 = mix(col0, badge_rgb(badges.ids[nxt0]), t);
+            col1 = mix(col1, badge_rgb(badges.ids[nxt1]), t);
+        }
+        out.set_xy(0, 0, scale(col0, gain), rot);
+        out.set_xy(4, 0, scale(col1, gain), rot);
     }
 
     static void render_identify(uint32_t now_ms, uint8_t rot, Matrix5x5& out) {

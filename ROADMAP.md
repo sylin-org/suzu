@@ -2,14 +2,15 @@
 
 Suzu makes the current state of a computer easy to understand at a glance. The [design principles](DESIGN.md) set the boundaries for every milestone.
 
-## Status in 0.4.0
+## Status in 0.5.0
 
 Several features landed earlier than planned. The numbered sections below preserve the original goals and completion criteria. They are planning milestones with no fixed dates. See the [current protocol](docs/protocol.md) and [upgrade notes](docs/compatibility.md) for shipped behavior.
 
 | Goal | Available now | Remaining work |
 | --- | --- | --- |
-| Trustworthy displays | Mount selection safeguards, exact origin checks, save errors, brightness conversion, and capacity limits | Exercise physical updates and recovery across supported boards. |
+| Trustworthy displays | Mount selection safeguards, exact origin checks, save errors, brightness conversion, capacity limits, and live bench verification across all 3 board families | Continue tracking multi-OS edge cases before 1.0. |
 | Work in progress | Expiring activities, command wrapper, Pulse, browser, and native header/ribbon progress on all 3 board families | Keep samples aligned with the command grammar. |
+| Status badges | Curated 8-badge TTL vocabulary (`badge` command, `badge.active` wire projection) with native cap-height-aligned icons across OLED, TFT, RP2040 Matrix, Pulse, and `/app/` | Keep the vocabulary deliberately small and semantic-free. |
 | Integration recipes | [Backup, build, and approval examples](examples/README.md) in shell and PowerShell | Keep samples aligned with the command grammar. |
 | Zero-hardware displays | `suzu pulse` (local or over SSH) and `/app/` browser dashboard with live virtual display previews | Separate synthetic demo mode adjourned — Pulse + `/app/` + `examples/` cover hardware-free usage without extra server code. |
 | Board contributions | [Offline validation](docs/bring-your-own-device.md), pinned board dependencies and firmware builds in CI | Verify new packs on their intended hardware. |

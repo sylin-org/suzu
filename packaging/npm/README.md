@@ -1,12 +1,6 @@
 # @sylin-org/suzu
 
-Suzu shows system health, work in progress, and timed alerts on a USB display, in a terminal, or in your browser. Try the terminal demo without a display or a running service.
-
-```sh
-npx @sylin-org/suzu demo
-```
-
-Press `q` or Esc to exit. Use `npx @sylin-org/suzu demo --web` for the browser demo.
+Suzu shows system health, work in progress, status badges, and timed alerts on a USB display, in a terminal, or in your browser.
 
 ## Install and monitor a host
 
@@ -21,8 +15,10 @@ suzu serve
 Skip `serve` if a Suzu service is already running. Open [the dashboard](http://127.0.0.1:7899/app/) or run `suzu pulse` in a second terminal. Try these commands one at a time.
 
 ```sh
+suzu badge lock
 suzu progress backup 42% "Copying photos"
 suzu progress backup done "Archive ready"
+suzu badge lock off
 suzu log
 ```
 

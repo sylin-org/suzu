@@ -224,29 +224,47 @@ uint32_t render_cadence_ms(const suzu::Core& c) {
     if (c.quiet()) {
         return 0u;
     }
+    uint32_t fastest = 0u;
+    auto want = [&](uint32_t ms) {
+        if (ms > 0u && (fastest == 0u || ms < fastest)) {
+            fastest = ms;
+        }
+    };
+
     const suzu::State st = c.state();
     if (st == suzu::State::UnnamedIdle || st == suzu::State::NamedIdle) {
-        return 60u;
+        want(60u);
     }
     if (!c.overlay().active && !has_monitor_metrics(c)) {
-        return 60u;
+        want(60u);
     }
     const suzu::ProgressView prog =
         (st == suzu::State::Monitor && !c.overlay().active)
             ? suzu::read_progress(c)
             : suzu::ProgressView{};
     if (prog.active) {
-        return (!prog.has_pct) ? 60u : 125u;
+        want(!prog.has_pct ? 60u : 125u);
     }
     const int16_t cur_w = canvas ? canvas->width() : suzu::tdisplay::SCREEN_W;
-    const size_t view_chars = suzu::tdisplay::ui::header_view_chars(cur_w, c.quiet());
-    if (c.has_host_name() && std::strlen(c.host_name()) > view_chars) {
-        return 60u;
+    const suzu::BadgeList badges =
+        (st == suzu::State::Monitor && !c.overlay().active)
+            ? suzu::read_badges(c)
+            : suzu::BadgeList{};
+    const bool has_pill = c.quiet() || (prog.active && (prog.has_pct || prog.waiting));
+    if (badges.count > suzu::tdisplay::ui::header_badge_max_vis(cur_w, has_pill)) {
+        want(suzu::tdisplay::ui::BADGE_STEP_MS);
+    }
+    const int16_t view_px =
+        suzu::tdisplay::ui::header_text_view_px(cur_w, has_pill, badges.count);
+    const char* host_txt = c.has_host_name() ? c.host_name() : chip_id;
+    if (suzu::tdisplay::ui::header_text_pixel_width(host_txt) > view_px ||
+        (prog.active && suzu::tdisplay::ui::header_text_pixel_width(prog.label) > view_px)) {
+        want(suzu::tdisplay::ui::BADGE_STEP_MS);
     }
     if (!c.overlay().active && suzu::tdisplay::ui::has_hot_metrics(c)) {
-        return 125u;
+        want(125u);
     }
-    return 0u;
+    return fastest;
 }
 
 void sync_buttons_and_config(uint32_t now) {
@@ -366,7 +384,7 @@ void loop() {
     }
 
     if (core.tick(now)) {
-        Serial.printf("hi %s esp32-tdisplay 0.1.6 faces=aurora,spark,focus\n", chip_id);
+        Serial.printf("hi %s esp32-tdisplay 0.1.9 faces=aurora,spark,focus\n", chip_id);
     }
 
     sample_history(now);

@@ -10,7 +10,9 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+#[cfg(not(windows))]
+use anyhow::bail;
+use anyhow::{Context, Result};
 
 /// udev rules granting non-root access to supported Suzu USB displays and
 /// telling ModemManager not to probe them. Never grants world-write (`0666`).
@@ -152,6 +154,7 @@ pub struct InstallOptions {
     pub uninstall: bool,
     pub user: Option<String>,
     pub no_service: bool,
+    pub service: bool,
     pub auto_start: bool,
 }
 
@@ -829,7 +832,10 @@ fn shell_join(args: &[String]) -> String {
 // ============================================================================
 
 #[cfg(windows)]
-fn windows_install_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
+const WIN_SERVICE_NAME: &str = crate::win_service::SERVICE_NAME;
+
+#[cfg(windows)]
+fn windows_user_install_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
     let local_app_data =
         std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA environment variable is not set")?;
     let app_data =
@@ -842,8 +848,38 @@ fn windows_install_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
         .join("Windows")
         .join("Start Menu")
         .join("Programs")
-        .join("Suzu Dashboard.lnk");
+        .join("Suzu Dashboard.url");
     Ok((install_dir, target_exe, shortcut))
+}
+
+#[cfg(windows)]
+fn windows_service_install_paths() -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let prog_files = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let prog_data = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+
+    let install_dir = prog_files.join("Suzu");
+    let target_exe = install_dir.join("suzu.exe");
+    let config_path = prog_data.join("Suzu").join("suzu.toml");
+    let shortcut = prog_data
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+        .join("Suzu Dashboard.url");
+    (install_dir, target_exe, config_path, shortcut)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn windows_service_bin_path(exe: &Path, config: &Path) -> String {
+    format!(
+        "\"{}\" serve --service --config \"{}\"",
+        exe.display(),
+        config.display()
+    )
 }
 
 #[cfg(windows)]
@@ -852,90 +888,257 @@ fn run_windows(
     stdin: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<ExitCode> {
+    use crate::win_service;
+
     let current_exe =
         std::env::current_exe().context("could not resolve current executable path")?;
-    let (install_dir, target_exe, shortcut) = windows_install_paths()?;
+    let (user_dir, user_exe, user_shortcut) = windows_user_install_paths()?;
+    let (svc_dir, svc_exe, svc_config, svc_shortcut) = windows_service_install_paths();
 
     if opts.uninstall {
+        let svc_present = win_service::query_service_state(WIN_SERVICE_NAME).is_some()
+            || svc_exe.is_file()
+            || svc_shortcut.is_file();
+        let elevated = win_service::is_elevated();
+
+        writeln!(out, "Hey! Uninstalling Suzu on Windows:")?;
+        if svc_present {
+            writeln!(
+                out,
+                "  1. Stop & remove Windows Service `{WIN_SERVICE_NAME}` (requires Administrator)"
+            )?;
+            writeln!(
+                out,
+                "  2. Remove {} from System PATH and delete {}",
+                svc_dir.display(),
+                svc_exe.display()
+            )?;
+            writeln!(
+                out,
+                "  3. Remove Start Menu shortcut {} (keeps {})",
+                svc_shortcut.display(),
+                svc_config.display()
+            )?;
+        }
         writeln!(
             out,
-            "Hey! Uninstalling Suzu on Windows (no Administrator rights needed):"
+            "  - Remove per-user Start Menu shortcut, User PATH entry, and {}",
+            user_exe.display()
         )?;
-        writeln!(out, "  1. Remove login task `SuzuServe` (if registered)")?;
-        writeln!(
-            out,
-            "  2. Remove Start Menu shortcut {}",
-            shortcut.display()
-        )?;
-        writeln!(
-            out,
-            "  3. Remove {} from your User PATH",
-            install_dir.display()
-        )?;
-        writeln!(out, "  4. Remove {}", target_exe.display())?;
         writeln!(out)?;
 
         if opts.dry_run {
             writeln!(out, "Dry run — nothing changed.")?;
             return Ok(ExitCode::SUCCESS);
         }
+        if svc_present && !elevated {
+            if !opts.yes
+                && prompt_yes_no(
+                    "Administrator rights are needed to remove the Windows Service. Elevate via UAC now?",
+                    true,
+                    stdin,
+                    out,
+                )?
+            {
+                let code = win_service::reexec_elevated(&current_exe, "install --uninstall --yes")?;
+                return Ok(if code == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
+            writeln!(
+                out,
+                "Run this in an Administrator terminal to remove the Windows Service:\n  \"{}\" install --uninstall --yes",
+                current_exe.display()
+            )?;
+            return Ok(ExitCode::FAILURE);
+        }
         if !opts.yes && !prompt_yes_no("Proceed with uninstall?", true, stdin, out)? {
             writeln!(out, "Aborted — nothing changed.")?;
             return Ok(ExitCode::SUCCESS);
         }
 
-        let _ = std::process::Command::new("schtasks.exe")
-            .args(["/Delete", "/TN", "SuzuServe", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = std::fs::remove_file(&shortcut);
-        windows_update_user_path(&install_dir, false)?;
-
-        let running_from_target =
-            std::fs::canonicalize(&current_exe).ok() == std::fs::canonicalize(&target_exe).ok();
-        if running_from_target {
-            writeln!(
-                out,
-                "==> Removed PATH, shortcut, and login task. Delete {} once this process exits.",
-                target_exe.display()
-            )?;
-        } else {
-            let _ = std::fs::remove_file(&target_exe);
-            let _ = std::fs::remove_dir(&install_dir);
-            writeln!(out, "==> Suzu uninstalled cleanly.")?;
+        if svc_present && elevated {
+            win_service::remove_service(WIN_SERVICE_NAME)?;
+            let _ = std::fs::remove_file(&svc_shortcut);
+            let _ = std::fs::remove_file(svc_shortcut.with_extension("lnk"));
+            let _ = win_service::update_registry_path(&svc_dir, true, false);
+            if std::fs::canonicalize(&current_exe).ok() != std::fs::canonicalize(&svc_exe).ok() {
+                let _ = std::fs::remove_file(&svc_exe);
+                let _ = std::fs::remove_dir(&svc_dir);
+            }
+            writeln!(out, "==> Removed Windows Service `{WIN_SERVICE_NAME}`")?;
         }
+
+        let _ = std::fs::remove_file(&user_shortcut);
+        let _ = std::fs::remove_file(user_shortcut.with_extension("lnk"));
+        let _ = win_service::update_registry_path(&user_dir, false, false);
+        if std::fs::canonicalize(&current_exe).ok() != std::fs::canonicalize(&user_exe).ok() {
+            let _ = std::fs::remove_file(&user_exe);
+            let _ = std::fs::remove_dir(&user_dir);
+        }
+        writeln!(out, "==> Suzu uninstalled cleanly.")?;
         return Ok(ExitCode::SUCCESS);
     }
 
+    let want_service = if opts.service || opts.auto_start {
+        true
+    } else if opts.yes || opts.no_service {
+        false
+    } else {
+        prompt_yes_no(
+            "Install Suzu as a Windows background service (starts at boot, survives restarts; requires Administrator)?",
+            true,
+            stdin,
+            out,
+        )?
+    };
+
+    if want_service {
+        let same_exe = std::fs::canonicalize(&current_exe).ok()
+            == std::fs::canonicalize(&svc_exe).ok()
+            && svc_exe.is_file();
+        let elevated = win_service::is_elevated();
+
+        writeln!(
+            out,
+            "Hey! Installing Suzu as a native Windows Service (runs at boot, zero console window):"
+        )?;
+        if same_exe {
+            writeln!(out, "  1. Keep {}", svc_exe.display())?;
+        } else {
+            writeln!(out, "  1. Install binary to {}", svc_exe.display())?;
+        }
+        writeln!(
+            out,
+            "  2. Add {} to System PATH (and notify open apps)",
+            svc_dir.display()
+        )?;
+        writeln!(
+            out,
+            "  3. Store persistent settings in {}",
+            svc_config.display()
+        )?;
+        writeln!(out, "  4. Create Start Menu shortcut \"Suzu Dashboard\"")?;
+        writeln!(
+            out,
+            "  5. Register & start Windows Service `{WIN_SERVICE_NAME}` (auto-start at boot, auto-restart on failure)"
+        )?;
+        writeln!(out)?;
+
+        if opts.dry_run {
+            writeln!(out, "Dry run — nothing changed.")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        if !elevated {
+            if !opts.yes {
+                if prompt_yes_no(
+                    "If you let me elevate via Administrator UAC, I can set this up right now. Elevate now?",
+                    true,
+                    stdin,
+                    out,
+                )? {
+                    let code =
+                        win_service::reexec_elevated(&current_exe, "install --service --yes")?;
+                    return Ok(if code == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    });
+                }
+                writeln!(out, "Aborted — nothing changed.")?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            writeln!(
+                out,
+                "Administrator rights are required to register the `{WIN_SERVICE_NAME}` Windows Service.\nRun this in an Administrator terminal:\n  & \"{}\" install --service --yes",
+                current_exe.display()
+            )?;
+            return Ok(ExitCode::FAILURE);
+        }
+
+        if !opts.yes && !prompt_yes_no("Proceed with Windows Service install?", true, stdin, out)? {
+            writeln!(out, "Aborted — nothing changed.")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        if win_service::query_service_state(WIN_SERVICE_NAME).is_some() {
+            win_service::stop_service_and_wait(WIN_SERVICE_NAME);
+        }
+
+        std::fs::create_dir_all(&svc_dir)
+            .with_context(|| format!("failed to create {}", svc_dir.display()))?;
+        if !same_exe {
+            std::fs::copy(&current_exe, &svc_exe).with_context(|| {
+                format!(
+                    "failed to copy {} to {} (stop any running `suzu serve` first if locked)",
+                    current_exe.display(),
+                    svc_exe.display()
+                )
+            })?;
+            writeln!(out, "==> Installed {}", svc_exe.display())?;
+        }
+
+        if let Some(cfg_parent) = svc_config.parent() {
+            std::fs::create_dir_all(cfg_parent)
+                .with_context(|| format!("failed to create {}", cfg_parent.display()))?;
+        }
+        if !svc_config.exists()
+            && let Some(user_cfg) = suzu::config::Config::default_path()
+            && user_cfg.is_file()
+            && std::fs::copy(&user_cfg, &svc_config).is_ok()
+        {
+            writeln!(
+                out,
+                "==> Migrated saved preferences from {} to {}",
+                user_cfg.display(),
+                svc_config.display()
+            )?;
+        }
+
+        win_service::update_registry_path(&svc_dir, true, true)?;
+        writeln!(out, "==> Updated System PATH")?;
+
+        win_service::write_dashboard_shortcut(&svc_exe, &svc_shortcut)?;
+        let _ = std::fs::remove_file(svc_shortcut.with_extension("lnk"));
+        writeln!(out, "==> Created Start Menu shortcut: Suzu Dashboard")?;
+
+        let bin_path = windows_service_bin_path(&svc_exe, &svc_config);
+        let final_state = win_service::install_and_start_service(WIN_SERVICE_NAME, &bin_path)?;
+        writeln!(
+            out,
+            "==> Windows Service `{WIN_SERVICE_NAME}` registered and started (state: {final_state})"
+        )?;
+        writeln!(out)?;
+        writeln!(
+            out,
+            "All set! Next steps:\n  suzu doctor   — verify service & displays\n  suzu launch   — open the web dashboard (http://127.0.0.1:7899/app/)\n  suzu setup    — flash a newly plugged-in USB display\n  suzu pulse    — open the terminal display"
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    // Per-user zero-admin installation path
     let same_exe = std::fs::canonicalize(&current_exe).ok()
-        == std::fs::canonicalize(&target_exe).ok()
-        && target_exe.is_file();
+        == std::fs::canonicalize(&user_exe).ok()
+        && user_exe.is_file();
 
     writeln!(
         out,
-        "Hey! On Windows, Suzu doesn't need Administrator rights — everything installs cleanly under your user profile:"
+        "Hey! On Windows, a per-user install needs no Administrator rights:"
     )?;
     if same_exe {
-        writeln!(out, "  1. Keep {}", target_exe.display())?;
+        writeln!(out, "  1. Keep {}", user_exe.display())?;
     } else {
-        writeln!(out, "  1. Copy suzu.exe to {}", target_exe.display())?;
+        writeln!(out, "  1. Copy suzu.exe to {}", user_exe.display())?;
     }
     writeln!(
         out,
         "  2. Add {} to your User PATH (and notify open apps)",
-        install_dir.display()
+        user_dir.display()
     )?;
-    writeln!(
-        out,
-        "  3. Create Start Menu shortcut \"Suzu Dashboard\" (`suzu launch`)"
-    )?;
-    if opts.auto_start {
-        writeln!(
-            out,
-            "  4. Register login task `SuzuServe` so `suzu serve` starts on sign-in"
-        )?;
-    }
+    writeln!(out, "  3. Create Start Menu shortcut \"Suzu Dashboard\"")?;
     writeln!(out)?;
 
     if opts.dry_run {
@@ -948,128 +1151,32 @@ fn run_windows(
         return Ok(ExitCode::SUCCESS);
     }
 
-    let want_auto_start = if opts.auto_start {
-        true
-    } else if opts.yes || opts.no_service {
-        false
-    } else {
-        prompt_yes_no(
-            "Also start `suzu serve` automatically when you sign in?",
-            false,
-            stdin,
-            out,
-        )?
-    };
-
-    std::fs::create_dir_all(&install_dir)
-        .with_context(|| format!("failed to create {}", install_dir.display()))?;
+    std::fs::create_dir_all(&user_dir)
+        .with_context(|| format!("failed to create {}", user_dir.display()))?;
     if !same_exe {
-        std::fs::copy(&current_exe, &target_exe).with_context(|| {
+        std::fs::copy(&current_exe, &user_exe).with_context(|| {
             format!(
                 "failed to copy {} to {} (stop any running `suzu serve` first if locked)",
                 current_exe.display(),
-                target_exe.display()
+                user_exe.display()
             )
         })?;
-        writeln!(out, "==> Installed {}", target_exe.display())?;
+        writeln!(out, "==> Installed {}", user_exe.display())?;
     }
 
-    windows_update_user_path(&install_dir, true)?;
+    win_service::update_registry_path(&user_dir, false, true)?;
     writeln!(out, "==> Updated User PATH")?;
 
-    windows_create_shortcut(&target_exe, &shortcut)?;
+    win_service::write_dashboard_shortcut(&user_exe, &user_shortcut)?;
+    let _ = std::fs::remove_file(user_shortcut.with_extension("lnk"));
     writeln!(out, "==> Created Start Menu shortcut: Suzu Dashboard")?;
-
-    if want_auto_start {
-        let tr = format!("\"{}\" serve", target_exe.display());
-        let status = std::process::Command::new("schtasks.exe")
-            .args([
-                "/Create",
-                "/TN",
-                "SuzuServe",
-                "/SC",
-                "ONLOGON",
-                "/TR",
-                &tr,
-                "/F",
-            ])
-            .status()
-            .context("failed to register SuzuServe scheduled task")?;
-        if !status.success() {
-            bail!("schtasks.exe failed with {status}");
-        }
-        writeln!(out, "==> Registered login task `SuzuServe`")?;
-    }
 
     writeln!(out)?;
     writeln!(
         out,
-        "All set! Next steps (open a new terminal if `suzu` wasn't on PATH yet):\n  suzu serve    — start the presence display daemon\n  suzu launch   — open the web dashboard (or click \"Suzu Dashboard\" in Start Menu)\n  suzu doctor   — verify everything is healthy"
+        "All set! Next steps (open a new terminal if `suzu` wasn't on PATH yet):\n  suzu serve               — start the presence display daemon\n  suzu install --service   — install as a boot-time Windows Service (Administrator)\n  suzu launch              — open the web dashboard\n  suzu doctor              — verify everything is healthy"
     )?;
     Ok(ExitCode::SUCCESS)
-}
-
-#[cfg(windows)]
-fn windows_update_user_path(dir: &Path, add: bool) -> Result<()> {
-    let dir_ps = ps_single_quote(&dir.display().to_string());
-    let op = if add { "add" } else { "remove" };
-    let script = format!(
-        r#"$ErrorActionPreference='Stop';
-$dir = {dir_ps};
-$cur = [Environment]::GetEnvironmentVariable('Path', 'User');
-$parts = @();
-if ($cur) {{ $parts = $cur -split ';' | Where-Object {{ $_ -and $_.Trim().TrimEnd('\') -ine $dir.TrimEnd('\') }} }}
-if ('{op}' -eq 'add') {{ $parts += $dir }}
-[Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User');
-Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue;
-$res = [UIntPtr]::Zero;
-[void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res);"#
-    );
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .status()
-        .context("failed to update Windows User PATH via PowerShell")?;
-    if !status.success() {
-        bail!("updating Windows User PATH failed with {status}");
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn windows_create_shortcut(target_exe: &Path, shortcut: &Path) -> Result<()> {
-    let exe_ps = ps_single_quote(&target_exe.display().to_string());
-    let lnk_ps = ps_single_quote(&shortcut.display().to_string());
-    let dir_ps = ps_single_quote(
-        &target_exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .display()
-            .to_string(),
-    );
-    let script = format!(
-        r#"$ErrorActionPreference='Stop';
-$ws = New-Object -ComObject WScript.Shell;
-$sc = $ws.CreateShortcut({lnk_ps});
-$sc.TargetPath = {exe_ps};
-$sc.Arguments = 'launch';
-$sc.WorkingDirectory = {dir_ps};
-$sc.Description = 'Open the Suzu presence display dashboard';
-$sc.WindowStyle = 7;
-$sc.Save();"#
-    );
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .status()
-        .context("failed to create Start Menu shortcut")?;
-    if !status.success() {
-        bail!("creating Start Menu shortcut failed with {status}");
-    }
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
 }
 
 // ============================================================================
@@ -1467,6 +1574,7 @@ mod tests {
             uninstall: false,
             user: None,
             no_service: false,
+            service: false,
             auto_start: false,
         };
         let plan = format_linux_plan(&env, &opts);
@@ -1485,6 +1593,7 @@ mod tests {
             uninstall: false,
             user: None,
             no_service: true,
+            service: false,
             auto_start: false,
         };
         let args = build_sudo_args(Path::new("/home/linuxbrew/bin/suzu"), "leo", &opts);
@@ -1535,10 +1644,14 @@ mod tests {
     }
 
     #[test]
-    fn powershell_single_quoting_escapes_apostrophes() {
+    fn formats_windows_service_bin_path() {
+        let bin = windows_service_bin_path(
+            Path::new(r"C:\Program Files\Suzu\suzu.exe"),
+            Path::new(r"C:\ProgramData\Suzu\suzu.toml"),
+        );
         assert_eq!(
-            ps_single_quote(r"C:\Users\O'Neil\suzu"),
-            r"'C:\Users\O''Neil\suzu'"
+            bin,
+            "\"C:\\Program Files\\Suzu\\suzu.exe\" serve --service --config \"C:\\ProgramData\\Suzu\\suzu.toml\""
         );
     }
 }

@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "suzu_badges.hpp"
+
 namespace suzu {
 
 #ifndef SUZU_MAX_LINE_BYTES
@@ -92,6 +94,9 @@ class Core;
 
 /// Extract structured `progress.*` activity (or legacy `progress.<name> <val>`).
 ProgressView read_progress(const Core& core);
+
+/// Extract active badges from `badge.active` CSV in stable display order.
+BadgeList read_badges(const Core& core);
 
 /// Pure zero-allocation RAM-only protocol & state engine shared by board firmwares.
 class Core {

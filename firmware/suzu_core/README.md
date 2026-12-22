@@ -14,9 +14,11 @@
 - **Severity-preempting overlays:** `evt <level> <key> [text]` stays active for 6 s (`Info < Ok < Warn < Error`; preempted only when expired or `new_level >= active_level`). `id` stays active for 3 s.
 - **Burn-in helpers:** `bounce_scroll_offset()` computes a deterministic ping-pong scroll offset (suppressed when `quiet == true` or text fits).
 
-## Rendering activity and thresholds
+## Rendering activity, badges, and thresholds
 
-Read `progress.label`, `progress.state`, and optional `progress.pct` by name. A waiting activity can replace a running one. `progress.count` is the number of live activities, so treating the first `progress.*` value as a percentage can show the wrong number. Use `sys.hot` to identify affected readings and `hot_blink_hidden(now_ms, core.quiet())` to time their blink. See the [wire protocol](../../docs/protocol.md) for details.
+- **Activity:** Read `progress.label`, `progress.state`, and optional `progress.pct` via `suzu::read_progress(core)`. A waiting activity can replace a running one. `progress.count` is the number of live activities, so treating the first `progress.*` value as a percentage can show the wrong number.
+- **Status badges:** Call `suzu::read_badges(core)` to decode `badge.active` into an ordered, deduplicated `BadgeList` of up to 8 `BadgeId` values (`Lock`, `Alert`, `Bell`, `Sync`, `Eye`, `Bolt`, `Heart`, `Wrench`). Shared native bitmaps live in `suzu_badges.hpp`: `badge_9x8_px()` (monochrome OLED aligned to ProFont 12), `badge_12x12_alpha()` (4-bit alpha TFT icons enabled with `-DSUZU_BADGES_TFT`), `BADGE_5X5` (5×5 matrix bitmaps), and `BADGE_RGB565` / `BADGE_RGB888` palettes.
+- **Thresholds:** Use `sys.hot` (`suzu::is_hot_metric()`) to identify affected readings and `suzu::hot_blink_hidden(now_ms, core.quiet())` to time their blink. See the [wire protocol](../../docs/protocol.md) for details.
 
 ## Desktop Verification
 

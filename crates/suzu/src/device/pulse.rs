@@ -52,6 +52,13 @@ struct PulseActivity {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct PulseBadge {
+    name: String,
+    #[serde(default)]
+    remaining_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct PulseState {
     host_name: String,
     #[serde(default)]
@@ -61,6 +68,8 @@ struct PulseState {
     overlay: Option<PulseOverlay>,
     #[serde(default)]
     activity: Option<PulseActivity>,
+    #[serde(default)]
+    badges: Vec<PulseBadge>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -101,6 +110,7 @@ struct PulseModel {
     history: BTreeMap<String, VecDeque<u64>>,
     overlay: Option<(PulseOverlay, Instant)>,
     activity: Option<(PulseActivity, Instant)>,
+    badges: Vec<(String, Instant)>,
     log: Vec<PulseLogEntry>,
     devices: Vec<PulseDevice>,
     started: Instant,
@@ -117,6 +127,7 @@ impl PulseModel {
             history: BTreeMap::new(),
             overlay: None,
             activity: None,
+            badges: Vec::new(),
             log: Vec::new(),
             devices: Vec::new(),
             started: Instant::now(),
@@ -157,6 +168,31 @@ impl PulseModel {
                         };
                         (act, Instant::now() + Duration::from_millis(ttl_ms))
                     });
+                let now = Instant::now();
+                self.badges = if !s.badges.is_empty() {
+                    s.badges
+                        .into_iter()
+                        .map(|b| {
+                            let ttl_ms = if b.remaining_ms > 0 {
+                                b.remaining_ms.max(500)
+                            } else {
+                                600_000
+                            };
+                            (b.name, now + Duration::from_millis(ttl_ms))
+                        })
+                        .collect()
+                } else {
+                    s.metrics
+                        .get("badge.active")
+                        .map(|csv| {
+                            csv.split(',')
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .map(|name| (name.to_string(), now + Duration::from_secs(600)))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
                 self.metrics = s.metrics;
                 self.overlay = s.overlay.map(|ov| {
                     let deadline = Instant::now() + Duration::from_millis(ov.remaining_ms.max(500));
@@ -175,6 +211,7 @@ impl PulseModel {
                 self.metrics.clear();
                 self.overlay = None;
                 self.activity = None;
+                self.badges.clear();
             }
         }
     }
@@ -191,6 +228,7 @@ impl PulseModel {
         {
             self.activity = None;
         }
+        self.badges.retain(|(_, exp)| *exp > now);
     }
 }
 
@@ -553,7 +591,7 @@ fn render(frame: &mut ratatui::Frame, model: &PulseModel) {
         model.quiet,
     );
     let status_tag = if model.quiet { " QUIET " } else { " LIVE " };
-    let header = Paragraph::new(Line::from(vec![
+    let mut header_spans = vec![
         Span::styled(
             format!(" {display_name} "),
             Style::default().fg(fg).add_modifier(Modifier::BOLD),
@@ -564,8 +602,32 @@ fn render(frame: &mut ratatui::Frame, model: &PulseModel) {
             format!("  devices: {}", model.devices.len()),
             Style::default().fg(dim),
         ),
-    ]))
-    .block(
+    ];
+    if !model.badges.is_empty() {
+        let now = Instant::now();
+        header_spans.push(Span::styled(
+            "  │ ",
+            Style::default().fg(Color::Rgb(50, 66, 84)),
+        ));
+        for (i, (name, exp)) in model.badges.iter().enumerate() {
+            if i > 0 {
+                header_spans.push(Span::raw(" "));
+            }
+            let (glyph, col) = badge_style(name, model.quiet);
+            let secs = exp.saturating_duration_since(now).as_secs();
+            let rem = if secs >= 60 {
+                format!("{}m", secs.div_ceil(60))
+            } else {
+                format!("{secs}s")
+            };
+            header_spans.push(Span::styled(
+                format!("{glyph} {name}"),
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            ));
+            header_spans.push(Span::styled(format!("({rem})"), Style::default().fg(dim)));
+        }
+    }
+    let header = Paragraph::new(Line::from(header_spans)).block(
         Block::default()
             .borders(Borders::BOTTOM)
             .border_style(Style::default().fg(Color::Rgb(34, 46, 62))),
@@ -934,6 +996,25 @@ fn hot_blink_hidden(elapsed: Duration, quiet: bool) -> bool {
     !quiet && (elapsed.as_millis() % 900) >= 650
 }
 
+fn badge_style(name: &str, quiet: bool) -> (&'static str, Color) {
+    let (glyph, col) = match name {
+        "lock" => ("#", Color::Rgb(56, 212, 232)),
+        "alert" => ("!", Color::Rgb(255, 168, 48)),
+        "bell" => ("*", Color::Rgb(248, 212, 88)),
+        "sync" => ("~", Color::Rgb(88, 168, 255)),
+        "eye" => ("@", Color::Rgb(184, 136, 255)),
+        "bolt" => ("+", Color::Rgb(255, 224, 72)),
+        "heart" => ("<3", Color::Rgb(255, 88, 120)),
+        "wrench" => ("/", Color::Rgb(184, 200, 216)),
+        _ => ("•", Color::Rgb(180, 195, 210)),
+    };
+    if quiet {
+        (glyph, Color::Rgb(125, 140, 152))
+    } else {
+        (glyph, col)
+    }
+}
+
 fn level_color(level: &str) -> Color {
     match level {
         "error" => Color::Rgb(240, 88, 80),
@@ -1023,9 +1104,15 @@ mod tests {
                 active_count: 2,
             }),
             quiet: false,
+            badges: vec![PulseBadge {
+                name: "lock".into(),
+                remaining_ms: 120_000,
+            }],
         };
         model.apply(SseMsg::State(Box::new(state)));
         assert!(model.connected);
+        assert_eq!(model.badges.len(), 1);
+        assert_eq!(model.badges[0].0, "lock");
         let (act, _) = model.activity.as_ref().expect("activity set");
         assert_eq!(act.id, "build");
         assert_eq!(act.pct, Some(42));
@@ -1043,6 +1130,7 @@ mod tests {
             overlay: None,
             activity: None,
             quiet: false,
+            badges: Vec::new(),
         })));
         let (act, _) = model.activity.as_ref().expect("fallback activity set");
         assert_eq!(act.id, "review");
@@ -1072,6 +1160,7 @@ mod tests {
                 active_count: 1,
             }),
             quiet: false,
+            badges: Vec::new(),
         })));
         assert!(model.activity.is_some());
         model.apply(SseMsg::Disconnected);

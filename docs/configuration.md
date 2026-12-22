@@ -9,6 +9,7 @@ Open [service info](http://127.0.0.1:7899/api/v1/info) on the host and look for 
 | How Suzu starts | Default file |
 | --- | --- |
 | Windows user | `%APPDATA%\suzu\suzu.toml` |
+| Windows service (`Suzu`) | `C:\ProgramData\Suzu\suzu.toml` |
 | Unix user, including macOS | `$XDG_CONFIG_HOME/suzu/suzu.toml` or `~/.config/suzu/suzu.toml` |
 | Linux systemd unit `suzu@<user>.service` | `/var/lib/suzu/<user>/suzu.toml` |
 | Linux OpenRC or runit service | `/var/lib/suzu/suzu.toml` |
@@ -38,6 +39,7 @@ hysteresis = 5
 [ttl_secs]
 "sys." = 10
 "progress." = 30
+"badge." = 600
 "backup." = 120
 "*" = 3600
 ```
@@ -53,9 +55,9 @@ Use an actual mount point for `disk_mount`. On Windows, a TOML literal such as `
 
 ## Expiry and preferences
 
-The `[ttl_secs]` table maps key prefixes to lifetimes in seconds. Defining the table replaces the default map, so include the defaults you want to retain. The longest matching prefix wins for ordinary metrics. `"*"` supplies the fallback. Keep the `"progress."` lifetime longer than the 10-second refresh interval used by `suzu run`.
+The `[ttl_secs]` table maps key prefixes to lifetimes in seconds. Defining the table replaces the default map, so include the defaults you want to retain. The longest matching prefix wins for ordinary metrics. `"*"` supplies the fallback. Keep the `"progress."` lifetime longer than the 10-second refresh interval used by `suzu run`. `"badge."` sets the default lifetime for `suzu badge <name>` (600 seconds by default) when `--ttl` is omitted.
 
-Live readings, activities, and the last 50 events stay in RAM. `suzu quiet on` changes the running session. For a persistent default or a per-display override, use `[keys]`. Replace the example chip ID with the one from `suzu list`.
+Live readings, activities, badges, and the last 50 events stay in RAM. `suzu quiet on` changes the running session. For a persistent default or a per-display override, use `[keys]`. Replace the example chip ID with the one from `suzu list`.
 
 ```toml
 [keys]

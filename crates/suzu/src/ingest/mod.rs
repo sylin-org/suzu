@@ -44,6 +44,7 @@ pub fn execute_line(store: &SnapshotStore, line: &str) -> Result<(), String> {
             Ok(())
         }
         "progress" => execute_progress(store, rest),
+        "badge" => execute_badge(store, rest),
         "quiet" => match rest.trim() {
             "on" | "1" | "true" => {
                 store.set("cfg.quiet", "1").map_err(str::to_string)?;
@@ -116,6 +117,49 @@ fn execute_progress(store: &SnapshotStore, rest: &str) -> Result<(), String> {
         _ => store
             .set_activity(id, ActivityState::Running, tail, None)
             .map_err(str::to_string),
+    }
+}
+
+fn execute_badge(store: &SnapshotStore, rest: &str) -> Result<(), String> {
+    let (name, tail) = split_first_word(rest);
+    if name.is_empty() {
+        return Err("usage: badge <name> [off|ttl=<secs>] | badge clear".into());
+    }
+    if name.eq_ignore_ascii_case("clear") {
+        if !tail.is_empty() {
+            return Err("usage: badge clear".into());
+        }
+        store.clear_badges();
+        return Ok(());
+    }
+    let (arg, extra) = split_first_word(tail);
+    if !extra.is_empty() {
+        return Err("usage: badge <name> [off|ttl=<secs>]".into());
+    }
+    match arg {
+        "" => {
+            store.set_badge(name, None).map_err(str::to_string)?;
+            Ok(())
+        }
+        "off" | "clear" | "del" => {
+            store.remove_badge(name).map_err(str::to_string)?;
+            Ok(())
+        }
+        tok => {
+            let raw_secs = tok
+                .strip_prefix("ttl=")
+                .or_else(|| tok.strip_suffix('s'))
+                .unwrap_or(tok);
+            let secs = raw_secs
+                .parse::<u64>()
+                .ok()
+                .filter(|s| (1..=86_400).contains(s))
+                .ok_or_else(|| {
+                    format!("invalid badge argument '{tok}' (expected 'off' or ttl=<1..86400>)")
+                })?;
+            store.set_badge(name, Some(secs)).map_err(str::to_string)?;
+            Ok(())
+        }
     }
 }
 
@@ -196,5 +240,44 @@ mod tests {
         assert_eq!(snap3.overlay.as_ref().unwrap().key, "backup");
 
         assert!(execute_line(&s, "progress build 150% bad").is_err());
+    }
+
+    #[test]
+    fn executes_badges_with_aliases_ttl_off_and_clear() {
+        let s = store();
+        let (ok, replies) = execute_batch(
+            &s,
+            "badge padlock\nbadge exclamation ttl=120\nbadge heart\n",
+        );
+        assert!(ok);
+        assert_eq!(replies, vec!["ok", "ok", "ok"]);
+        let snap = s.current();
+        assert_eq!(
+            snap.metrics.get("badge.active").map(String::as_str),
+            Some("lock,alert,heart")
+        );
+        assert_eq!(snap.badges.len(), 3);
+
+        // Renewing preserves insertion order (lock stays first).
+        assert!(execute_line(&s, "badge lock").is_ok());
+        assert_eq!(
+            s.current().metrics.get("badge.active").map(String::as_str),
+            Some("lock,alert,heart")
+        );
+
+        // Removing one badge updates badge.active cleanly.
+        assert!(execute_line(&s, "badge alert off").is_ok());
+        assert_eq!(
+            s.current().metrics.get("badge.active").map(String::as_str),
+            Some("lock,heart")
+        );
+
+        // Clearing removes badge.active completely.
+        assert!(execute_line(&s, "badge clear").is_ok());
+        assert!(!s.current().metrics.contains_key("badge.active"));
+        assert!(s.current().badges.is_empty());
+
+        assert!(execute_line(&s, "badge unicorn").is_err());
+        assert!(execute_line(&s, "badge lock ttl=0").is_err());
     }
 }

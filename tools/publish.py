@@ -281,6 +281,9 @@ def cmd_crate(args: argparse.Namespace) -> int:
                 REPO_ROOT / "res" / "suzu-mascot.png",
                 crate_assets / "suzu-mascot.png",
             )
+            ico_src = REPO_ROOT / "res" / "suzu.ico"
+            if ico_src.is_file():
+                shutil.copy2(ico_src, crate_assets / "suzu.ico")
             if not had_license:
                 shutil.copy2(REPO_ROOT / "LICENSE", license_dst)
 

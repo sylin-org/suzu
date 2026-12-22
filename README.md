@@ -71,12 +71,20 @@ Run `suzu install --dry-run` to inspect the plan, then `suzu install` to apply i
 
 | System | What the native installer can configure |
 | --- | --- |
-| Windows | Per-user install, PATH and Start menu shortcut. Add `--auto-start` for a sign-in task. |
+| Windows | Per-user install, PATH, and Start menu shortcut, or a native Windows Service (`Suzu`) that starts at boot with `--service` (Administrator). |
 | Linux | USB permissions, udev rules, SELinux labels where applicable, and a systemd, OpenRC, or runit service. Use the native installer for Void Linux with runit. |
 | FreeBSD | `dialer` group membership and an rc.d service |
 | macOS | A per-user LaunchAgent |
 
 Use `--no-service` to skip background service setup or `suzu install --uninstall` to remove the native installation. The [Linux](packaging/linux/install.sh) and [Windows](packaging/windows/install.ps1) installer scripts are also available.
+
+### Verified operating systems
+
+We tested Suzu with USB displays and automatic firmware updates on these systems.
+
+- Windows 11
+- Alpine Linux, Bluefin (Fedora Atomic), CachyOS (Arch Linux), Debian, NixOS, Pop!_OS, Ubuntu, and Void Linux
+- FreeBSD 15.2
 
 ## Monitor your computer
 
@@ -103,12 +111,40 @@ A waiting activity takes priority over running work. The originating tool handle
 
 To wrap a command, try `suzu run tests -- cargo test` in a Rust project. Suzu reports the start and outcome and refreshes the activity every 10 seconds. The command still runs if the service is unavailable. Part of the command line appears on displays, so keep sensitive arguments out of it. See [exit status behavior](docs/compatibility.md) and [backup, build, and agent examples](examples/README.md).
 
+### Show status badges
+
+Badges show ongoing conditions at a glance until they are removed or expire. Suzu attaches no built-in meaning to any icon—your scripts decide what each symbol stands for.
+
+```sh
+suzu badge lock            # turn on the padlock badge (expires in 10 min)
+suzu badge alert --ttl 60  # turn on the alert badge for 60 seconds
+suzu badge                 # list active badges and remaining lifetimes
+suzu badge lock off        # remove one badge
+suzu badge clear           # remove all badges
+```
+
+Running `suzu badge <name>` again silently refreshes its lifetime without emitting an event or shuffling icon order. All badges live in RAM and clear on restart. Up to 8 badges can be active at once:
+
+| Badge | Aliases | Example uses |
+| --- | --- | --- |
+| `lock` | `padlock` | VPN active, encrypted volume unlocked, restricted mode |
+| `alert` | `exclamation`, `warn`, `warning` | Attention required, degraded state |
+| `bell` | — | Pending notification or inbox item |
+| `sync` | `reload`, `refresh` | Sync or replication active |
+| `eye` | `watch` | Watching logs, recording, observation active |
+| `bolt` | `zap`, `lightning` | High-power mode, charging, external power |
+| `heart` | `health` | Service healthy, heartbeat present |
+| `wrench` | `tool`, `tools` | Maintenance mode |
+
+Each display adapts badges to its screen: **ESP8266 Slate** shows up to 3 `9×8` icons aligned with the hostname (and slides smoothly on overflow), **ESP32 T-Display** shows tinted `12×12` icons in the header (sliding on overflow), **RP2040 Matrix** glows and rotates them in the two upper corners, and **Pulse** and `/app/` list every active badge with its remaining lifetime.
+
 ### Choose what deserves attention
 
 | What you want | Command |
 | --- | --- |
 | Show a short message | `suzu ok backup "Archive verified"` |
 | Warn about a problem | `suzu warn storage "Low space"` |
+| Show a status badge (expires in 10 min) | `suzu badge lock` or `suzu badge lock off` |
 | Show a custom reading in the dashboard | `suzu set backup.age "12 minutes"` |
 | Remove the reading | `suzu del backup.age` |
 | Dim supported displays or resume normal brightness | `suzu quiet on` or `suzu quiet off` |
@@ -122,9 +158,9 @@ The service discovers supported boards over USB. A terminal or browser works wit
 
 | Board ID | Hardware | What you see |
 | --- | --- | --- |
-| `esp8266-oled` | ESP8266 with 128×64 SSD1306 OLED | **Slate** shows the hostname and three or four readings. The FLASH button rotates the view. |
-| `esp32-tdisplay` | LilyGO T-Display ESP32 with 240×135 ST7789 TFT | **Aurora** shows cards, **Spark** adds history, and **Focus** emphasizes the busiest metric. GPIO 0 rotates the view and GPIO 35 changes the face. |
-| `rp2040-matrix` | Waveshare RP2040 5×5 WS2812 RGB matrix | **Lake** turns load into moving lights and events into ripples. |
+| `esp8266-oled` | ESP8266 with 128×64 SSD1306 OLED | **Slate** shows the hostname, XOR ribbon progress, aligned `9×8` badges, and three or four readings. The FLASH button rotates the view. |
+| `esp32-tdisplay` | LilyGO T-Display ESP32 with 240×135 ST7789 TFT | **Aurora** shows cards, **Spark** adds history, and **Focus** emphasizes the busiest metric, all with header progress and tinted `12×12` badges. GPIO 0 rotates the view and GPIO 35 changes the face. |
+| `rp2040-matrix` | Waveshare RP2040 5×5 WS2812 RGB matrix | **Lake** turns load into moving lights, shows progress on the bottom row, badges in the upper corners, and events as ripples. |
 
 For full activity labels, percentages, and waiting status, use Pulse or the dashboard. The bundled ESP faces show one progress field and can show an ID or count instead of the label. The matrix has no text display.
 
@@ -146,6 +182,7 @@ Run `suzu --help` to list commands or `suzu <command> --help` for options. Clien
 | Set up the host | `install`, `doctor` |
 | Manage displays | `boards`, `list`, `setup`, `validate` |
 | Report work | `progress`, `run` |
+| Show status badges | `badge` (`lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`) |
 | Send events | `info`, `ok`, `warn`, `error` |
 | Change or inspect state | `set`, `del`, `quiet`, `state`, `log` |
 | Connect a producer | `suzu -` reads lines from stdin. `suzu mcp` exposes `suzu_cmd` over stdio. |
