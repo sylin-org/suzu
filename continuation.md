@@ -39,10 +39,11 @@ All three official board packs are auto-embedded into the Rust binary by `crates
   4. `suzu doctor` treats `ModemManager` as mitigated (`[OK]`) when `60-suzu.rules` / NixOS udev rules include `ID_MM_DEVICE_IGNORE`.
 
 ### LAN Fleet Inventory (Reference Only — No Credentials)
-- **Live on `0.4.2` (9 hosts):**
+- **Live on `0.4.2` (10 hosts):**
   - `leo-desktop-01` (Windows host, `COM20`, `esp8266-oled@0.1.4`, installed at `%LOCALAPPDATA%\Programs\Suzu\suzu.exe`).
   - `stone-platinum-brook` (`192.168.1.44`), `stone-granite-spring` (`192.168.1.55`), `stone-topaz-butte` (`192.168.1.111`), `stone-halcyon-savanna` (`192.168.1.112`), `stone-quartz-fen` (`192.168.1.168`), `stone-obsidian-summit` (`192.168.1.195`), `stone-ochre-alcove` (`192.168.1.214`, **32-bit `i686` Sony Vaio**) — user `stone`, passwordless sudo, key `%USERPROFILE%\.ssh\stone_claude_ed25519`, all `esp8266-oled@0.1.4`.
   - `test-cachyos` (Arch/CachyOS, default shell **`fish`**, passwordless sudo, `esp8266-oled@0.1.4`).
+  - `test-ubuntu` (`192.168.1.96`, Ubuntu systemd, user `test`, no SSH key installed yet — installed live via `suzu install`).
 - **Staged with `0.4.2`, awaiting user `sudo`/`doas` flip (6 hosts, all already on latest firmware `0.1.4`/`0.1.6`):**
   - `test-void` (`192.168.1.82`, Void Linux `runit`, `/tmp/suzu`, `esp8266-oled@0.1.4`).
   - `test-03` (`192.168.1.221`, Alpine OpenRC, `/tmp/suzu`, `esp32-tdisplay@0.1.6`).

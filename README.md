@@ -78,6 +78,25 @@ Run `suzu install --dry-run` to inspect the plan, then `suzu install` to apply i
 
 Use `--no-service` to skip background service setup or `suzu install --uninstall` to remove the native installation. The [Linux](packaging/linux/install.sh) and [Windows](packaging/windows/install.ps1) installer scripts are also available.
 
+### Verified operating systems
+
+Suzu has been tested end-to-end with live USB displays and automatic firmware updates on:
+
+| OS / Distribution | Architecture | Init / Service | Notes |
+| --- | --- | --- | --- |
+| Windows 11 | `x86_64` | Sign-in task (`--auto-start`) | User install + Start menu + PATH |
+| Debian | `x86_64`, `i686` (32-bit x86) | `systemd` | Static musl binaries (including 32-bit hardware) |
+| Ubuntu | `x86_64` | `systemd` | Plug-and-play `suzu install` |
+| Pop!_OS | `x86_64` | `systemd` | ModemManager mitigated via `60-suzu.rules` |
+| CachyOS / Arch Linux | `x86_64` | `systemd` | Plug-and-play `suzu install` |
+| Bluefin / Fedora Atomic | `x86_64` | `systemd` | Immutable OSTree/composefs, SELinux, automatic `/var` disk detection |
+| Alpine Linux | `x86_64` | `OpenRC` | Static musl + `/etc/init.d/suzu` |
+| Void Linux | `x86_64` | `runit` | Native `/etc/sv/suzu` service |
+| NixOS | `x86_64` | `systemd` | Declarative NixOS module + udev rules |
+| FreeBSD 15.2 | `amd64` | `rc.d` | Built via `cargo install suzu`, `dialer` group, `uchcom` ROM flashing |
+
+macOS (`LaunchAgent`) is supported in the installer and source build; prebuilt macOS release archives are planned.
+
 ## Monitor your computer
 
 If a background service is already running, skip the first command. Otherwise, start Suzu in a terminal and leave it running.
