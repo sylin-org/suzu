@@ -22,20 +22,19 @@ The native executable includes the web app and firmware for three boards. It run
 
 ## Try it without hardware
 
-With Suzu on your `PATH`, run either command.
+Start the loopback service and open either the terminal monitor (`suzu pulse`) or the browser dashboard (`suzu launch` / `http://127.0.0.1:7899/app/`).
 
 ```sh
-suzu demo           # Terminal display. Press q or Esc to exit.
-suzu demo --web     # Browser dashboard. Press Ctrl+C in the terminal to stop.
+suzu serve          # Starts the local loopback service on 127.0.0.1:7899.
+suzu pulse          # Full-screen terminal display. Press q or Esc to exit.
+suzu launch         # Opens the browser dashboard (virtual displays + live state).
 ```
 
-Watch a build reach 58%, yield to an approval request, and resume. A CPU reading then crosses its threshold, a warning appears, and the display returns to idle. The sequence repeats about every 24 seconds.
-
-The demo uses synthetic data and a temporary loopback port. Use it for viewing and sample events only. The shared API still includes hardware operations. It skips serial discovery and leaves `suzu.toml` alone. Use `suzu demo --web --no-open` to print the address without opening a browser. For a single scripted pass, `suzu demo --once` prints the stages and exits.
+To exercise work-in-progress bars, waiting-for-input states, and timed overlays locally, run any sample script in [examples/](examples/README.md).
 
 ## Install
 
-These instructions describe **0.4.0**. Check `suzu --version` if a command is missing. To run this checkout directly, use `cargo run --locked -- demo` from the repository root.
+These instructions describe **0.4.0**. Check `suzu --version` if a command is missing. To run this checkout directly, use `cargo run --locked -- serve` from the repository root.
 
 ### Native executable
 
@@ -44,7 +43,7 @@ Download the [release archive](https://github.com/sylin-org/suzu/releases) for y
 **Windows x86-64** · Extract `suzu-windows-x86_64.zip` and run this from the extracted folder in PowerShell.
 
 ```powershell
-.\suzu.exe demo
+.\suzu.exe serve
 ```
 
 **Linux** · Choose `x86_64`, `i686` (32-bit x86), or `aarch64` (ARM64). For example, on x86-64 run the following.
@@ -52,7 +51,7 @@ Download the [release archive](https://github.com/sylin-org/suzu/releases) for y
 ```sh
 tar -xzf suzu-linux-x86_64.tar.gz
 cd suzu-linux-x86_64
-./suzu demo
+./suzu serve
 ```
 
 ### Package managers
@@ -64,7 +63,7 @@ Choose one installation method. Package managers need access to their package so
 | Cargo on Windows, Linux, macOS, or FreeBSD | `cargo install suzu` |
 | Homebrew on Linux | `brew install sylin-org/tap/suzu` |
 | npm on Windows or Linux | `npm install -g @sylin-org/suzu` |
-| Try the demo through npm | `npx @sylin-org/suzu demo` |
+| Run Pulse through npm | `npx @sylin-org/suzu pulse` |
 
 ### Optional system setup
 
@@ -143,7 +142,7 @@ Run `suzu --help` to list commands or `suzu <command> --help` for options. Clien
 
 | Task | Commands |
 | --- | --- |
-| Run locally | `demo`, `serve`, `launch`, `pulse` |
+| Run locally | `serve`, `launch`, `pulse` |
 | Set up the host | `install`, `doctor` |
 | Manage displays | `boards`, `list`, `setup`, `validate` |
 | Report work | `progress`, `run` |
@@ -157,7 +156,7 @@ See the [protocol reference](docs/protocol.md#5-producer-commands) for the comma
 
 | Symptom | First check |
 | --- | --- |
-| Connection refused | Run `suzu state`. Start `suzu serve` if needed. The demo has its own temporary port. |
+| Connection refused | Run `suzu state`. Start `suzu serve` if needed. |
 | Address already in use | Check whether the installer already started the service. Use the existing instance. |
 | Dashboard unavailable but `suzu state` works | Check for `serve --no-ui`. Pulse and the API still work. |
 | A board is missing or busy | Check the USB data cable, close other serial monitors, and run `suzu doctor` to inspect permissions and conflicts. |

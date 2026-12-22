@@ -4,10 +4,10 @@ Run these commands from the repository root with a current stable Rust toolchain
 
 ```sh
 cargo build --locked --release
-cargo run --locked -- demo --once
+cargo run --locked -- validate devices --firmware-src firmware
 ```
 
-The release executable is `target/release/suzu` or `target\release\suzu.exe`. For interactive testing, run `cargo run --locked -- demo --web`. Cargo may need to fetch dependencies the first time. Add `--offline` before the argument separator once the local cache is populated.
+The release executable is `target/release/suzu` or `target\release\suzu.exe`. For interactive testing, run `cargo run --locked -- serve` in one terminal and `cargo run --locked -- pulse` (or open `http://127.0.0.1:7899/app/`) in another. Cargo may need to fetch dependencies the first time. Add `--offline` before the argument separator once the local cache is populated.
 
 ## Check a change without hardware
 

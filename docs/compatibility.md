@@ -16,7 +16,7 @@ Suzu reads existing `suzu.toml` files. Missing top-level fields use defaults, an
 
 ## Command exit status
 
-Use `suzu --help` and `suzu <command> --help` for the exact options supported by your executable. Direct client commands such as `state` need a reachable daemon. `demo`, `boards`, and `validate` can run independently. `validate` exits successfully only if every selected pack passes.
+Use `suzu --help` and `suzu <command> --help` for the exact options supported by your executable. Direct client commands such as `state` need a reachable daemon. `boards` and `validate` can run independently. `validate` exits successfully only if every selected pack passes.
 
 `suzu run <key> -- <command…>` attempts to start the child even if the service is unreachable. Its current exit behavior is as follows.
 
@@ -32,7 +32,7 @@ For a program that relies on a wider exit range, run it directly and report prog
 ## Local interfaces
 
 - **HTTP v1 and SSE.** Clients should tolerate added fields and absent optional data. Use `POST /api/v1/devices/{id}/id` for identification. The previous `/identify` suffix remains an alias. Check both `applied` and `saved` when updating a device.
-- **Serial v1.** An older `hi` without optional capabilities uses manifest defaults. The host sends `progress.*` and `sys.hot` as ordinary keys. Older firmware can ignore them. Text faces shipped with 0.4.0 show only one progress field, so verify labels and percentages in Pulse or the dashboard.
+- **Serial v1.** An older `hi` without optional capabilities uses manifest defaults. The host sends `progress.*` and `sys.hot` as ordinary keys. Older firmware can ignore them. Official board firmwares render structured `progress.*` activity directly in their header/ribbon (ESP8266 OLED `0.1.4+`, ESP32 T-Display `0.1.6+`) or bottom LED row (RP2040 Matrix `0.1.1+`) without shrinking telemetry.
 - **Reconnects.** A fresh connection gets a full snapshot. Displays clear readings on `bye` or after 30 seconds of silence. A powered board can retain the hostname until it loses power.
 - **Board packs.** The same folder works as a local overlay or a build input for supported transports. Check it with `suzu validate devices --firmware-src firmware` from a checkout. Source version checks require matching source files. Validation cannot verify physical wiring or the image's behavior on a board.
 
