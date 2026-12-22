@@ -10,7 +10,9 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+#[cfg(not(windows))]
+use anyhow::bail;
+use anyhow::{Context, Result};
 
 /// udev rules granting non-root access to supported Suzu USB displays and
 /// telling ModemManager not to probe them. Never grants world-write (`0666`).
@@ -830,7 +832,7 @@ fn shell_join(args: &[String]) -> String {
 // ============================================================================
 
 #[cfg(windows)]
-const WIN_SERVICE_NAME: &str = "Suzu";
+const WIN_SERVICE_NAME: &str = crate::win_service::SERVICE_NAME;
 
 #[cfg(windows)]
 fn windows_user_install_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
@@ -846,7 +848,7 @@ fn windows_user_install_paths() -> Result<(PathBuf, PathBuf, PathBuf)> {
         .join("Windows")
         .join("Start Menu")
         .join("Programs")
-        .join("Suzu Dashboard.lnk");
+        .join("Suzu Dashboard.url");
     Ok((install_dir, target_exe, shortcut))
 }
 
@@ -867,7 +869,7 @@ fn windows_service_install_paths() -> (PathBuf, PathBuf, PathBuf, PathBuf) {
         .join("Windows")
         .join("Start Menu")
         .join("Programs")
-        .join("Suzu Dashboard.lnk");
+        .join("Suzu Dashboard.url");
     (install_dir, target_exe, config_path, shortcut)
 }
 
@@ -880,96 +882,24 @@ pub(crate) fn windows_service_bin_path(exe: &Path, config: &Path) -> String {
     )
 }
 
-#[cfg(any(windows, test))]
-pub(crate) fn parse_sc_query_state(output: &str) -> Option<String> {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("STATE") {
-            let after_colon = rest.split_once(':')?.1.trim();
-            // Format: "4  RUNNING" -> take the last whitespace-delimited token
-            if let Some(state) = after_colon.split_whitespace().last() {
-                return Some(state.to_string());
-            }
-        }
-    }
-    None
-}
-
-#[cfg(windows)]
-fn windows_is_elevated() -> bool {
-    std::process::Command::new("net.exe")
-        .arg("session")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(windows)]
-fn windows_query_service_state(name: &str) -> Option<String> {
-    let out = std::process::Command::new("sc.exe")
-        .args(["query", name])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_sc_query_state(&String::from_utf8_lossy(&out.stdout))
-}
-
-#[cfg(windows)]
-fn windows_stop_service_and_wait(name: &str) {
-    let _ = std::process::Command::new("sc.exe")
-        .args(["stop", name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    for _ in 0..25 {
-        match windows_query_service_state(name).as_deref() {
-            Some("STOPPED") | None => return,
-            _ => std::thread::sleep(std::time::Duration::from_millis(200)),
-        }
-    }
-}
-
-#[cfg(windows)]
-fn windows_reexec_elevated(current_exe: &Path, args: &[&str]) -> Result<ExitCode> {
-    let exe_ps = ps_single_quote(&current_exe.display().to_string());
-    let arg_list = args
-        .iter()
-        .map(|a| ps_single_quote(a))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let script = format!(
-        "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath {exe_ps} -ArgumentList @({arg_list}) -Verb RunAs -PassThru -Wait; exit $p.ExitCode"
-    );
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &script])
-        .status()
-        .context("failed to request Administrator elevation via UAC")?;
-    Ok(if status.success() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
-}
-
 #[cfg(windows)]
 fn run_windows(
     opts: &InstallOptions,
     stdin: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> Result<ExitCode> {
+    use crate::win_service;
+
     let current_exe =
         std::env::current_exe().context("could not resolve current executable path")?;
     let (user_dir, user_exe, user_shortcut) = windows_user_install_paths()?;
     let (svc_dir, svc_exe, svc_config, svc_shortcut) = windows_service_install_paths();
 
     if opts.uninstall {
-        let svc_present = windows_query_service_state(WIN_SERVICE_NAME).is_some()
+        let svc_present = win_service::query_service_state(WIN_SERVICE_NAME).is_some()
             || svc_exe.is_file()
             || svc_shortcut.is_file();
-        let elevated = windows_is_elevated();
+        let elevated = win_service::is_elevated();
 
         writeln!(out, "Hey! Uninstalling Suzu on Windows:")?;
         if svc_present {
@@ -990,7 +920,6 @@ fn run_windows(
                 svc_config.display()
             )?;
         }
-        writeln!(out, "  - Remove legacy login task `SuzuServe` (if present)")?;
         writeln!(
             out,
             "  - Remove per-user Start Menu shortcut, User PATH entry, and {}",
@@ -1011,11 +940,16 @@ fn run_windows(
                     out,
                 )?
             {
-                return windows_reexec_elevated(&current_exe, &["install", "--uninstall", "--yes"]);
+                let code = win_service::reexec_elevated(&current_exe, "install --uninstall --yes")?;
+                return Ok(if code == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
             }
             writeln!(
                 out,
-                "Run this in an Administrator PowerShell to remove the Windows Service:\n  \"{}\" install --uninstall --yes",
+                "Run this in an Administrator terminal to remove the Windows Service:\n  \"{}\" install --uninstall --yes",
                 current_exe.display()
             )?;
             return Ok(ExitCode::FAILURE);
@@ -1026,14 +960,10 @@ fn run_windows(
         }
 
         if svc_present && elevated {
-            windows_stop_service_and_wait(WIN_SERVICE_NAME);
-            let _ = std::process::Command::new("sc.exe")
-                .args(["delete", WIN_SERVICE_NAME])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            win_service::remove_service(WIN_SERVICE_NAME)?;
             let _ = std::fs::remove_file(&svc_shortcut);
-            let _ = windows_update_path(&svc_dir, "Machine", false);
+            let _ = std::fs::remove_file(svc_shortcut.with_extension("lnk"));
+            let _ = win_service::update_registry_path(&svc_dir, true, false);
             if std::fs::canonicalize(&current_exe).ok() != std::fs::canonicalize(&svc_exe).ok() {
                 let _ = std::fs::remove_file(&svc_exe);
                 let _ = std::fs::remove_dir(&svc_dir);
@@ -1041,13 +971,9 @@ fn run_windows(
             writeln!(out, "==> Removed Windows Service `{WIN_SERVICE_NAME}`")?;
         }
 
-        let _ = std::process::Command::new("schtasks.exe")
-            .args(["/Delete", "/TN", "SuzuServe", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
         let _ = std::fs::remove_file(&user_shortcut);
-        let _ = windows_update_path(&user_dir, "User", false);
+        let _ = std::fs::remove_file(user_shortcut.with_extension("lnk"));
+        let _ = win_service::update_registry_path(&user_dir, false, false);
         if std::fs::canonicalize(&current_exe).ok() != std::fs::canonicalize(&user_exe).ok() {
             let _ = std::fs::remove_file(&user_exe);
             let _ = std::fs::remove_dir(&user_dir);
@@ -1073,7 +999,7 @@ fn run_windows(
         let same_exe = std::fs::canonicalize(&current_exe).ok()
             == std::fs::canonicalize(&svc_exe).ok()
             && svc_exe.is_file();
-        let elevated = windows_is_elevated();
+        let elevated = win_service::is_elevated();
 
         writeln!(
             out,
@@ -1094,10 +1020,7 @@ fn run_windows(
             "  3. Store persistent settings in {}",
             svc_config.display()
         )?;
-        writeln!(
-            out,
-            "  4. Create Start Menu shortcut \"Suzu Dashboard\" (`suzu launch`)"
-        )?;
+        writeln!(out, "  4. Create Start Menu shortcut \"Suzu Dashboard\"")?;
         writeln!(
             out,
             "  5. Register & start Windows Service `{WIN_SERVICE_NAME}` (auto-start at boot, auto-restart on failure)"
@@ -1117,17 +1040,20 @@ fn run_windows(
                     stdin,
                     out,
                 )? {
-                    return windows_reexec_elevated(
-                        &current_exe,
-                        &["install", "--service", "--yes"],
-                    );
+                    let code =
+                        win_service::reexec_elevated(&current_exe, "install --service --yes")?;
+                    return Ok(if code == 0 {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    });
                 }
                 writeln!(out, "Aborted — nothing changed.")?;
                 return Ok(ExitCode::SUCCESS);
             }
             writeln!(
                 out,
-                "Administrator rights are required to register the `{WIN_SERVICE_NAME}` Windows Service.\nRun this in an Administrator PowerShell:\n  & \"{}\" install --service --yes",
+                "Administrator rights are required to register the `{WIN_SERVICE_NAME}` Windows Service.\nRun this in an Administrator terminal:\n  & \"{}\" install --service --yes",
                 current_exe.display()
             )?;
             return Ok(ExitCode::FAILURE);
@@ -1138,16 +1064,9 @@ fn run_windows(
             return Ok(ExitCode::SUCCESS);
         }
 
-        // Stop existing service before replacing the binary so Windows does not reject with ERROR_SHARING_VIOLATION.
-        if windows_query_service_state(WIN_SERVICE_NAME).is_some() {
-            windows_stop_service_and_wait(WIN_SERVICE_NAME);
+        if win_service::query_service_state(WIN_SERVICE_NAME).is_some() {
+            win_service::stop_service_and_wait(WIN_SERVICE_NAME);
         }
-        // Remove any legacy scheduled task so two daemons never fight over 127.0.0.1:7899.
-        let _ = std::process::Command::new("schtasks.exe")
-            .args(["/Delete", "/TN", "SuzuServe", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
 
         std::fs::create_dir_all(&svc_dir)
             .with_context(|| format!("failed to create {}", svc_dir.display()))?;
@@ -1179,72 +1098,15 @@ fn run_windows(
             )?;
         }
 
-        windows_update_path(&svc_dir, "Machine", true)?;
+        win_service::update_registry_path(&svc_dir, true, true)?;
         writeln!(out, "==> Updated System PATH")?;
 
-        windows_create_shortcut(&svc_exe, &svc_shortcut)?;
+        win_service::write_dashboard_shortcut(&svc_exe, &svc_shortcut)?;
+        let _ = std::fs::remove_file(svc_shortcut.with_extension("lnk"));
         writeln!(out, "==> Created Start Menu shortcut: Suzu Dashboard")?;
 
         let bin_path = windows_service_bin_path(&svc_exe, &svc_config);
-        let existed = windows_query_service_state(WIN_SERVICE_NAME).is_some();
-        let sc_verb = if existed { "config" } else { "create" };
-        let status = std::process::Command::new("sc.exe")
-            .args([
-                sc_verb,
-                WIN_SERVICE_NAME,
-                "binPath=",
-                &bin_path,
-                "start=",
-                "auto",
-                "DisplayName=",
-                "Suzu Presence Display Service",
-            ])
-            .status()
-            .with_context(|| format!("failed to run sc.exe {sc_verb} {WIN_SERVICE_NAME}"))?;
-        if !status.success() {
-            bail!("sc.exe {sc_verb} {WIN_SERVICE_NAME} failed with {status}");
-        }
-
-        let _ = std::process::Command::new("sc.exe")
-            .args([
-                "description",
-                WIN_SERVICE_NAME,
-                "Tiny, offline, loopback-only presence display service for USB displays and terminals.",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        let _ = std::process::Command::new("sc.exe")
-            .args([
-                "failure",
-                WIN_SERVICE_NAME,
-                "reset=",
-                "86400",
-                "actions=",
-                "restart/5000/restart/5000/restart/10000",
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-
-        let start_status = std::process::Command::new("sc.exe")
-            .args(["start", WIN_SERVICE_NAME])
-            .status()
-            .context("failed to start Suzu Windows Service")?;
-        if !start_status.success() {
-            bail!("sc.exe start {WIN_SERVICE_NAME} failed with {start_status}");
-        }
-
-        let mut final_state = String::from("START_PENDING");
-        for _ in 0..25 {
-            if let Some(st) = windows_query_service_state(WIN_SERVICE_NAME) {
-                final_state = st;
-                if final_state == "RUNNING" {
-                    break;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
+        let final_state = win_service::install_and_start_service(WIN_SERVICE_NAME, &bin_path)?;
         writeln!(
             out,
             "==> Windows Service `{WIN_SERVICE_NAME}` registered and started (state: {final_state})"
@@ -1276,10 +1138,7 @@ fn run_windows(
         "  2. Add {} to your User PATH (and notify open apps)",
         user_dir.display()
     )?;
-    writeln!(
-        out,
-        "  3. Create Start Menu shortcut \"Suzu Dashboard\" (`suzu launch`)"
-    )?;
+    writeln!(out, "  3. Create Start Menu shortcut \"Suzu Dashboard\"")?;
     writeln!(out)?;
 
     if opts.dry_run {
@@ -1305,10 +1164,11 @@ fn run_windows(
         writeln!(out, "==> Installed {}", user_exe.display())?;
     }
 
-    windows_update_path(&user_dir, "User", true)?;
+    win_service::update_registry_path(&user_dir, false, true)?;
     writeln!(out, "==> Updated User PATH")?;
 
-    windows_create_shortcut(&user_exe, &user_shortcut)?;
+    win_service::write_dashboard_shortcut(&user_exe, &user_shortcut)?;
+    let _ = std::fs::remove_file(user_shortcut.with_extension("lnk"));
     writeln!(out, "==> Created Start Menu shortcut: Suzu Dashboard")?;
 
     writeln!(out)?;
@@ -1317,69 +1177,6 @@ fn run_windows(
         "All set! Next steps (open a new terminal if `suzu` wasn't on PATH yet):\n  suzu serve               — start the presence display daemon\n  suzu install --service   — install as a boot-time Windows Service (Administrator)\n  suzu launch              — open the web dashboard\n  suzu doctor              — verify everything is healthy"
     )?;
     Ok(ExitCode::SUCCESS)
-}
-
-#[cfg(windows)]
-fn windows_update_path(dir: &Path, scope: &str, add: bool) -> Result<()> {
-    let dir_ps = ps_single_quote(&dir.display().to_string());
-    let op = if add { "add" } else { "remove" };
-    let script = format!(
-        r#"$ErrorActionPreference='Stop';
-$dir = {dir_ps};
-$cur = [Environment]::GetEnvironmentVariable('Path', '{scope}');
-$parts = @();
-if ($cur) {{ $parts = $cur -split ';' | Where-Object {{ $_ -and $_.Trim().TrimEnd('\') -ine $dir.TrimEnd('\') }} }}
-if ('{op}' -eq 'add') {{ $parts += $dir }}
-[Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), '{scope}');
-Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);' -ErrorAction SilentlyContinue;
-$res = [UIntPtr]::Zero;
-[void][Win32.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res);"#
-    );
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .status()
-        .with_context(|| format!("failed to update Windows {scope} PATH via PowerShell"))?;
-    if !status.success() {
-        bail!("updating Windows {scope} PATH failed with {status}");
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn windows_create_shortcut(target_exe: &Path, shortcut: &Path) -> Result<()> {
-    let exe_ps = ps_single_quote(&target_exe.display().to_string());
-    let lnk_ps = ps_single_quote(&shortcut.display().to_string());
-    let dir_ps = ps_single_quote(
-        &target_exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .display()
-            .to_string(),
-    );
-    let script = format!(
-        r#"$ErrorActionPreference='Stop';
-$ws = New-Object -ComObject WScript.Shell;
-$sc = $ws.CreateShortcut({lnk_ps});
-$sc.TargetPath = {exe_ps};
-$sc.Arguments = 'launch';
-$sc.WorkingDirectory = {dir_ps};
-$sc.Description = 'Open the Suzu presence display dashboard';
-$sc.WindowStyle = 7;
-$sc.Save();"#
-    );
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .status()
-        .context("failed to create Start Menu shortcut")?;
-    if !status.success() {
-        bail!("creating Start Menu shortcut failed with {status}");
-    }
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
 }
 
 // ============================================================================
@@ -1847,15 +1644,7 @@ mod tests {
     }
 
     #[test]
-    fn powershell_single_quoting_escapes_apostrophes() {
-        assert_eq!(
-            ps_single_quote(r"C:\Users\O'Neil\suzu"),
-            r"'C:\Users\O''Neil\suzu'"
-        );
-    }
-
-    #[test]
-    fn formats_windows_service_bin_path_and_parses_sc_query_state() {
+    fn formats_windows_service_bin_path() {
         let bin = windows_service_bin_path(
             Path::new(r"C:\Program Files\Suzu\suzu.exe"),
             Path::new(r"C:\ProgramData\Suzu\suzu.toml"),
@@ -1864,16 +1653,5 @@ mod tests {
             bin,
             "\"C:\\Program Files\\Suzu\\suzu.exe\" serve --service --config \"C:\\ProgramData\\Suzu\\suzu.toml\""
         );
-
-        let running = "\
-SERVICE_NAME: Suzu
-        TYPE               : 10  WIN32_OWN_PROCESS
-        STATE              : 4  RUNNING
-                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_SHUTDOWN)
-";
-        assert_eq!(parse_sc_query_state(running).as_deref(), Some("RUNNING"));
-        let stopped = "        STATE              : 1  STOPPED\n";
-        assert_eq!(parse_sc_query_state(stopped).as_deref(), Some("STOPPED"));
-        assert_eq!(parse_sc_query_state("FAILED 1060"), None);
     }
 }

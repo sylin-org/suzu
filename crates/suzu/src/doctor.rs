@@ -342,14 +342,8 @@ fn check_os_serial(report: &mut Report) {
 
     #[cfg(windows)]
     {
-        let svc_out = std::process::Command::new("sc.exe")
-            .args(["query", "Suzu"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        if let Some(text) = svc_out
-            && let Some(state) = crate::install::parse_sc_query_state(&text)
+        if let Some(state) =
+            crate::win_service::query_service_state(crate::win_service::SERVICE_NAME)
         {
             if state == "RUNNING" {
                 report.ok("win-svc", "Windows Service `Suzu` is RUNNING");
@@ -357,7 +351,7 @@ fn check_os_serial(report: &mut Report) {
                 report.warn(
                     "win-svc",
                     format!("Windows Service `Suzu` is installed (state: {state})"),
-                    "start it in an Administrator PowerShell: Start-Service Suzu",
+                    "start it from Services (`services.msc`) or run `Start-Service Suzu` as Administrator",
                 );
             }
         }
