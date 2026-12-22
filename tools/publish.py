@@ -73,6 +73,15 @@ def verify_version_parity() -> str:
             f"Version mismatch: Cargo.toml has {cargo_ver}, "
             f"{npm_name} package.json has {npm_ver}"
         )
+    checksums_path = NPM_SRC_DIR / "checksums.json"
+    if checksums_path.is_file():
+        chk = json.loads(checksums_path.read_text(encoding="utf-8"))
+        chk_ver = str(chk.get("version", ""))
+        if chk_ver != cargo_ver:
+            raise RuntimeError(
+                f"Version mismatch: Cargo.toml has {cargo_ver}, "
+                f"packaging/npm/checksums.json has {chk_ver}"
+            )
     return cargo_ver
 
 

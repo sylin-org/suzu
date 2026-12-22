@@ -55,7 +55,7 @@ Use an actual mount point for `disk_mount`. On Windows, a TOML literal such as `
 
 ## Expiry and preferences
 
-The `[ttl_secs]` table maps key prefixes to lifetimes in seconds. Defining the table replaces the default map, so include the defaults you want to retain. The longest matching prefix wins for ordinary metrics. `"*"` supplies the fallback. Keep the `"progress."` lifetime longer than the 10-second refresh interval used by `suzu run`. `"badge."` sets the default lifetime for `suzu badge <name>` (600 seconds by default) when `--ttl` is omitted.
+The `[ttl_secs]` table maps key prefixes to lifetimes in seconds. Defining the table replaces the default map, so include the defaults you want to retain. The longest matching prefix wins for ordinary metrics. `"*"` supplies the fallback. Keep the `"progress."` lifetime longer than the 10-second refresh interval used by `suzu run`. `"badge."` sets the lifetime for all badges (600 seconds by default). Each renewal restarts that timer.
 
 Live readings, activities, badges, and the last 50 events stay in RAM. `suzu quiet on` changes the running session. For a persistent default or a per-display override, use `[keys]`. Replace the example chip ID with the one from `suzu list`.
 

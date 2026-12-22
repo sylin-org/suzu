@@ -116,11 +116,11 @@ To wrap a command, try `suzu run tests -- cargo test` in a Rust project. Suzu re
 Badges show ongoing conditions at a glance until they are removed or expire. Suzu attaches no built-in meaning to any icon—your scripts decide what each symbol stands for.
 
 ```sh
-suzu badge lock            # turn on the padlock badge (expires in 10 min)
-suzu badge alert --ttl 60  # turn on the alert badge for 60 seconds
-suzu badge                 # list active badges and remaining lifetimes
-suzu badge lock off        # remove one badge
-suzu badge clear           # remove all badges
+suzu badge lock      # show or renew the padlock (10 minutes by default)
+suzu badge alert     # show or renew the alert badge
+suzu badge           # list active badges and remaining lifetimes
+suzu badge lock off  # remove one badge
+suzu badge clear     # remove all badges
 ```
 
 Running `suzu badge <name>` again silently refreshes its lifetime without emitting an event or shuffling icon order. All badges live in RAM and clear on restart. Up to 8 badges can be active at once:

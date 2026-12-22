@@ -481,7 +481,15 @@ inline int16_t header_text_pixel_width(const char* text) {
     return static_cast<int16_t>(len * suzu::fonts::pf15::CHAR_W - 1u);
 }
 
-inline int16_t header_scroll_px(const char* text, int16_t view_px, uint32_t now_ms, bool quiet) {
+inline constexpr uint32_t HEADER_ALT_HOLD_MS = 1200u;
+inline constexpr uint32_t HEADER_ALT_BASE_MS = 3500u;
+inline constexpr uint32_t HEADER_ALT_MAX_MS = 12000u;
+
+inline int16_t header_scroll_px(const char* text,
+                                int16_t view_px,
+                                uint32_t now_ms,
+                                bool quiet,
+                                uint32_t hold_ms = BADGE_HOLD_MS) {
     static char last_text[suzu::MAX_VAL + 1] = {};
     static uint32_t start_ms = 0u;
 
@@ -498,23 +506,23 @@ inline int16_t header_scroll_px(const char* text, int16_t view_px, uint32_t now_
         return 0;
     }
 
-    // Smooth 1-px ping-pong glide at the exact same speed & hold rhythm as the badge carousel.
+    // Smooth 1-px ping-pong glide at the exact same speed as the badge carousel.
     const uint32_t glide_ms = static_cast<uint32_t>(max_px) * BADGE_STEP_MS;
-    const uint32_t half_cycle = BADGE_HOLD_MS + glide_ms;
+    const uint32_t half_cycle = hold_ms + glide_ms;
     const uint32_t full_cycle = half_cycle * 2u;
     const uint32_t phase = static_cast<uint32_t>(now_ms - start_ms) % full_cycle;
 
-    if (phase < BADGE_HOLD_MS) {
+    if (phase < hold_ms) {
         return 0;
     }
     if (phase < half_cycle) {
-        return static_cast<int16_t>((phase - BADGE_HOLD_MS) / BADGE_STEP_MS);
+        return static_cast<int16_t>((phase - hold_ms) / BADGE_STEP_MS);
     }
     const uint32_t back = phase - half_cycle;
-    if (back < BADGE_HOLD_MS) {
+    if (back < hold_ms) {
         return max_px;
     }
-    return static_cast<int16_t>(max_px - static_cast<int16_t>((back - BADGE_HOLD_MS) / BADGE_STEP_MS));
+    return static_cast<int16_t>(max_px - static_cast<int16_t>((back - hold_ms) / BADGE_STEP_MS));
 }
 
 inline void draw_badge_12x12_clipped(GFXcanvas16& canvas,
@@ -678,9 +686,6 @@ inline void render_header(GFXcanvas16& canvas,
     const char* raw_name = core.has_host_name()
                                ? core.host_name()
                                : (chip_id != nullptr ? chip_id : "SUZU");
-    // Alternate left header text every 3.5 s between hostname and progress label.
-    const bool show_prog_label = prog.active && (((now_ms / 3500u) % 2u) == 1u);
-    const char* display_text = show_prog_label ? prog.label : raw_name;
     int16_t right_edge = static_cast<int16_t>(w - margin_x);
     if (has_badge) {
         const int16_t bw = static_cast<int16_t>(std::strlen(badge) * suzu::fonts::pf12::CHAR_W);
@@ -701,7 +706,43 @@ inline void render_header(GFXcanvas16& canvas,
 
     const int16_t text_view_px =
         (text_clip_x1 > margin_x + 16) ? static_cast<int16_t>(text_clip_x1 - margin_x) : 16;
-    const int16_t scroll_px = header_scroll_px(display_text, text_view_px, now_ms, quiet);
+
+    // Alternate left header text between hostname and progress label, letting
+    // overflowing strings finish one full scroll pass before switching.
+    static bool alt_active = false;
+    static bool alt_show_prog = false;
+    static uint32_t alt_switched_ms = 0u;
+    if (!prog.active) {
+        alt_active = false;
+        alt_show_prog = false;
+        alt_switched_ms = now_ms;
+    } else if (!alt_active) {
+        alt_active = true;
+        alt_show_prog = true;
+        alt_switched_ms = now_ms;
+    } else if (!quiet) {
+        const char* cur_txt = alt_show_prog ? prog.label : raw_name;
+        const int16_t overflow_px =
+            static_cast<int16_t>(header_text_pixel_width(cur_txt) - text_view_px);
+        uint32_t dwell_ms = HEADER_ALT_BASE_MS;
+        if (overflow_px > 0) {
+            const uint32_t needed = HEADER_ALT_HOLD_MS * 2u +
+                                    static_cast<uint32_t>(overflow_px) * BADGE_STEP_MS;
+            dwell_ms = (needed > dwell_ms) ? needed : dwell_ms;
+            if (dwell_ms > HEADER_ALT_MAX_MS) {
+                dwell_ms = HEADER_ALT_MAX_MS;
+            }
+        }
+        if (static_cast<uint32_t>(now_ms - alt_switched_ms) >= dwell_ms) {
+            alt_show_prog = !alt_show_prog;
+            alt_switched_ms = now_ms;
+        }
+    }
+
+    const bool show_prog_label = prog.active && alt_show_prog;
+    const char* display_text = show_prog_label ? prog.label : raw_name;
+    const uint32_t hold_ms = prog.active ? HEADER_ALT_HOLD_MS : BADGE_HOLD_MS;
+    const int16_t scroll_px = header_scroll_px(display_text, text_view_px, now_ms, quiet, hold_ms);
     const uint16_t text_col = (show_prog_label && prog.waiting) ? COL_HOT_FG : COL_TEXT;
     draw_text_clipped(canvas, PF15, static_cast<int16_t>(margin_x - scroll_px), 4,
                       display_text, text_col, true, margin_x,

@@ -49,9 +49,10 @@ Use `suzu badge` from a cron job, systemd timer, VPN hook, or maintenance script
 
 ```sh
 # Example: keep a padlock visible while a VPN tunnel is up (renew every 5 min)
-suzu badge lock --ttl 600
+suzu badge lock
 
 # Combine an event with a lasting badge when something needs attention
+suzu badge lock off
 suzu error vpn "Tunnel disconnected"
 suzu badge alert
 
@@ -66,7 +67,7 @@ suzu ok vpn "Tunnel restored"
 Use `suzu -` to read raw commands from stdin. Omit the `suzu` prefix and shell quoting inside each line.
 
 ```sh
-printf '%s\n' 'badge sync --ttl 120' 'set build.tests 38' 'progress build 90% Linking' | suzu -
+printf '%s\n' 'badge sync' 'set build.tests 38' 'progress build 90% Linking' | suzu -
 ```
 
 The same lines work in the [HTTP and MCP interfaces](../docs/protocol.md#5-producer-commands). A failed line does not undo successful commands.

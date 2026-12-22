@@ -34,7 +34,7 @@ For a program that relies on a wider exit range, run it directly and report prog
 ## Local interfaces
 
 - **HTTP v1 and SSE.** Clients should tolerate added fields and absent optional data. Use `POST /api/v1/devices/{id}/id` for identification. The previous `/identify` suffix remains an alias. Check both `applied` and `saved` when updating a device.
-- **Serial v1.** An older `hi` without optional capabilities uses manifest defaults. The host sends `progress.*`, `badge.active`, and `sys.hot` as ordinary keys. Older firmware can ignore them. Official board firmwares render structured `progress.*` activity and curated status badges natively (ESP8266 OLED `0.1.6+`, ESP32 T-Display `0.1.9+`, RP2040 Matrix `0.1.2+`) without shrinking telemetry.
+- **Serial v1.** An older `hi` without optional capabilities uses manifest defaults. The host sends `progress.*`, `badge.active`, and `sys.hot` as ordinary keys. Older firmware can ignore them. Official board firmwares render structured `progress.*` activity and curated status badges natively (ESP8266 OLED `0.1.7+`, ESP32 T-Display `0.1.10+`, RP2040 Matrix `0.1.2+`) without shrinking telemetry.
 - **Reconnects.** A fresh connection gets a full snapshot. Displays clear readings on `bye` or after 30 seconds of silence. A powered board can retain the hostname until it loses power.
 - **Board packs.** The same folder works as a local overlay or a build input for supported transports. Check it with `suzu validate devices --firmware-src firmware` from a checkout. Source version checks require matching source files. Validation cannot verify physical wiring or the image's behavior on a board.
 

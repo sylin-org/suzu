@@ -84,7 +84,7 @@ Keys are 1–64 ASCII characters. Start with a lowercase letter or digit, then u
 | `progress <id> wait [label…]` | Report an activity waiting for human input/approval (outranks routine `running` activities). |
 | `progress <id> done\|fail [text…]` | Clear `<id>` atomically and emit a timed `ok` or `error` completion overlay. |
 | `progress <id> clear` | Clear `<id>` quietly without an overlay. |
-| `badge <name> [--ttl <secs>]` | Activate or silently renew a curated status badge (`lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`, plus friendly aliases). Default TTL is 600 s (`badge.` prefix); up to 8 active in stable order, projected to `badge.active` CSV. |
+| `badge <name>` | Activate or silently renew a curated status badge (`lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`, plus friendly aliases). Default TTL is 600 s (`badge.` prefix); up to 8 active in stable order, projected to `badge.active` CSV. |
 | `badge <name> off` | Explicitly remove a status badge. |
 | `badge clear` | Remove all active status badges. |
 | `set <key> <value…>` | Set a board metric (prefix TTL defaults: `sys.` 10 s, `progress.` 30 s, `badge.` 600 s, `cfg.` permanent, others 1 h). |
@@ -103,8 +103,8 @@ Keys are 1–64 ASCII characters. Start with a lowercase letter or digit, then u
 - Canonical vocabulary (8 badges): `lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`.
 - Accepted aliases: `padlock` (`lock`), `exclamation`/`warn`/`warning` (`alert`), `reload`/`refresh` (`sync`), `watch` (`eye`), `zap`/`lightning` (`bolt`), `health` (`heart`), `tool`/`tools` (`wrench`).
 - Active badges live in RAM only, expire after 600 seconds by default (`ttl_secs["badge."]`), and preserve insertion order. Renewing an active badge extends its TTL silently without emitting an event or reordering icons.
-- Over serial, active badges are projected onto a single tier-3 key (`put badge.active lock,heart,bell` or `del badge.active` when none remain), consuming at most one entry in the firmware's 16-entry table. Over HTTP/SSE, `GET /api/v1/state` also exposes structured `badges` (`name`, `updated_unix_ms`, `remaining_ms`).
-- Command grammar works identically across CLI (`suzu badge …`), stdin (`suzu -`), HTTP (`POST /api/v1/cmd`), and MCP (`suzu_cmd`): `badge <name> [--ttl <secs>]`, `badge <name> off`, or `badge clear`. Running `suzu badge` with no arguments in the CLI prints currently active badges and their remaining lifetimes.
+- Over serial, active badges are projected onto a single tier-3 key (`put badge.active lock,heart,bell` or `del badge.active` when none remain), consuming at most one entry in the firmware's 16-entry table. `badge.active` is reserved for this internal projection (manual `set` and `del` on `badge.active` are rejected). Over HTTP/SSE, `GET /api/v1/state` also exposes structured `badges` (`name`, `updated_unix_ms`, `remaining_ms`).
+- Command grammar works identically across CLI (`suzu badge …`), stdin (`suzu -`), HTTP (`POST /api/v1/cmd`), and MCP (`suzu_cmd`): `badge <name>`, `badge <name> off`, or `badge clear`. Running `suzu badge` with no arguments in the CLI prints currently active badges and their remaining lifetimes.
 
 ### MCP
 

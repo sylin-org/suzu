@@ -37,10 +37,28 @@ public:
             }
         };
 
-        if ((st == suzu::State::Monitor || st == suzu::State::NamedIdle) &&
-            core.has_host_name() &&
-            static_cast<int32_t>(sanitized_len(core.host_name())) * profont12::CHAR_W >
-                text_view_px) {
+        const suzu::ProgressView prog =
+            (st == suzu::State::Monitor && !core.overlay().active)
+                ? suzu::read_progress(core)
+                : suzu::ProgressView{};
+
+        bool spine_overflows = false;
+        if (st == suzu::State::Monitor || st == suzu::State::NamedIdle) {
+            if (core.has_host_name() &&
+                static_cast<int32_t>(sanitized_len(core.host_name())) * profont12::CHAR_W >
+                    text_view_px) {
+                spine_overflows = true;
+            }
+            if (prog.active) {
+                char prog_text[suzu::MAX_VAL + 16] = {};
+                format_progress_text(prog, prog_text, sizeof(prog_text));
+                if (static_cast<int32_t>(sanitized_len(prog_text)) * profont12::CHAR_W >
+                    text_view_px) {
+                    spine_overflows = true;
+                }
+            }
+        }
+        if (spine_overflows) {
             want(marquee_.holding ? MARQUEE_HOLD_POLL_MS : MARQUEE_STEP_MS);
         }
         if (badges.count > BADGE_MAX_VIS) {
@@ -49,7 +67,6 @@ public:
             want(phase < BADGE_HOLD_MS ? BADGE_HOLD_POLL_MS : BADGE_STEP_MS);
         }
         if (st == suzu::State::Monitor && !core.overlay().active) {
-            const suzu::ProgressView prog = suzu::read_progress(core);
             if (prog.active) {
                 want(!prog.has_pct ? 60u : 125u);
             }
@@ -113,7 +130,10 @@ private:
     static constexpr int16_t SPINE_PAD = 3;
     static constexpr int16_t SPINE_VIEW_PX = 128 - (SPINE_PAD * 2);
     static constexpr uint32_t MARQUEE_STEP_MS = 55;
-    static constexpr uint32_t MARQUEE_HOLD_MS = 5000;
+    static constexpr uint32_t MARQUEE_HOLD_MS = 3000;
+    static constexpr uint32_t MARQUEE_ALT_HOLD_MS = 1200;
+    static constexpr uint32_t SPINE_ALT_BASE_MS = 3500;
+    static constexpr uint32_t SPINE_ALT_MAX_MS = 12000;
     static constexpr uint32_t MARQUEE_HOLD_POLL_MS = 100;
     static constexpr int16_t BADGE_W = 9;
     static constexpr int16_t BADGE_H = 8;
@@ -152,8 +172,26 @@ private:
         bool holding = true;
         uint32_t phase_ms = 0;
     };
+    struct SpineToggleState {
+        bool active = false;
+        bool show_prog = false;
+        uint32_t switched_ms = 0;
+    };
     mutable MarqueeState marquee_{};
+    mutable SpineToggleState spine_toggle_{};
     mutable uint32_t badge_phase_ms_ = 0;
+
+    static void format_progress_text(const suzu::ProgressView& prog, char* dst, size_t dst_cap) {
+        if (prog.waiting && prog.has_pct) {
+            std::snprintf(dst, dst_cap, "WAIT %s %u%%", prog.label, static_cast<unsigned>(prog.pct));
+        } else if (prog.waiting) {
+            std::snprintf(dst, dst_cap, "WAIT %s", prog.label);
+        } else if (prog.has_pct) {
+            std::snprintf(dst, dst_cap, "%s %u%%", prog.label, static_cast<unsigned>(prog.pct));
+        } else {
+            std::snprintf(dst, dst_cap, "%s", prog.label);
+        }
+    }
 
     struct Layout {
         bool invert;
@@ -413,7 +451,8 @@ private:
                            size_t len,
                            int16_t view_px,
                            uint32_t now_ms,
-                           bool quiet) const {
+                           bool quiet,
+                           uint32_t hold_ms) const {
         const int32_t total_px = static_cast<int32_t>(len) * profont12::CHAR_W;
         const int32_t max_px = total_px - view_px;
         if (max_px <= 0 || quiet) {
@@ -444,7 +483,7 @@ private:
 
         const uint32_t elapsed = static_cast<uint32_t>(now_ms - marquee_.phase_ms);
         if (marquee_.holding) {
-            if (elapsed >= MARQUEE_HOLD_MS) {
+            if (elapsed >= hold_ms) {
                 marquee_.holding = false;
                 marquee_.phase_ms = now_ms;
                 marquee_.offset_px += marquee_.dir;
@@ -584,22 +623,46 @@ private:
                                   : static_cast<int16_t>(SPINE_PAD + SPINE_VIEW_PX - 1);
         const int16_t view_px = static_cast<int16_t>(v_max - v_min + 1);
 
-        // Toggle spine text every 3.5 s between host name and active progress label.
+        // Alternate spine text between host name and active progress label, giving
+        // overflowing text enough time to finish one full scroll pass before toggling.
         char raw_text[suzu::MAX_VAL + 16] = {};
-        const bool show_prog_text =
-            prog.active && (!core.has_host_name() || ((now_ms / 3500u) % 2u) == 1u);
-        if (show_prog_text) {
-            if (prog.waiting && prog.has_pct) {
-                std::snprintf(raw_text, sizeof(raw_text), "WAIT %s %u%%",
-                              prog.label, static_cast<unsigned>(prog.pct));
-            } else if (prog.waiting) {
-                std::snprintf(raw_text, sizeof(raw_text), "WAIT %s", prog.label);
-            } else if (prog.has_pct) {
-                std::snprintf(raw_text, sizeof(raw_text), "%s %u%%",
-                              prog.label, static_cast<unsigned>(prog.pct));
+        const bool alternating = prog.active && core.has_host_name();
+        if (!alternating) {
+            spine_toggle_.active = false;
+            spine_toggle_.show_prog = prog.active;
+            spine_toggle_.switched_ms = now_ms;
+        } else if (!spine_toggle_.active) {
+            spine_toggle_.active = true;
+            spine_toggle_.show_prog = true;
+            spine_toggle_.switched_ms = now_ms;
+        } else if (!quiet) {
+            char cur_raw[suzu::MAX_VAL + 16] = {};
+            if (spine_toggle_.show_prog) {
+                format_progress_text(prog, cur_raw, sizeof(cur_raw));
             } else {
-                std::snprintf(raw_text, sizeof(raw_text), "%s", prog.label);
+                std::snprintf(cur_raw, sizeof(cur_raw), "%s", core.host_name());
             }
+            const int32_t cur_px =
+                static_cast<int32_t>(sanitized_len(cur_raw)) * profont12::CHAR_W;
+            const int32_t overflow_px = cur_px - view_px;
+            uint32_t dwell_ms = SPINE_ALT_BASE_MS;
+            if (overflow_px > 0) {
+                const uint32_t needed = MARQUEE_ALT_HOLD_MS * 2u +
+                                        static_cast<uint32_t>(overflow_px) * MARQUEE_STEP_MS;
+                dwell_ms = (needed > dwell_ms) ? needed : dwell_ms;
+                if (dwell_ms > SPINE_ALT_MAX_MS) {
+                    dwell_ms = SPINE_ALT_MAX_MS;
+                }
+            }
+            if (static_cast<uint32_t>(now_ms - spine_toggle_.switched_ms) >= dwell_ms) {
+                spine_toggle_.show_prog = !spine_toggle_.show_prog;
+                spine_toggle_.switched_ms = now_ms;
+            }
+        }
+
+        const bool show_prog_text = prog.active && (!core.has_host_name() || spine_toggle_.show_prog);
+        if (show_prog_text) {
+            format_progress_text(prog, raw_text, sizeof(raw_text));
         } else if (core.has_host_name()) {
             std::snprintf(raw_text, sizeof(raw_text), "%s", core.host_name());
         }
@@ -607,7 +670,8 @@ private:
         char buf[suzu::MAX_VAL + 16];
         const size_t len = sanitize_spine(raw_text, buf, sizeof(buf));
         if (len > 0 && view_px > 0) {
-            const int32_t offset_px = update_marquee(buf, len, view_px, now_ms, quiet);
+            const uint32_t hold_ms = alternating ? MARQUEE_ALT_HOLD_MS : MARQUEE_HOLD_MS;
+            const int32_t offset_px = update_marquee(buf, len, view_px, now_ms, quiet, hold_ms);
 
             for (size_t i = 0; i < len; ++i) {
                 const int32_t glyph_v =
