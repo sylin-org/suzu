@@ -1,6 +1,8 @@
 # Suzu Wire & HTTP Protocol (v1)
 
-Plain UTF-8 lines terminated by `\n` (`\r` ignored). Unknown verbs, empty lines, and malformed lines are silently ignored.
+Writing a script? Start with the [command grammar](#5-producer-commands) and [HTTP API](#6-loopback-http-api). Building a display? The first four sections cover the USB serial link. See also [configuration](configuration.md) and [compatibility](compatibility.md).
+
+Use 115200 baud, 8N1, and one UTF-8 line per message. End each line with `\n`. The shared firmware core ignores `\r`, unknown serial verbs, and malformed frames. Producer commands have separate error reporting.
 
 ## 1. Device → Host (Serial)
 
@@ -15,9 +17,10 @@ log <text…>
 - `chip-id` is derived from silicon (e.g. `esp8266-a1b2c3`, `esp32-d4e5f6`, `rp2040-1234abcd`).
 - `board` matches a `devices/*/board.toml` entry (`esp8266-oled`, `esp32-tdisplay`, `rp2040-matrix`) or `custom`.
 - Optional `key=value` fields override `board.toml` defaults (`hz`, `max`, `want`, `faces`). Unknown fields are ignored.
-- **Host rules:**
-  - The host never writes to a serial port before receiving a valid `hi` (except during explicit user-confirmed flashing or confirmed-device auto-update).
-  - On Unix/Linux, opening a TTY asserts both `DTR` and `RTS`; hosts must deassert `RTS` *before* `DTR` right after `open()` so NodeMCU/CH340 auto-reset circuits do not hold ESP chips in reset.
+
+During normal discovery the host waits for a valid `hi` before sending data. A bootloader probe or firmware write is a separate operation and can reset the device. On Unix, release RTS before DTR after opening the port to avoid holding some ESP boards in reset.
+
+An upstream `cfg brightness` reports a raw value from 0 to 255. Report rotation in degrees (0, 90, 180, or 270) and use the face ID advertised in `hi`.
 
 ## 2. Host → Device (Serial)
 
@@ -35,21 +38,31 @@ log <text…>
 ## 3. Fitting, Scoping & Config Keys
 
 - The composer strips `@<chip-id>/` scopes when delivering to the matching device, with scoped keys overriding unscoped keys of the same name.
-- Every outgoing snapshot and delta applies the same display-limit budget: `max_entries` (default `16`, matching `suzu_core`'s `SUZU_MAX_ENTRIES`), `max_key` (`32` bytes), `max_val` (`64` bytes), and `max_line` (e.g. `128` bytes, truncating values on a UTF-8 boundary). When oversubscribed, slots are reserved in priority order (`cfg.*` → `host.name` → `sys.cpu`/`sys.mem`/`sys.disk`/`sys.gpu`/`sys.hot` → `progress.*` → optional keys) so essential readings are never dropped.
+- Every outgoing snapshot and delta applies the same display-limit budget: `max_entries` (default `16`, matching `suzu_core`'s `SUZU_MAX_ENTRIES`), `max_key` (`32` bytes), `max_val` (`64` bytes), and `max_line` (e.g. `128` bytes, truncating values on a UTF-8 boundary). When oversubscribed, slots are reserved in priority order (`cfg.*` → `host.name` → `sys.cpu`/`sys.mem`/`sys.disk`/`sys.gpu`/`sys.hot` → `progress.*` → optional keys) with alphabetical ordering within each tier. The host sends at most the configured number of entries. Oversized keys are omitted.
 - Full snapshots (`snap` … `put` … `end`) are sent on connect and every **10 s** as keepalive and repair.
 - Standard configuration keys (`cfg.*`, never expire):
   - `cfg.rotation` — `0`, `90`, `180`, or `270` (or `0`–`3`)
   - `cfg.brightness` — `0`–`255` (`0` turns OLED off; `cfg.quiet=1` caps brightness to ~20%). The HTTP `/config` endpoint converts UI percentages `0..=100` to `0..=255` via `round(pct * 255 / 100)` (`0 -> 0`, `50 -> 128`, `100 -> 255`), or accepts raw `brightness_raw` (`0..=255`).
   - `cfg.face` — active face id (e.g. `slate`, `aurora`, `spark`, `focus`, `lake`)
   - `cfg.quiet` — `0` or `1` (dims display and pauses non-essential animations)
-- **Built-in face metric map:**
-  - `esp8266-oled` (`slate`): `host.name`, `sys.cpu`, `sys.mem`, `sys.disk`, `sys.gpu` (adaptive 3↔4 rows), `progress.*`, `cfg.*`
-  - `esp32-tdisplay` (`aurora`, `spark`, `focus`): `host.name`, `sys.cpu`, `sys.mem`, `sys.disk`, `sys.gpu`, `progress.*`, `cfg.*`
-  - `rp2040-matrix` (`lake`): `sys.cpu`, `sys.mem`, `sys.disk`, `cfg.*`
-  - `suzu pulse` & `/app/`: all metrics, `host.name`, `cfg.*`, overlays, and 50-event log
-- **Overlay timing:** Both the host default (`overlay_secs = 6` in `suzu.toml`) and `suzu_core` (`OVERLAY_MS = 6000`) use **6 seconds**. Changing `overlay_secs` in `suzu.toml` adjusts the host snapshot/SSE/`/app/`/`suzu pulse` overlay lifetime; serial firmwares expire overlays locally after `6 s`.
-- **Disk monitoring (`sys.disk`):** Monitors the OS root/system mount (`/` on Unix, `C:\` on Windows) by default, configurable via `disk_mount = "/data"` in `suzu.toml` and reported explicitly in `GET /api/v1/info`.
-- **In-place hot metric blinking (`sys.hot`):** When any host metric (`cpu`, `mem`, `disk`, `gpu`) crosses its `[alerts]` threshold (all default to `90%`, with `5%` hysteresis), the host immediately publishes `sys.hot` as a comma-separated token list (e.g. `cpu,disk`) and deletes it once cool — zero bytes on the wire during normal operation. Displays blink the offending number in-place (650 ms on / 250 ms off, suppressed in quiet mode) without covering other metrics, and color pane displays (`esp32-tdisplay`, `suzu pulse`, `/app/`) invert the hot pane to black background with orange border and foreground.
+
+### Display capabilities in 0.4.0
+
+| Consumer | Visible data |
+| --- | --- |
+| Pulse | CPU, RAM, disk, optional GPU, activity, overlay and recent events |
+| Web dashboard | Host readings and custom metrics in the grid, activity, overlays and the event log. The face preview uses the four built-in readings. |
+| ESP8266 Slate | Hostname, up to four system rows, a progress footer and event overlays |
+| ESP32 Aurora, Spark and Focus | Hostname, four built-in readings when available, a progress strip and event overlays |
+| RP2040 Lake | Load-driven light patterns for CPU, RAM, disk and GPU when present, plus event ripples |
+
+The ESP faces pick the first nonempty `progress.*` entry. They can show `progress.id` or `progress.count` instead of the label and percentage. For new faces, read `progress.label`, `progress.state` and `progress.pct` by name. Filtering by `want` controls delivery, while each face decides what to render.
+
+### Timing and telemetry
+
+- The host defaults to six-second overlays. `overlay_secs` changes the lifetime in the host snapshot, Pulse and browser. The serial `evt` frame carries no duration. Bundled firmware always uses six seconds from receipt.
+- `sys.disk` is percentage used on the selected filesystem. The default is the system drive on Windows or `/` on Unix. A missing mount falls back to the largest available volume. See [disk selection](configuration.md#example).
+- `sys.hot` lists hot readings as comma-separated tokens, for example `cpu,disk`. Each threshold defaults to 90% with five percentage points of hysteresis. The host removes the key when all readings cool. Supported faces blink the affected number in place. Quiet mode suppresses blinking. Threshold changes alone do not generate timed events.
 
 ## 4. Device States (Pure RAM)
 
@@ -57,7 +70,11 @@ log <text…>
 2. **Monitor (+ Overlay):** Entered on any valid host line (`snap`/`put`/`evt`). Draws hostname + live metrics; `evt` overlays for ~6 s (preempted only by `level >= active_level`).
 3. **Named Idle:** Entered immediately on `bye` or after **30 s** of host silence while USB stays powered. Clears metrics and overlays, draws ambient idle with `host.name` preserved in RAM, emits `hi` every 2 s. Power loss or unplugging clears RAM completely.
 
-## 5. Inbound Command Grammar (CLI / `/api/v1/cmd` / MCP)
+## 5. Producer commands
+
+Prefix a command with `suzu` in a shell. Send the line alone to `suzu -`, `POST /api/v1/cmd`, or the `lines` argument of the stdio MCP tool `suzu_cmd`. Shell quotes group arguments. In a raw line, use plain text for the message. Quotes are literal.
+
+Keys are 1–64 ASCII characters. Start with a lowercase letter or digit, then use lowercase letters, digits, `.`, `_`, or `-`. Activity IDs use the same form without a device scope. Labels, event messages, and metric values have a host limit of 256 UTF-8 bytes. The host accepts up to 512 stored metric keys.
 
 | Line | Effect |
 | --- | --- |
@@ -71,25 +88,59 @@ log <text…>
 | `del <key>` | Delete a board key (idempotent). |
 | `quiet on\|off` | Set global `cfg.quiet` to `1` or `0`. |
 
-**Work-in-progress rules:**
+### Which activity appears?
+
 - Up to 32 concurrent activities are tracked in RAM (never persisted). When several compete for one display slot, `waiting` beats `running`, tie-broken by most recently updated.
 - The winning activity is projected onto `progress.id`, `progress.state`, `progress.label`, optional `progress.pct`, and `progress.count` (when `> 1`) for serial displays, and exposed as `activity` in `GET /api/v1/state` and SSE `state` for `suzu pulse` and `/app/`.
-- Urgent alert overlays (`warn` / `error`, or any active timed overlay) always stay visible above routine progress.
-- `suzu run <key> -- <cmd…>` reports `progress <key> <cmd>`, refreshes every 10 s while running, and emits `done`/`fail` on exit. If `suzu serve` is unreachable, `suzu run` still executes `<cmd…>` transparently and returns its exact exit code.
+- Events go into the log even when they cannot interrupt the active overlay. Equal or higher severity wins, in the order `info`, `ok`, `warn`, `error`. An overlay takes precedence over routine activity.
+- `suzu run <key> -- <command…>` is a CLI wrapper. It reports an activity, refreshes every 10 seconds, and reports completion or failure when the child exits. See [exit behavior](compatibility.md#command-exit-status).
 
-## 6. Loopback HTTP API (`127.0.0.1:7899`)
+### MCP
 
-Mutating `POST` endpoints reject cross-origin browser requests (`Origin` must be absent or loopback `http://127.0.0.1:*` / `http://localhost:*` / `http://[::1]:*`).
+Start `suzu mcp` from a client that supports stdio. It forwards producer commands to a running service. Pass this object as the arguments to `suzu_cmd`.
+
+```json
+{"lines":"progress build 58% Running tests\nset build.tests 38"}
+```
+
+The tool accepts producer commands such as `quiet`, `set`, and `del`. `run` is available only through the CLI. Use the originating application to approve, cancel, or resume work. See the [client configuration](../examples/mcp-client.json).
+
+## 6. Loopback HTTP API
+
+The default base URL is `http://127.0.0.1:7899`. POST requests may omit `Origin`. When present, it must be an HTTP origin with the exact host `127.0.0.1`, `localhost`, or `[::1]` and an optional valid port. Other origins receive `403`.
+
+```sh
+curl -fsS -H 'Content-Type: text/plain' --data-binary 'progress build 58% Running tests' http://127.0.0.1:7899/api/v1/cmd
+curl -fsS http://127.0.0.1:7899/api/v1/state
+```
+
+A batch returns one `ok` or `err <reason>` line per nonblank command. The server processes the entire batch in order. If any line fails, the response is `400` and successful lines still take effect. An all-successful batch returns `200`.
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /api/v1/info` | Service metadata: version, host, uptime, `disk_mount`, `overlay_secs`, config path, loaded boards & overlay status. |
+| `GET /api/v1/info` | Service version, host, `started_at_unix_ms`, `disk_mount`, `overlay_secs`, config path, loaded boards & overlay status. |
 | `GET /api/v1/state` | JSON snapshot: `host_name`, `quiet`, `metrics`, `overlay`, optional `activity`. |
 | `GET /api/v1/log` | Recent 50-event ring buffer (JSON array). |
 | `GET /api/v1/devices` | JSON inventory: live `devices` (with `update_available`) and serial `ports` (`live`, `candidate`, `busy`, `updating`, `ignored`). |
 | `GET /api/v1/events[?client=pulse]` | Server-Sent Events stream emitting `state`, `log`, and `devices` JSON frames. |
 | `POST /api/v1/cmd` | Execute one or more newline-delimited inbound commands (plain text body). |
 | `POST /api/v1/devices/{id}/id` | Send `id` to a live device for 3 s visual identification (also aliased at `/identify`). |
-| `POST /api/v1/devices/{id}/config` | Update per-device `brightness` (`0..=100` → `0..=255`), `brightness_raw` (`0..=255`), `rotation`, `face`, or `quiet`. Returns JSON `{ applied, saved, config_path?, error? }` (`500` if applied in RAM only because saving `suzu.toml` failed). |
+| `POST /api/v1/devices/{id}/config` | Update per-device `brightness` (`0..=100` → `0..=255`), `brightness_raw` (`0..=255`), `rotation`, `face`, or `quiet`. Returns JSON `{ applied, saved, config_path?, error? }` (`500` on save failure after application). |
 | `POST /api/v1/devices/{target}/flash` | Silicon-verify and flash a serial port or live `chip-id` (optional JSON body `{"board":"..."}`). |
 | `GET /app/*` | Optional zero-build static web app (disabled when started with `suzu serve --no-ui`). |
+
+### Event stream
+
+Subscribe to `GET /api/v1/events` using a Server-Sent Events client. Each connection starts with `state`, `log`, and `devices`. Parse each event's data as JSON. Replace the matching view when a new event arrives. The log is a complete recent history, so appending every response would duplicate entries. A graceful shutdown can send `bye`.
+
+### Device settings
+
+POST a JSON object with `Content-Type: application/json` to `/api/v1/devices/{id}/config`. Use the live chip ID from `GET /api/v1/devices`. Omitted settings stay unchanged.
+
+```json
+{"brightness":50,"rotation":90,"quiet":false}
+```
+
+Use either `brightness` or `brightness_raw` in a single request. Read `applied` and `saved` separately. An instance without a configuration path can return `200` with `saved: false`. A failed disk write returns `500` with `applied: true` and `saved: false`. Check the service user's write access before retrying.
+
+[Back to Suzu](../README.md) · [Example producers](../examples/README.md) · [Board guide](bring-your-own-device.md)

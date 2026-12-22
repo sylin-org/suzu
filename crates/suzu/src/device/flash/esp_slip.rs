@@ -298,21 +298,19 @@ impl<S: Read + Write> SlipSession<S> {
                 Err(e) if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock => {}
                 Err(e) => return Err(e.into()),
             }
-            let mut consumed = false;
-            while let Some((payload, used)) = match slip_decode(&self.pending) {
-                Slip::Frame(payload, used) => Some((payload, used)),
-                Slip::Garbage(used) => {
-                    self.pending.drain(..used);
-                    consumed = true;
-                    None
+            loop {
+                match slip_decode(&self.pending) {
+                    Slip::Frame(payload, used) => {
+                        self.pending.drain(..used);
+                        frames.push(payload);
+                    }
+                    Slip::Garbage(used) => {
+                        self.pending.drain(..used);
+                    }
+                    Slip::Incomplete => break,
                 }
-                Slip::Incomplete => None,
-            } {
-                self.pending.drain(..used);
-                frames.push(payload);
-                consumed = true;
             }
-            if consumed || !frames.is_empty() || Instant::now() >= end {
+            if !frames.is_empty() || Instant::now() >= end {
                 break;
             }
         }
@@ -1048,5 +1046,64 @@ mod tests {
         assert!(err.to_string().contains("invalid flash_offset"));
         assert!(!session_err.io.ops_seen.contains(&SPI_ATTACH));
         assert!(session_err.io.flash_begin_calls.is_empty());
+    }
+
+    #[test]
+    fn read_reg_ignores_leading_garbage_bytes_before_slip_frame() {
+        /// Streams a leading chunk of non-SLIP boot/SYNC garbage in one `read()`,
+        /// followed by the real `READ_REG` SLIP reply in a subsequent `read()`.
+        struct ChunkedGarbageRom {
+            chunks: Vec<Vec<u8>>,
+            idx: usize,
+        }
+        impl Read for ChunkedGarbageRom {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.chunks.len() {
+                    return Err(std::io::Error::new(ErrorKind::TimedOut, "no more chunks"));
+                }
+                let src = &self.chunks[self.idx];
+                self.idx += 1;
+                let n = src.len().min(buf.len());
+                buf[..n].copy_from_slice(&src[..n]);
+                Ok(n)
+            }
+        }
+        impl Write for ChunkedGarbageRom {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut reply = vec![0x01, READ_REG, 0x04, 0x00];
+        reply.extend_from_slice(&CHIP_MAGIC_ESP8266.to_le_bytes());
+        reply.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        let slip_reply = slip_encode(&reply);
+
+        // Case 1: garbage arrives in its own read() chunk prior to the SLIP frame.
+        let io = ChunkedGarbageRom {
+            chunks: vec![b"ets Jan  8 2013\r\n".to_vec(), slip_reply.clone()],
+            idx: 0,
+        };
+        let mut session = SlipSession::with_timeouts(io, fast_timeouts());
+        assert_eq!(
+            session.read_reg(CHIP_DETECT_MAGIC_REG).unwrap(),
+            CHIP_MAGIC_ESP8266
+        );
+
+        // Case 2: garbage and valid SLIP frame arrive concatenated in the same read().
+        let mut combined = b"\x00\xffboot noise".to_vec();
+        combined.extend_from_slice(&slip_reply);
+        let io2 = ChunkedGarbageRom {
+            chunks: vec![combined],
+            idx: 0,
+        };
+        let mut session2 = SlipSession::with_timeouts(io2, fast_timeouts());
+        assert_eq!(
+            session2.read_reg(CHIP_DETECT_MAGIC_REG).unwrap(),
+            CHIP_MAGIC_ESP8266
+        );
     }
 }

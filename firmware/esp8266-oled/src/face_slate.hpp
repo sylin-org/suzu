@@ -31,6 +31,13 @@ public:
             return marquee_.holding ? MARQUEE_HOLD_POLL_MS : MARQUEE_STEP_MS;
         }
         if (st == suzu::State::Monitor && !core.overlay().active) {
+            const suzu::ProgressView prog = suzu::read_progress(core);
+            if (prog.active) {
+                if (!prog.has_pct) {
+                    return 60;
+                }
+                return 125;
+            }
             const char* hot = core.get("sys.hot");
             if (hot != nullptr && hot[0] != '\0') {
                 return 125;
@@ -143,12 +150,13 @@ private:
         }
     }
 
-    static void rect(Adafruit_SSD1306& d,
-                     const Layout& lay,
-                     int16_t x,
-                     int16_t y,
-                     int16_t w,
-                     int16_t h) {
+    static void rect_color(Adafruit_SSD1306& d,
+                           const Layout& lay,
+                           int16_t x,
+                           int16_t y,
+                           int16_t w,
+                           int16_t h,
+                           uint16_t color) {
         if (w <= 0 || h <= 0) {
             return;
         }
@@ -170,10 +178,19 @@ private:
             return;
         }
         if (lay.invert) {
-            d.fillRect(128 - y - h, x, h, w, SSD1306_WHITE);
+            d.fillRect(128 - y - h, x, h, w, color);
         } else {
-            d.fillRect(y, 64 - x - w, h, w, SSD1306_WHITE);
+            d.fillRect(y, 64 - x - w, h, w, color);
         }
+    }
+
+    static void rect(Adafruit_SSD1306& d,
+                     const Layout& lay,
+                     int16_t x,
+                     int16_t y,
+                     int16_t w,
+                     int16_t h) {
+        rect_color(d, lay, x, y, w, h, SSD1306_WHITE);
     }
 
     static void line(Adafruit_SSD1306& d,
@@ -411,62 +428,128 @@ private:
         return marquee_.offset_px;
     }
 
+    static void xor_spine_span(Adafruit_SSD1306& d,
+                               const Layout& lay,
+                               int16_t v0,
+                               int16_t v1) {
+        if (v0 < 0) v0 = 0;
+        if (v1 > 128) v1 = 128;
+        if (v1 <= v0) {
+            return;
+        }
+        const int16_t span = static_cast<int16_t>(v1 - v0);
+        const int16_t y = lay.text_flip ? static_cast<int16_t>(128 - v1) : v0;
+        rect_color(d, lay, lay.band_x(), y, 16, span, SSD1306_INVERSE);
+    }
+
     void draw_spine(Adafruit_SSD1306& d,
                     const Layout& lay,
                     const suzu::Core& core,
                     uint32_t now_ms,
                     bool quiet) const {
         const int16_t bx = lay.band_x();
-        if (!core.has_host_name()) {
+        const suzu::ProgressView prog =
+            (core.state() == suzu::State::Monitor && !core.overlay().active)
+                ? suzu::read_progress(core)
+                : suzu::ProgressView{};
+
+        if (!core.has_host_name() && !prog.active) {
             // Subtle 2x2 dot when idle without host name
             rect(d, lay, bx + 7, 3, 2, 2);
             return;
         }
 
-        char buf[suzu::MAX_VAL + 1];
-        const size_t len = sanitize_spine(core.host_name(), buf, sizeof(buf));
-        if (len == 0) {
-            return;
+        // Toggle spine text every 3.5 s between host name and active progress label.
+        char raw_text[suzu::MAX_VAL + 16] = {};
+        const bool show_prog_text =
+            prog.active && (!core.has_host_name() || ((now_ms / 3500u) % 2u) == 1u);
+        if (show_prog_text) {
+            if (prog.waiting && prog.has_pct) {
+                std::snprintf(raw_text, sizeof(raw_text), "WAIT %s %u%%",
+                              prog.label, static_cast<unsigned>(prog.pct));
+            } else if (prog.waiting) {
+                std::snprintf(raw_text, sizeof(raw_text), "WAIT %s", prog.label);
+            } else if (prog.has_pct) {
+                std::snprintf(raw_text, sizeof(raw_text), "%s %u%%",
+                              prog.label, static_cast<unsigned>(prog.pct));
+            } else {
+                std::snprintf(raw_text, sizeof(raw_text), "%s", prog.label);
+            }
+        } else {
+            std::snprintf(raw_text, sizeof(raw_text), "%s", core.host_name());
         }
 
-        const int32_t offset_px = update_marquee(buf, len, now_ms, quiet);
-        const int16_t v_min = SPINE_PAD;
-        const int16_t v_max = SPINE_PAD + SPINE_VIEW_PX - 1;
+        char buf[suzu::MAX_VAL + 16];
+        const size_t len = sanitize_spine(raw_text, buf, sizeof(buf));
+        if (len > 0) {
+            const int32_t offset_px = update_marquee(buf, len, now_ms, quiet);
+            const int16_t v_min = SPINE_PAD;
+            const int16_t v_max = SPINE_PAD + SPINE_VIEW_PX - 1;
 
-        for (size_t i = 0; i < len; ++i) {
-            const int32_t glyph_v =
-                static_cast<int32_t>(v_min) +
-                static_cast<int32_t>(i * profont12::CHAR_W) - offset_px;
-            if (glyph_v + profont12::CHAR_W <= v_min) {
-                continue;
-            }
-            if (glyph_v > v_max) {
-                break;
-            }
-            const uint8_t ch = static_cast<uint8_t>(buf[i]);
-            const uint8_t idx = (ch >= profont12::FIRST_CH && ch <= profont12::LAST_CH)
-                                    ? static_cast<uint8_t>(ch - profont12::FIRST_CH)
-                                    : static_cast<uint8_t>('?' - profont12::FIRST_CH);
-            const size_t base = static_cast<size_t>(idx) * profont12::CHAR_H;
-            for (int16_t row = 0; row < profont12::CHAR_H; ++row) {
-                const uint8_t bits = pgm_read_byte(&profont12::BITMAPS[base + row]);
-                if (bits == 0) {
+            for (size_t i = 0; i < len; ++i) {
+                const int32_t glyph_v =
+                    static_cast<int32_t>(v_min) +
+                    static_cast<int32_t>(i * profont12::CHAR_W) - offset_px;
+                if (glyph_v + profont12::CHAR_W <= v_min) {
                     continue;
                 }
-                for (int16_t col = 0; col < profont12::CHAR_W; ++col) {
-                    if (bits & (0x80u >> col)) {
-                        const int32_t v = glyph_v + col;
-                        if (v < v_min || v > v_max) {
-                            continue;
-                        }
-                        const int16_t vi = static_cast<int16_t>(v);
-                        if (lay.text_flip) {
-                            px(d, lay, bx + 1 + row, 127 - vi);
-                        } else {
-                            px(d, lay, bx + 14 - row, vi);
+                if (glyph_v > v_max) {
+                    break;
+                }
+                const uint8_t ch = static_cast<uint8_t>(buf[i]);
+                const uint8_t idx = (ch >= profont12::FIRST_CH && ch <= profont12::LAST_CH)
+                                        ? static_cast<uint8_t>(ch - profont12::FIRST_CH)
+                                        : static_cast<uint8_t>('?' - profont12::FIRST_CH);
+                const size_t base = static_cast<size_t>(idx) * profont12::CHAR_H;
+                for (int16_t row = 0; row < profont12::CHAR_H; ++row) {
+                    const uint8_t bits = pgm_read_byte(&profont12::BITMAPS[base + row]);
+                    if (bits == 0) {
+                        continue;
+                    }
+                    for (int16_t col = 0; col < profont12::CHAR_W; ++col) {
+                        if (bits & (0x80u >> col)) {
+                            const int32_t v = glyph_v + col;
+                            if (v < v_min || v > v_max) {
+                                continue;
+                            }
+                            const int16_t vi = static_cast<int16_t>(v);
+                            if (lay.text_flip) {
+                                px(d, lay, bx + 1 + row, 127 - vi);
+                            } else {
+                                px(d, lay, bx + 14 - row, vi);
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        // Overlay the yellow ribbon itself as an XOR progress bar (zero metric area lost).
+        if (prog.active) {
+            if (prog.has_pct) {
+                int16_t fill = static_cast<int16_t>((static_cast<int32_t>(prog.pct) * 128) / 100);
+                if (prog.pct > 0 && fill < 4) {
+                    fill = 4;
+                }
+                xor_spine_span(d, lay, 0, fill);
+            } else if (prog.waiting) {
+                if (quiet) {
+                    xor_spine_span(d, lay, 0, 12);
+                } else if ((now_ms % 1200u) < 650u) {
+                    xor_spine_span(d, lay, 0, 128);
+                }
+            } else {
+                // Indeterminate running: smooth 28 px ping-pong XOR pill along the spine.
+                constexpr int16_t PILL_W = 28;
+                constexpr int16_t SPAN = 128 - PILL_W;
+                int16_t pos = 0;
+                if (!quiet) {
+                    const uint32_t step = (now_ms / 18u) % static_cast<uint32_t>(SPAN * 2);
+                    pos = (step <= static_cast<uint32_t>(SPAN))
+                              ? static_cast<int16_t>(step)
+                              : static_cast<int16_t>(SPAN * 2 - step);
+                }
+                xor_spine_span(d, lay, pos, static_cast<int16_t>(pos + PILL_W));
             }
         }
     }
@@ -707,26 +790,13 @@ private:
             }
         }
 
-        // Check for progress.* footer
-        const suzu::Entry* progress = nullptr;
-        for (size_t i = 0; i < core.entry_count(); ++i) {
-            const suzu::Entry* e = core.entry(i);
-            if (e != nullptr && std::strncmp(e->key, "progress.", 9) == 0 && e->val[0] != '\0') {
-                progress = e;
-                break;
-            }
-        }
-
-        // Adaptive layout:
-        // - If progress.* is active: cap to 3 rows (36 px each) + progress footer.
-        // - If 4 sys.* metrics are present (e.g. CPU/MEM/DISK/GPU): compact 4 rows (32 px each, 10x16 digits).
-        // - Otherwise (<=3 rows, e.g. headless server without GPU): airy 3 rows (42 px each, 12x22 digits).
-        if (progress != nullptr && row_count > 3) {
-            row_count = 3;
-        }
-        const bool compact = (progress == nullptr && row_count == 4);
-        const int16_t row_h = (progress != nullptr) ? 36 : (compact ? 32 : 42);
-        const int16_t num_off = (progress != nullptr) ? 10 : (compact ? 11 : 13);
+        // Adaptive blue-area layout (progress lives in the yellow XOR ribbon so
+        // all 4 sys.* metrics always keep full real estate):
+        // - 4 sys.* metrics (e.g. CPU/MEM/DISK/GPU): compact 4 rows (32 px each, 10x16 digits).
+        // - <=3 rows (e.g. headless server without GPU): airy 3 rows (42 px each, 12x22 digits).
+        const bool compact = (row_count == 4);
+        const int16_t row_h = compact ? 32 : 42;
+        const int16_t num_off = compact ? 11 : 13;
 
         const char* hot_csv = core.get("sys.hot");
         const bool blink_off = suzu::hot_blink_hidden(now_ms, quiet);
@@ -751,27 +821,6 @@ private:
                 int16_t vx = lay.num_u() + (CANVAS_W - 4 - vw) + dx;
                 if (vx < lay.num_u()) vx = lay.num_u();
                 text_at(d, lay, vx, y + (compact ? 14 : 18) + dy, vbuf, vlen, 1);
-            }
-        }
-
-        if (progress != nullptr) {
-            const char* sub = progress->key + 9;
-            const char* cap = (sub[0] != '\0' && std::strcmp(sub, "pct") != 0 &&
-                               std::strcmp(sub, "value") != 0)
-                                  ? sub
-                                  : "PROGRESS";
-            centered(d, lay, 110 + dy, cap, 1, dx);
-
-            const ParsedMetric pm = parse_metric(progress->val);
-            if (pm.has_pct) {
-                char pct_buf[8];
-                std::snprintf(pct_buf, sizeof(pct_buf), "%d%%", static_cast<int>(pm.pct));
-                centered(d, lay, 117 + dy, pct_buf, 1, dx);
-                int16_t bar_w = static_cast<int16_t>((pm.pct * 39) / 100);
-                if (bar_w < 1) bar_w = 1;
-                rect(d, lay, lay.num_u() + 4 + dx, 125 + dy, bar_w, 1);
-            } else {
-                centered(d, lay, 118 + dy, progress->val, 1, dx);
             }
         }
     }

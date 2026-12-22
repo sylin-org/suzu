@@ -42,15 +42,9 @@ private:
 
         MetricItem items[4]{};
         const size_t count = collect_metrics(core, items);
-        const suzu::Entry* progress_entry = find_progress(core);
-        const bool has_progress = (progress_entry != nullptr);
-        const int16_t body_bot = has_progress ? static_cast<int16_t>(h - 19) : h;
 
         if (count == 0) {
-            render_aurora_sky(canvas, buf, 24, body_bot, now_ms, core.quiet());
-            if (has_progress) {
-                render_progress_strip(canvas, progress_entry);
-            }
+            render_aurora_sky(canvas, buf, 24, h, now_ms, core.quiet());
             return;
         }
 
@@ -66,7 +60,7 @@ private:
         canvas.fillRect(0, 24, w, static_cast<int16_t>(h - 24), COL_BG);
 
         const int16_t top = 29;
-        const int16_t bottom = has_progress ? static_cast<int16_t>(h - 21) : static_cast<int16_t>(h - 6);
+        const int16_t bottom = static_cast<int16_t>(h - 6);
         const int16_t avail_h = static_cast<int16_t>(bottom - top);
         const int16_t margin_x = portrait ? 6 : 10;
         const int16_t avail_w = static_cast<int16_t>(w - 2 * margin_x);
@@ -166,10 +160,6 @@ private:
                     ++slot;
                 }
             }
-        }
-
-        if (has_progress) {
-            render_progress_strip(canvas, progress_entry);
         }
     }
 

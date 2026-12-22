@@ -4,7 +4,7 @@
 
 # Suzu (鈴)
 
-**A tiny, plug-and-play presence display service for any computer.**
+**See what your computer is doing at a glance.**
 
 [![CI](https://github.com/sylin-org/suzu/actions/workflows/ci.yml/badge.svg)](https://github.com/sylin-org/suzu/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/sylin-org/suzu)](https://github.com/sylin-org/suzu/releases/latest)
@@ -14,200 +14,157 @@
 
 </div>
 
-Plug a cheap USB display into a server or workstation — or open a console monitor with `suzu pulse` — and get live machine status and timed service alerts out of the box, with zero configuration.
+Suzu shows machine health, work in progress, and short alerts on a USB display, in a terminal, or in your browser. Leave a backup running, glance over to check its progress, and see when it finishes or needs your attention.
 
-## How It Works
+The native executable includes the web app and firmware for three boards. It runs offline, listens on loopback, and needs no account, database, or cloud service. Live readings, activities, and the last 50 events stay in memory.
 
-1. **Install and run the service:** `suzu serve` binds `127.0.0.1:7899` with zero config.
-2. **Plug in a supported USB display:** `suzu list` shows live and candidate ports. New or non-Suzu boards are never flashed blindly — confirm once via `suzu setup`, `suzu setup auto`, or the **Flash** button in `/app/`. Confirmed Suzu devices auto-update hands-free whenever newer firmware is embedded.
-3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU (Windows PDH, Linux AMD/DRM sysfs, Linux NVIDIA `nvidia-smi`), and any custom metrics — with immediate in-place hot-number blinking at ≥ 90% (configurable via `[alerts]` in `suzu.toml`, plus black/orange annunciator panes on color displays) instead of covering the screen.
-4. **Idle mode:** When the host powers down or `suzu serve` stops while USB power remains, displays glide into an ambient idle animation while retaining the server name in RAM until power is lost or the board is unplugged. Fresh power-on starts in unnamed idle.
-5. **Hardware controls (RAM-only devices, host-persisted):** Supported boards with physical buttons (`esp32-tdisplay`: `GPIO 0` rotation + `GPIO 35` face; `esp8266-oled`: `FLASH`/`GPIO 0` rotation) report changes back to `suzu serve`, which syncs `/app/` live and saves per-device choices atomically to `suzu.toml` (`%APPDATA%\suzu\suzu.toml` on Windows, `~/.config/suzu/suzu.toml` on Linux/macOS) — zero flash wear on the display itself.
-6. **Work in progress & timed event overlays:** Any script, build, cron job, or AI agent can report live progress (with optional percentage or `wait` state — auto-expiring after 30 s if the producer disappears) and emit timed completion alerts:
-   ```sh
-   suzu progress backup 42% "Uploading snapshots"
-   suzu progress agent wait "Approve deploy?"
-   suzu progress backup done "Finished in 42s"
-   suzu run backup -- restic backup /data    # transparent even if suzu serve is stopped
-   suzu warn cpu.load 96
-   ```
-7. **Zero-hardware displays & offline demo:** Run `suzu demo` (or `suzu demo --web`) to try the full monitoring, progress, hot-blinking, overlay, recovery, and idle sequence offline with zero hardware and zero changes to your live daemon or `suzu.toml`. For live hosts, run `suzu pulse` (or `suzu pulse <ssh-host>` over loopback SSH) or `suzu launch` to open `http://127.0.0.1:7899/app/`.
+[Install](#install) · [Use a USB display](#use-a-usb-display) · [Recipes](examples/README.md) · [Configuration](docs/configuration.md) · [Protocol](docs/protocol.md) · [Build from source](docs/building.md)
 
-## Try Suzu Without Hardware
+## Try it without hardware
+
+Start the loopback service and open either the terminal monitor (`suzu pulse`) or the browser dashboard (`suzu launch` / `http://127.0.0.1:7899/app/`).
 
 ```sh
-suzu demo           # opens the live Pulse TUI against an isolated synthetic host
-suzu demo --web     # opens the /app/ web dashboard (switch faces: Aurora, Spark, Focus, Slate)
+suzu serve          # Starts the local loopback service on 127.0.0.1:7899.
+suzu pulse          # Full-screen terminal display. Press q or Esc to exit.
+suzu launch         # Opens the browser dashboard (virtual displays + live state).
 ```
 
-`suzu demo` binds an ephemeral loopback port (`127.0.0.1:0`), skips serial discovery, and never touches `suzu.toml` — safe to run even beside a live `suzu serve`. Each 24-second loop walks through:
-1. **Normal monitoring** — calm CPU, RAM, Disk, and GPU readings + rolling sparklines.
-2. **Work in progress** — determinate build progress (`25% → 58%`), preempted by an agent `waiting` for approval (`Approve deploy?`), then finishing with a timed `ok` overlay (`Release ready`).
-3. **Hot threshold & warning** — CPU jumps to `94%` (blinking numeral + black/orange pane) alongside a timed `warn` overlay.
-4. **Recovery & idle** — CPU cools, hot indicator clears, `ok` recovery flashes, then enters quiet/idle mode before looping.
-
-Ready to connect scripts, builds, backups, or coding agents? See the copy-pasteable local recipes in [`examples/`](examples/README.md).
-
-## Supported Displays
-
-All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only) and auto-embedded from [`devices/`](devices/) directly into the `suzu` binary. Want to add your own display? See [`docs/bring-your-own-device.md`](docs/bring-your-own-device.md) — drop-in `devices/` overlays work with zero Rust recompilation and double as ready-to-PR board packs.
-
-| Board ID | Hardware | Built-in Face | Highlights |
-| --- | --- | --- | --- |
-| `esp8266-oled` | ESP8266 + 128×64 dual-color SSD1306 OLED | **Slate** | Adaptive 3↔4 row GPU layout, pixel-exact ProFont 12 spine with smooth 1 px marquee & 5 s end holds, ±1 px burn-in orbit, `FLASH` (`GPIO 0`) button cycles `0°/90°/180°/270°` rotation & persists to `suzu.toml` |
-| `esp32-tdisplay` | LilyGO T-Display ESP32 (240×135 ST7789 TFT) | **Aurora**, **Spark**, **Focus** | Physical buttons cycle rotation (`GPIO 0`: `0°/90°/180°/270°`, adaptive landscape/portrait) and faces (`GPIO 35`: `aurora`/`spark`/`focus`), persisted to `suzu.toml` automatically, midnight aurora idle, WiFi/BT stripped |
-| `rp2040-matrix` | Waveshare RP2040 5×5 WS2812 RGB Matrix | **Lake** | Load-reactive fireflies (speed & color track `sys.*`), dynamic water glow, expanding overlay ripples, hands-free UF2 updates |
-| *(no hardware)* | Any terminal or browser | **Pulse** / **`/app/`** | Full-screen `suzu pulse` TUI (local or over SSH); zero-build Sylin Night-Garden `/app/` web app (At a glance, Displays, Status, Settings, About) |
+To exercise work-in-progress bars, waiting-for-input states, and timed overlays locally, run any sample script in [examples/](examples/README.md).
 
 ## Install
 
-### Linux (`x86_64`, 32-bit `i686`, `aarch64`)
+These instructions describe **0.4.1**. Check `suzu --version` if a command is missing. To run this checkout directly, use `cargo run --locked -- serve` from the repository root.
 
-Works on Debian 12/13, Ubuntu 22.04+, Pop!_OS, Arch/CachyOS, Fedora, Bluefin / Fedora Atomic (SELinux Enforcing), Alpine, and Void Linux (`systemd`, `OpenRC`, or `runit`):
+### Native executable
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/linux/install.sh | sh
-```
+Download the [release archive](https://github.com/sylin-org/suzu/releases) for your system. You can copy it to an offline computer and run the extracted executable directly. Put it on your `PATH` to use the shorter commands in this guide.
 
-Or from a downloaded release tarball (installs `/usr/local/bin/suzu`, udev rules, `suzu-hw` group, SELinux label, and enables `suzu@<user>.service`):
-
-```sh
-tar -xzf suzu-linux-x86_64.tar.gz && cd suzu-linux-x86_64 && ./install.sh
-```
-
-Uninstall cleanly with `suzu install --uninstall` (or `./install.sh --uninstall`).
-
-### Homebrew (Linux / Bluefin / Fedora Atomic)
-
-```sh
-brew install sylin-org/tap/suzu
-suzu install    # explains what your OS needs (udev, SELinux, systemd) and offers to run with sudo
-```
-
-### Windows (`x86_64`)
+**Windows x86-64** · Extract `suzu-windows-x86_64.zip` and run this from the extracted folder in PowerShell.
 
 ```powershell
-irm https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/windows/install.ps1 | iex
+.\suzu.exe serve
 ```
 
-Or run `suzu install` from any downloaded `suzu.exe` (no Administrator rights needed — installs into `%LOCALAPPDATA%\Programs\Suzu`, updates your User `PATH`, creates the **Suzu Dashboard** Start Menu shortcut, and optionally registers a login task; `--uninstall` removes everything cleanly).
-
-### Cargo (`crates.io`) — Linux, FreeBSD, macOS, Windows
+**Linux** · Choose `x86_64`, `i686` (32-bit x86), or `aarch64` (ARM64). For example, on x86-64 run the following.
 
 ```sh
-cargo install suzu
-suzu install    # optional: set up udev/rc.d/PATH/background service interactively
+tar -xzf suzu-linux-x86_64.tar.gz
+cd suzu-linux-x86_64
+./suzu serve
 ```
 
-Self-contained — includes the `/app/` web UI, all `devices/*/` manifests, and embedded C++ board firmwares. On FreeBSD, `suzu install` adds your user to `dialer` and registers a native `/usr/local/etc/rc.d/suzu` service.
+### Package managers
 
-### npm (`@sylin-org/suzu`)
+Choose one installation method. Package managers need access to their package sources during installation. The [npm launcher](packaging/npm/README.md) uses Node.js to start the native executable.
 
-```sh
-npm install -g @sylin-org/suzu
-suzu install    # optional: set up OS permissions & background service
-suzu serve
-
-# Or run on demand without installing globally:
-npx @sylin-org/suzu pulse
-```
-
-## Commands
-
-| Command | Purpose |
+| Method | Command |
 | --- | --- |
-| `suzu serve [--no-ui] [--no-auto-update] [--config PATH] [--devices-dir DIR] [--firmware-dir DIR]` | Run the loopback daemon on `127.0.0.1:7899` |
-| `suzu demo [--web] [--no-open] [--once]` | Try Suzu offline without hardware (isolated ephemeral server + synthetic storyboard on Pulse or `/app/`) |
-| `suzu launch [--host URL]` | Open the Suzu web UI (`/app/`) in your default browser when available |
-| `suzu pulse [this \| <ssh-host>]` | Full-screen responsive terminal monitor (local or over loopback SSH tunnel) |
-| `suzu install [--dry-run] [--yes] [--uninstall]` | Transparent OS setup (udev/SELinux/systemd/OpenRC on Linux, `dialer` + `rc.d` on FreeBSD, PATH/Start Menu on Windows, LaunchAgent on macOS) |
-| `suzu doctor [--devices-dir DIR]` | Check daemon health, `PATH`, board overlays, and serial permissions/conflicts |
-| `suzu list` | List live Suzu devices and candidate/busy ports |
-| `suzu boards [--devices-dir DIR]` | List all supported boards (built-in + local overlay directories) |
-| `suzu validate [PATH] [--firmware-src DIR]` | Validate board packs offline (manifest, capabilities, binary magic, overlay load, firmware source version) |
-| `suzu setup` / `suzu setup auto` / `suzu setup --probe-only` | Safe silicon-verified onboarding, flashing, and tuning |
-| `suzu progress <id> [pct%\|wait\|done\|fail\|clear] [label…]` | Report ephemeral work in progress (`waiting` beats `running`, 30 s TTL, auto-returns to monitoring) |
-| `suzu info\|ok\|warn\|error <key> [text…]` | Emit a timed overlay event |
-| `suzu set <key> <value…>` / `suzu del <key>` | Set or clear a custom monitor metric |
-| `suzu run <key> -- <command…>` | Transparent command wrapper; shows live progress + `done`/`fail` overlay (runs normally if daemon is offline) |
-| `suzu state` / `suzu log` / `suzu quiet on\|off` | Inspect state, recent 50 events, or toggle quiet mode |
-| `suzu mcp` | Lightweight stdio MCP server (`suzu_cmd`) |
-| `suzu -` | Execute newline-delimited commands from stdin |
+| Cargo on Windows, Linux, macOS, or FreeBSD | `cargo install suzu` |
+| Homebrew on Linux | `brew install sylin-org/tap/suzu` |
+| npm on Windows or Linux | `npm install -g @sylin-org/suzu` |
+| Run Pulse through npm | `npx @sylin-org/suzu pulse` |
 
-## HTTP API & MCP
+### Optional system setup
 
-`suzu serve` listens on loopback only (`127.0.0.1:7899`) and splits the API (`/api/v1/*`) from the optional static web app (`/app/*`, disable with `--no-ui`). See [`docs/protocol.md`](docs/protocol.md) for the full wire and HTTP reference.
+Run `suzu install --dry-run` to inspect the plan, then `suzu install` to apply it. From an extracted archive, use `.\suzu.exe` or `./suzu` in place of `suzu`.
 
-- `GET /api/v1/info` — service version, uptime, config path, loaded boards, and overlay status
-- `GET /api/v1/state` — current hostname, metrics, quiet flag, and active overlay
-- `GET /api/v1/log` — recent 50-event ring buffer
-- `GET /api/v1/devices` — live devices and candidate/busy/updating USB ports
-- `GET /api/v1/events` — Server-Sent Events stream (`state`, `log`, `devices`)
-- `POST /api/v1/cmd` — execute newline-delimited commands (`warn disk.root 94%`)
-- `POST /api/v1/devices/{id}/id` — visually identify a physical unit for 3 s
-- `POST /api/v1/devices/{id}/config` — update per-device brightness, rotation, face, or quiet mode (persisted to `suzu.toml`)
-- `POST /api/v1/devices/{target}/flash` — silicon-verify and flash a port or device
-- `suzu mcp` — stdio MCP server exposing the same command grammar as `suzu_cmd`
+| System | What the native installer can configure |
+| --- | --- |
+| Windows | Per-user install, PATH and Start menu shortcut. Add `--auto-start` for a sign-in task. |
+| Linux | USB permissions, udev rules, SELinux labels where applicable, and a systemd, OpenRC, or runit service. Use the native installer for Void Linux with runit. |
+| FreeBSD | `dialer` group membership and an rc.d service |
+| macOS | A per-user LaunchAgent |
 
-## Build from Source & Cross-Compile
+Use `--no-service` to skip background service setup or `suzu install --uninstall` to remove the native installation. The [Linux](packaging/linux/install.sh) and [Windows](packaging/windows/install.ps1) installer scripts are also available.
 
-Prebuilt C++ board firmwares are committed under `devices/<board-id>/` and embedded into the `suzu` binary, so you only need Rust (plus Docker for Linux cross-builds).
+## Monitor your computer
 
-### 1. Set up the dev environment
-
-```powershell
-# Windows (pass -WithFirmware to also install PlatformIO)
-.\scripts\setup-dev.ps1
-```
+If a background service is already running, skip the first command. Otherwise, start Suzu in a terminal and leave it running.
 
 ```sh
-# Linux (pass --with-firmware for PlatformIO, --with-i686 for 32-bit cross deps)
-./scripts/setup-dev.sh
+suzu serve
 ```
 
-### 2. Build release binaries & clean `target/`
+Open [the local dashboard](http://127.0.0.1:7899/app/) or run `suzu launch` in another terminal. For a full-screen terminal view, run `suzu pulse`. To view another machine running Suzu through your own SSH connection, use `suzu pulse <ssh-host>`.
 
-All build scripts stage stripped binaries, release archives, and `SHA256SUMS.txt` into `dist/` and **automatically clean up Rust's `target/` directory** afterwards (pass `-KeepTarget` / `--keep-target` to retain it):
+### Report a task
 
-```powershell
-.\scripts\build.ps1                       # Windows x86_64 release & clean target/
-.\scripts\build.ps1 -Target fleet         # windows-x86_64 + linux-x86_64 + 32-bit linux-i686
-.\scripts\build.ps1 -Target all           # Adds linux-aarch64
-.\scripts\build.ps1 -CleanOnly -PurgeCaches
-```
+With the dashboard visible, run these commands one at a time. The same ID updates the same activity.
 
 ```sh
-./scripts/build.sh                        # Host Linux release & clean target/
-./scripts/build.sh --target fleet         # linux-x86_64 + 32-bit linux-i686
-./scripts/build.sh --target all           # Adds linux-aarch64
-./scripts/build.sh --clean-only --purge-caches
+suzu progress backup 42% "Copying photos"
+suzu progress backup wait "Connect the archive drive"
+suzu progress backup 85% "Verifying files"
+suzu progress backup done "Backup complete"
 ```
 
-Linux targets compile as **fully static musl binaries** (`x86_64-unknown-linux-musl`, `i686-unknown-linux-musl`, `aarch64-unknown-linux-musl`) with zero `libudev` or glibc runtime dependencies — one binary runs across **Alpine Linux**, Debian 12/13, Ubuntu, Fedora / Bluefin, Arch / CachyOS, and 32-bit x86 hardware (such as Intel Atom thin clients and laptops).
+A waiting activity takes priority over running work. The originating tool handles the decision. Refresh long-running activities within 30 seconds or they expire. Use `fail` to report an error or `clear` to remove the activity quietly.
 
-### 3. Publish a Release (GitHub, crates.io, npm, Homebrew)
+To wrap a command, try `suzu run tests -- cargo test` in a Rust project. Suzu reports the start and outcome and refreshes the activity every 10 seconds. The command still runs if the service is unavailable. Part of the command line appears on displays, so keep sensitive arguments out of it. See [exit status behavior](docs/compatibility.md) and [backup, build, and agent examples](examples/README.md).
 
-All publish commands run in **Plan (dry-run) mode by default** and require `--execute` to touch remote registries:
+### Choose what deserves attention
 
-```powershell
-.\scripts\build.ps1 -Target all
-.\scripts\publish.ps1 prepare-npm         # Bake SHA-256 checksums, run launcher tests, npm pack
-.\scripts\publish.ps1 crate               # Dry-run crates.io package & verify (--execute to publish)
-.\scripts\publish.ps1 github              # Print GitHub Release plan (--execute to create draft)
-.\scripts\publish.ps1 npm                 # Print npm plan (--execute to publish; checks GitHub Release first)
-.\scripts\publish.ps1 homebrew            # Print Homebrew tap formula plan (--execute to update ../homebrew-tap)
-```
+| What you want | Command |
+| --- | --- |
+| Show a short message | `suzu ok backup "Archive verified"` |
+| Warn about a problem | `suzu warn storage "Low space"` |
+| Show a custom reading in the dashboard | `suzu set backup.age "12 minutes"` |
+| Remove the reading | `suzu del backup.age` |
+| Dim supported displays or resume normal brightness | `suzu quiet on` or `suzu quiet off` |
+| Read current state or recent events | `suzu state` or `suzu log` |
 
-## Architecture
+An event appears for six seconds by default. A lower-severity event goes into the log without interrupting a more serious message. A hot CPU, memory, disk, or GPU reading is different. At 90% by default, supported displays highlight the value in place. It clears at 85% or below. [Configure thresholds, disk selection, and timing](docs/configuration.md).
 
-Suzu is a single-binary **5-context DDD monolith** — see [`DESIGN.md`](DESIGN.md), [`docs/protocol.md`](docs/protocol.md), [`docs/compatibility.md`](docs/compatibility.md), and [`examples/README.md`](examples/README.md).
+## Use a USB display
 
-- **`snapshot`** — Pure in-memory state core (`watch<Arc<Snapshot>>`): hostname, expiring metrics, severity-aware timed overlay, 50-event ring, per-device config.
-- **`sensor`** — Built-in OS metrics capture (CPU, RAM, disk, Windows/Linux GPU).
-- **`ingest`** — Loopback HTTP API (`/api/v1/*`), optional static web app (`/app/*`), command parser, MCP.
-- **`device`** — Embedded `devices/*/board.toml` manifest + local `devices/` runtime overlays, USB discovery, silicon-fingerprinted flashing & auto-update, active device handlers (USB serial, SSE streams, `suzu pulse`).
-- **`composer`** — Watches `Snapshot` and dispatches rate-quantized, capability-filtered deltas to active devices.
+The service discovers supported boards over USB. A terminal or browser works without a board.
 
-## License
+| Board ID | Hardware | What you see |
+| --- | --- | --- |
+| `esp8266-oled` | ESP8266 with 128×64 SSD1306 OLED | **Slate** shows the hostname and three or four readings. The FLASH button rotates the view. |
+| `esp32-tdisplay` | LilyGO T-Display ESP32 with 240×135 ST7789 TFT | **Aurora** shows cards, **Spark** adds history, and **Focus** emphasizes the busiest metric. GPIO 0 rotates the view and GPIO 35 changes the face. |
+| `rp2040-matrix` | Waveshare RP2040 5×5 WS2812 RGB matrix | **Lake** turns load into moving lights and events into ripples. |
 
-MIT. See [`LICENSE`](LICENSE).
+For full activity labels, percentages, and waiting status, use Pulse or the dashboard. The bundled ESP faces show one progress field and can show an ID or count instead of the label. The matrix has no text display.
+
+1. Run `suzu boards` to see the catalog and `suzu list` to see what the running service detects. A **live** display is ready to use.
+2. For a **candidate**, verify the board model and port. Run `suzu setup` for interactive setup or choose **Flash** in the dashboard. Flashing replaces the firmware on the selected board. A matching USB adapter alone does not identify the display.
+3. Use **Identify** in the dashboard to locate a live unit. Adjust its brightness, rotation, or face. Suzu saves device preferences on the host, including supported button changes.
+
+Confirmed Suzu boards can update automatically from a newer local firmware image. Start with `suzu serve --no-auto-update` to disable that behavior. **`suzu setup auto` can flash multiple matching candidates without another prompt.** Use `suzu setup --probe-only --port <PORT>` to inspect a target without writing firmware. Probing can reset the board.
+
+If USB power remains after the host goes away, the display returns to an idle animation on shutdown or after 30 seconds of silence. It retains the hostname in RAM until power is lost.
+
+## Command reference
+
+Run `suzu --help` to list commands or `suzu <command> --help` for options. Client commands use `127.0.0.1:7899` unless you supply `--host`.
+
+| Task | Commands |
+| --- | --- |
+| Run locally | `serve`, `launch`, `pulse` |
+| Set up the host | `install`, `doctor` |
+| Manage displays | `boards`, `list`, `setup`, `validate` |
+| Report work | `progress`, `run` |
+| Send events | `info`, `ok`, `warn`, `error` |
+| Change or inspect state | `set`, `del`, `quiet`, `state`, `log` |
+| Connect a producer | `suzu -` reads lines from stdin. `suzu mcp` exposes `suzu_cmd` over stdio. |
+
+See the [protocol reference](docs/protocol.md#5-producer-commands) for the command grammar, HTTP examples, and live event stream.
+
+## Troubleshooting
+
+| Symptom | First check |
+| --- | --- |
+| Connection refused | Run `suzu state`. Start `suzu serve` if needed. |
+| Address already in use | Check whether the installer already started the service. Use the existing instance. |
+| Dashboard unavailable but `suzu state` works | Check for `serve --no-ui`. Pulse and the API still work. |
+| A board is missing or busy | Check the USB data cable, close other serial monitors, and run `suzu doctor` to inspect permissions and conflicts. |
+| Preferences disappear after restart | Check the active [configuration path](docs/configuration.md) and whether the service user can write there. |
+
+## Reference and development
+
+- [Commands, HTTP, SSE, MCP, and serial protocol](docs/protocol.md) · [Compatibility and upgrades](docs/compatibility.md)
+- [Add a display](docs/bring-your-own-device.md) · [Shared firmware core](firmware/suzu_core/README.md)
+- [Build, test, and package Suzu](docs/building.md) · [Design principles](DESIGN.md) · [Roadmap](ROADMAP.md)
+- [MIT license](LICENSE)

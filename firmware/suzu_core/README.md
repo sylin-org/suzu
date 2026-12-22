@@ -4,7 +4,7 @@
 
 ## Design Guarantees
 
-- **Zero heap allocation:** No `new`, `malloc`, `std::string`, or `std::vector` in `suzu_core.hpp` / `suzu_core.cpp`. All tables and line buffers use fixed-size `char` arrays (`SUZU_MAX_LINE_BYTES=128`, `SUZU_MAX_ENTRIES=16`, `SUZU_MAX_KEY=32`, `SUZU_MAX_VAL=64`; overridable at compile time up to `256`).
+- **Zero heap allocation:** No `new`, `malloc`, `std::string`, or `std::vector` in `suzu_core.hpp` / `suzu_core.cpp`. All tables and line buffers use fixed-size `char` arrays (`SUZU_MAX_LINE_BYTES=128`, `SUZU_MAX_ENTRIES=16`, `SUZU_MAX_KEY=32`, `SUZU_MAX_VAL=64`; compile-time ranges are 64–256 line bytes, 1–64 entries, 8–64 key bytes, and 16–256 value bytes).
 - **Zero board/SDK dependencies:** No Arduino, ESP, or Pico headers. Compiles identically with a desktop C++17 compiler and PlatformIO toolchains.
 - **3-state RAM-only machine:**
   - `State::UnnamedIdle` — fresh boot (`has_host_name == false`), emits `hi` every 2 s (and immediately on entering idle).
@@ -13,6 +13,10 @@
 - **Atomic `snap`..`put`..`end`:** Buffers incoming snapshot lines in staging (abandoned after 1 s or on `del`/`evt`/`bye`) and swaps atomically on `end`.
 - **Severity-preempting overlays:** `evt <level> <key> [text]` stays active for 6 s (`Info < Ok < Warn < Error`; preempted only when expired or `new_level >= active_level`). `id` stays active for 3 s.
 - **Burn-in helpers:** `bounce_scroll_offset()` computes a deterministic ping-pong scroll offset (suppressed when `quiet == true` or text fits).
+
+## Rendering activity and thresholds
+
+Read `progress.label`, `progress.state`, and optional `progress.pct` by name. A waiting activity can replace a running one. `progress.count` is the number of live activities, so treating the first `progress.*` value as a percentage can show the wrong number. Use `sys.hot` to identify affected readings and `hot_blink_hidden(now_ms, core.quiet())` to time their blink. See the [wire protocol](../../docs/protocol.md) for details.
 
 ## Desktop Verification
 
@@ -29,7 +33,7 @@ g++ -std=c++17 -Wall -Wextra -Werror -pedantic \
 
 ```powershell
 # Windows (MSVC Developer Command Prompt)
-cl /nologo /std:c++17 /EHsc /W4 /WX firmware\suzu_core\suzu_core.cpp firmware\suzu_core\test_suzu_core.cpp /Fe:test_suzu_core.exe
+cl /nologo /utf-8 /std:c++17 /EHsc /W4 /WX firmware\suzu_core\suzu_core.cpp firmware\suzu_core\test_suzu_core.cpp /Fe:test_suzu_core.exe
 .\test_suzu_core.exe
 ```
 

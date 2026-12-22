@@ -16,7 +16,7 @@ constexpr uint8_t DEFAULT_BRIGHTNESS = 76;     // ~30% of 255
 constexpr uint8_t QUIET_MAX_BRIGHTNESS = 38;   // ~15% of 255
 
 constexpr const char* BOARD_ID = "rp2040-matrix";
-constexpr const char* FW_VERSION = "0.1.0";
+constexpr const char* FW_VERSION = "0.1.1";
 
 Adafruit_NeoPixel g_pixels(MATRIX_COUNT, MATRIX_PIN, NEO_RGB + NEO_KHZ800);
 suzu::Core g_core;
