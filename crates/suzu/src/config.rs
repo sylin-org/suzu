@@ -225,7 +225,16 @@ fn default_root_mount() -> String {
             format!("{drive}\\")
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        // On immutable OSTree / composefs systems (Bluefin, Silverblue, Bazzite, CoreOS),
+        // `/` is a tiny read-only overlay (always 100% full); `/var` is the real writable OS volume.
+        if Path::new("/run/ostree-booted").exists() {
+            return "/var".into();
+        }
+        "/".into()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         "/".into()
     }
