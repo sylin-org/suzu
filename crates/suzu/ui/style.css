@@ -354,12 +354,12 @@ body.runtime-offline .state-word { color: var(--ink-4); }
 }
 .vbar-icon {
   display: inline-flex;
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
 }
-.vbar-icon svg { width: 12px; height: 12px; display: block; }
+.vbar-icon svg { width: 10px; height: 10px; display: block; }
 .vscreen:not(.mode-slate) .vbar-icon,
-.vscreen:not(.mode-slate) .vbar-icon svg { width: 13px; height: 13px; }
+.vscreen:not(.mode-slate) .vbar-icon svg { width: 11px; height: 11px; }
 .badge-strip {
   display: flex;
   flex-wrap: wrap;

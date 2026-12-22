@@ -374,9 +374,9 @@ inline constexpr Star STARS[] = {
     {218, 136, 110, 2},{244, 163, 192, 1},
 };
 
-inline constexpr int16_t BADGE_ICON_SIZE = 16;
+inline constexpr int16_t BADGE_ICON_SIZE = 12;
 inline constexpr int16_t BADGE_ICON_GAP = 2;
-inline constexpr int16_t BADGE_ICON_PITCH = BADGE_ICON_SIZE + BADGE_ICON_GAP; // 18 px
+inline constexpr int16_t BADGE_ICON_PITCH = BADGE_ICON_SIZE + BADGE_ICON_GAP; // 14 px
 inline constexpr uint32_t BADGE_HOLD_MS = 3000u;
 inline constexpr uint32_t BADGE_STEP_MS = 35u;
 
@@ -406,7 +406,7 @@ inline size_t header_view_chars(int16_t width, bool has_right_badge, uint8_t bad
     return chars > 4 ? static_cast<size_t>(chars) : 4u;
 }
 
-inline void draw_badge_16x16_clipped(GFXcanvas16& canvas,
+inline void draw_badge_12x12_clipped(GFXcanvas16& canvas,
                                      int16_t x0,
                                      int16_t y0,
                                      suzu::BadgeId id,
@@ -429,7 +429,7 @@ inline void draw_badge_16x16_clipped(GFXcanvas16& canvas,
             if (px < clip_x0 || px >= clip_x1 || px < 0 || px >= cw) {
                 continue;
             }
-            const uint8_t alpha = suzu::badge_16x16_alpha(id, gx, gy);
+            const uint8_t alpha = suzu::badge_12x12_alpha(id, gx, gy);
             if (alpha == 0u) {
                 continue;
             }
@@ -454,7 +454,8 @@ inline void render_header_badges(GFXcanvas16& canvas,
     const int16_t win_x0 = static_cast<int16_t>(win_x1 - win_w);
     const int16_t div_x = static_cast<int16_t>(win_x0 - 4);
     if (div_x > 16) {
-        canvas.drawFastVLine(div_x, 4, 15, COL_BORDER);
+        // Match ProFont 15's exact 9 px cap-height (y = 7..15 when drawn at y = 4).
+        canvas.drawFastVLine(div_x, 7, 9, COL_BORDER);
     }
 
     uint8_t base_slot = 0u;
@@ -478,7 +479,8 @@ inline void render_header_badges(GFXcanvas16& canvas,
         const suzu::BadgeId bid =
             badges.ids[static_cast<uint8_t>((base_slot + i) % badges.count)];
         const int16_t ix = static_cast<int16_t>(win_x0 + i * BADGE_ICON_PITCH - slide_px);
-        draw_badge_16x16_clipped(canvas, ix, 3, bid, win_x0, win_x1);
+        // Draw at y = 5 so inked artwork sits flush on ProFont 15 cap-height (y = 7..15).
+        draw_badge_12x12_clipped(canvas, ix, 5, bid, win_x0, win_x1);
     }
 }
 

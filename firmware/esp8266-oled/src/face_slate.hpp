@@ -115,9 +115,10 @@ private:
     static constexpr uint32_t MARQUEE_STEP_MS = 55;
     static constexpr uint32_t MARQUEE_HOLD_MS = 5000;
     static constexpr uint32_t MARQUEE_HOLD_POLL_MS = 100;
-    static constexpr int16_t BADGE_SIZE = 12;
+    static constexpr int16_t BADGE_W = 9;
+    static constexpr int16_t BADGE_H = 8;
     static constexpr int16_t BADGE_GAP = 2;
-    static constexpr int16_t BADGE_PITCH = BADGE_SIZE + BADGE_GAP; // 14 px
+    static constexpr int16_t BADGE_PITCH = BADGE_W + BADGE_GAP; // 11 px
     static constexpr uint8_t BADGE_MAX_VIS = 3;
     static constexpr uint32_t BADGE_HOLD_MS = 3000;
     static constexpr uint32_t BADGE_STEP_MS = 55;
@@ -130,7 +131,7 @@ private:
             return 128;
         }
         const uint8_t vis = badge_count > BADGE_MAX_VIS ? BADGE_MAX_VIS : badge_count;
-        const int16_t win_w = static_cast<int16_t>(vis * BADGE_SIZE + (vis - 1u) * BADGE_GAP);
+        const int16_t win_w = static_cast<int16_t>(vis * BADGE_W + (vis - 1u) * BADGE_GAP);
         // Layout: [text 0..div_v) | 1px divider at div_v | 2px gap | badges | 2px right pad
         return static_cast<int16_t>(128 - 2 - win_w - 3);
     }
@@ -498,13 +499,13 @@ private:
         }
         const int16_t bx = lay.band_x();
         const uint8_t vis = badges.count > BADGE_MAX_VIS ? BADGE_MAX_VIS : badges.count;
-        const int16_t win_w = static_cast<int16_t>(vis * BADGE_SIZE + (vis - 1u) * BADGE_GAP);
+        const int16_t win_w = static_cast<int16_t>(vis * BADGE_W + (vis - 1u) * BADGE_GAP);
         const int16_t win_v0 = static_cast<int16_t>(128 - 2 - win_w);
         const int16_t win_v1 = 126;
         const int16_t div_v = static_cast<int16_t>(win_v0 - 3);
 
-        // Crisp 1 px vertical divider with 2 px top/bottom margin inside the 16 px yellow spine.
-        for (int16_t r = 2; r < 14; ++r) {
+        // Crisp 1 px vertical divider matched to ProFont 12's exact 8 px cap-height (rows 2..9).
+        for (int16_t r = 2; r <= 9; ++r) {
             if (lay.text_flip) {
                 px(d, lay, bx + 1 + r, 127 - div_v);
             } else {
@@ -534,19 +535,21 @@ private:
             const suzu::BadgeId bid =
                 badges.ids[static_cast<uint8_t>((base_slot + i) % badges.count)];
             const int16_t icon_v0 = static_cast<int16_t>(win_v0 + i * BADGE_PITCH - slide_px);
-            for (int16_t gy = 0; gy < BADGE_SIZE; ++gy) {
-                for (int16_t gx = 0; gx < BADGE_SIZE; ++gx) {
-                    if (!suzu::badge_12x12_px(bid, gx, gy)) {
+            for (int16_t gy = 0; gy < BADGE_H; ++gy) {
+                for (int16_t gx = 0; gx < BADGE_W; ++gx) {
+                    if (!suzu::badge_9x8_px(bid, gx, gy)) {
                         continue;
                     }
                     const int16_t v = static_cast<int16_t>(icon_v0 + gx);
                     if (v < win_v0 || v >= win_v1) {
                         continue;
                     }
+                    // Align strictly to ProFont 12 cap-height (rows 2..9).
+                    const int16_t row = static_cast<int16_t>(2 + gy);
                     if (lay.text_flip) {
-                        px(d, lay, bx + 2 + gy, 127 - v);
+                        px(d, lay, bx + 1 + row, 127 - v);
                     } else {
-                        px(d, lay, bx + 13 - gy, v);
+                        px(d, lay, bx + 14 - row, v);
                     }
                 }
             }
@@ -675,7 +678,7 @@ private:
             }
         }
 
-        // Draw trailing pixel-perfect 12x12 badge window + 1px divider.
+        // Draw trailing pixel-perfect 9x8 badge window + 1px divider aligned to ProFont 12.
         draw_spine_badges(d, lay, badges, now_ms, quiet);
     }
 

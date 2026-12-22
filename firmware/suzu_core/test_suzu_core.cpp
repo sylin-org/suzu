@@ -1,4 +1,4 @@
-#define SUZU_BADGES_16X16
+#define SUZU_BADGES_TFT
 #include "suzu_core.hpp"
 
 #include <cstdint>
@@ -494,23 +494,23 @@ void test_badges_parse_and_bitmaps() {
     CHECK(bl.ids[2] == suzu::BadgeId::Bell, "badge 2 bell");
     CHECK(bl.ids[3] == suzu::BadgeId::Wrench, "badge 3 wrench");
 
-    // Verify all 8 badges have non-empty 12x12, 16x16, and 5x5 bitmaps.
+    // Verify all 8 badges have non-empty 9x8, 12x12, and 5x5 bitmaps.
     for (size_t i = 0; i < suzu::BADGE_COUNT; ++i) {
         const auto id = static_cast<suzu::BadgeId>(i);
+        bool any9x8 = false;
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 9; ++x) {
+                if (suzu::badge_9x8_px(id, x, y)) any9x8 = true;
+            }
+        }
         bool any12 = false;
         for (int y = 0; y < 12; ++y) {
             for (int x = 0; x < 12; ++x) {
-                if (suzu::badge_12x12_px(id, x, y)) any12 = true;
+                if (suzu::badge_12x12_alpha(id, x, y) > 0u) any12 = true;
             }
         }
-        bool any16 = false;
-        for (int y = 0; y < 16; ++y) {
-            for (int x = 0; x < 16; ++x) {
-                if (suzu::badge_16x16_alpha(id, x, y) > 0u) any16 = true;
-            }
-        }
-        CHECK(any12, "badge 12x12 bitmap non-empty");
-        CHECK(any16, "badge 16x16 alpha mask non-empty");
+        CHECK(any9x8, "badge 9x8 bitmap non-empty");
+        CHECK(any12, "badge 12x12 alpha mask non-empty");
         CHECK(suzu::BADGE_5X5[i] != 0u, "badge 5x5 bitmap non-empty");
     }
 

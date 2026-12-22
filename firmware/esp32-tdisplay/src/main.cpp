@@ -375,7 +375,7 @@ void loop() {
     }
 
     if (core.tick(now)) {
-        Serial.printf("hi %s esp32-tdisplay 0.1.7 faces=aurora,spark,focus\n", chip_id);
+        Serial.printf("hi %s esp32-tdisplay 0.1.8 faces=aurora,spark,focus\n", chip_id);
     }
 
     sample_history(now);
