@@ -98,6 +98,14 @@ Keys are 1–64 ASCII characters. Start with a lowercase letter or digit, then u
 - Events go into the log even when they cannot interrupt the active overlay. Equal or higher severity wins, in the order `info`, `ok`, `warn`, `error`. An overlay takes precedence over routine activity.
 - `suzu run <key> -- <command…>` is a CLI wrapper. It reports an activity, refreshes every 10 seconds, and reports completion or failure when the child exits. See [exit behavior](compatibility.md#command-exit-status).
 
+### Status badges
+
+- Canonical vocabulary (8 badges): `lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`.
+- Accepted aliases: `padlock` (`lock`), `exclamation`/`warn`/`warning` (`alert`), `reload`/`refresh` (`sync`), `watch` (`eye`), `zap`/`lightning` (`bolt`), `health` (`heart`), `tool`/`tools` (`wrench`).
+- Active badges live in RAM only, expire after 600 seconds by default (`ttl_secs["badge."]`), and preserve insertion order. Renewing an active badge extends its TTL silently without emitting an event or reordering icons.
+- Over serial, active badges are projected onto a single tier-3 key (`put badge.active lock,heart,bell` or `del badge.active` when none remain), consuming at most one entry in the firmware's 16-entry table. Over HTTP/SSE, `GET /api/v1/state` also exposes structured `badges` (`name`, `updated_unix_ms`, `remaining_ms`).
+- Command grammar works identically across CLI (`suzu badge …`), stdin (`suzu -`), HTTP (`POST /api/v1/cmd`), and MCP (`suzu_cmd`): `badge <name> [--ttl <secs>]`, `badge <name> off`, or `badge clear`. Running `suzu badge` with no arguments in the CLI prints currently active badges and their remaining lifetimes.
+
 ### MCP
 
 Start `suzu mcp` from a client that supports stdio. It forwards producer commands to a running service. Pass this object as the arguments to `suzu_cmd`.

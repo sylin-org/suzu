@@ -1,6 +1,6 @@
 # Suzu — Agent Continuation & Handover Guide
 
-> **Last updated:** 2026-12-21 · **Current release:** `v0.4.2`  
+> **Last updated:** 2026-12-22 · **Current version:** `0.5.0` (on `dev`, ready to release)  
 > **Repo:** `e:\repo\github\sylin-org\suzu` · **Default dev branch:** `dev` (`main` tracks releases)
 
 This document is the operational handover for the next agent picking up Suzu. Read [AGENTS.md](AGENTS.md) and [DESIGN.md](DESIGN.md) first, then use this guide for current state, discipline, copy-paste runbooks, and hard-won lessons learned so nothing gets re-broken or re-discovered.
@@ -22,9 +22,9 @@ All three official board packs are auto-embedded into the Rust binary by `crates
 
 | Board ID | Target | Firmware | Visual features in current firmware |
 | --- | --- | --- | --- |
-| `esp8266-oled` | ESP8266 128×64 dual-color OLED (`slate`) | `0.1.4` | Yellow 16 px ribbon acts as XOR (`SSD1306_INVERSE`) progress bar (respecting all 4 rotations) alternating hostname ↔ label every 3.5 s; 4 telemetry rows in blue area; in-place blinking numbers when `sys.hot` triggers (default 90%). |
-| `esp32-tdisplay` | LilyGO T-Display 240×135 TFT (`aurora`, `spark`, `focus`) | `0.1.6` | 24 px top header renders tinted progress fill (teal `running`, orange `waiting`), 2 px rail/comet, badge, and hostname ↔ label alternation; 4 metric cards turn black bg + vivid orange fg/border when hot; 2 physical buttons cycle face & rotation (persisted to `suzu.toml`). |
-| `rp2040-matrix` | Waveshare RP2040-Matrix 5×5 RGB (`lake`) | `0.1.1` | Subscribes to `progress.`; renders cyan progress bar / Larson scanner / warm orange waiting pulse on bottom LED row. *(Compiled & validated; awaiting physical bench check when hardware is attached.)* |
+| `esp8266-oled` | ESP8266 128×64 dual-color OLED (`slate`) | `0.1.6` | Yellow 16 px ribbon acts as XOR (`SSD1306_INVERSE`) progress bar (respecting all 4 rotations) alternating hostname ↔ label every 3.5 s, plus up to 3 visible cap-height-aligned `9×8` badges (sliding carousel on overflow); 4 telemetry rows in blue area; in-place blinking numbers when `sys.hot` triggers (default 90%). |
+| `esp32-tdisplay` | LilyGO T-Display 240×135 TFT (`aurora`, `spark`, `focus`) | `0.1.9` | 24 px top header renders tinted progress fill (teal `running`, orange `waiting`), 2 px rail/comet, smooth per-pixel hostname scroll, and tinted `12×12` 4-bit alpha badges (sliding carousel on overflow); 4 metric cards turn black bg + vivid orange fg/border when hot; 2 physical buttons cycle face & rotation (persisted to `suzu.toml`). |
+| `rp2040-matrix` | Waveshare RP2040-Matrix 5×5 RGB (`lake`) | `0.1.2` | Subscribes to `progress.` and `badge.`; renders cyan progress bar / Larson scanner / warm orange waiting pulse on bottom LED row and glowing/rotating color badges in the two upper corners. *(Bench-verified live on hardware.)* |
 
 ### What Shipped Through `v0.4.2`
 - **0.4 work-in-progress:** Expiring `Activity` model, `progress` verb across CLI/HTTP/stdin/MCP, transparent `suzu run` (preserving Unix signal exit codes `128 + sig`), Pulse & `/app/` virtual previews, native per-board header/ribbon progress. (Standalone synthetic `suzu demo` was intentionally adjourned and removed; Pulse + `/app/` + `examples/` cover zero-hardware use cleanly.)
@@ -37,6 +37,9 @@ All three official board packs are auto-embedded into the Rust binary by `crates
   2. FreeBSD `uchcom` ESP SLIP fix (preserve opening `0xC0` on back-to-back `0xC0 0xC0` bytes + single idempotent `READ_REG` retry — verified live auto-updating `0.1.2 → 0.1.4` on FreeBSD 15.2!).
   3. `ESP8266_OTP_MAC3` corrected from `0x3FF0_0058` to `0x3FF0_005C` for accurate Espressif OUI reporting.
   4. `suzu doctor` treats `ModemManager` as mitigated (`[OK]`) when `60-suzu.rules` / NixOS udev rules include `ID_MM_DEVICE_IGNORE`.
+- **`0.5.0` additions (on `dev`):**
+  1. **Curated 8-badge status vocabulary (`suzu badge`):** `lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench` (plus friendly aliases), pure RAM TTL presence (`badge.` default 600 s, silent renewal, stable order, max 8 active), projected to single `badge.active` wire key and rendered natively across OLED (`9×8` flush with ProFont 12), T-Display (`12×12` 4-bit alpha Heroicons + smooth per-pixel header scroll), RP2040 Matrix (upper-corner LEDs), Pulse, and `/app/`.
+  2. **Native Windows Service (SCM) & PE metadata:** `suzu install --service` / `suzu serve --service` using native `windows-sys` Win32 SCM/Registry/Shell APIs (zero shell-outs) plus embedded `VS_VERSION_INFO`, `asInvoker` manifest, and `res/suzu.ico` via Windows SDK `rc.exe` (verified zero threats under Windows Defender).
 
 ### Tested operating systems
 
