@@ -71,7 +71,7 @@ Run `suzu install --dry-run` to inspect the plan, then `suzu install` to apply i
 
 | System | What the native installer can configure |
 | --- | --- |
-| Windows | Per-user install, PATH and Start menu shortcut. Add `--auto-start` for a sign-in task. |
+| Windows | Per-user install, PATH, and Start menu shortcut, or a native Windows Service (`Suzu`) that starts at boot with `--service` (Administrator). |
 | Linux | USB permissions, udev rules, SELinux labels where applicable, and a systemd, OpenRC, or runit service. Use the native installer for Void Linux with runit. |
 | FreeBSD | `dialer` group membership and an rc.d service |
 | macOS | A per-user LaunchAgent |
@@ -80,22 +80,11 @@ Use `--no-service` to skip background service setup or `suzu install --uninstall
 
 ### Verified operating systems
 
-Suzu has been tested end-to-end with live USB displays and automatic firmware updates on:
+We tested Suzu with USB displays and automatic firmware updates on these systems.
 
-| OS / Distribution | Architecture | Init / Service | Notes |
-| --- | --- | --- | --- |
-| Windows 11 | `x86_64` | Sign-in task (`--auto-start`) | User install + Start menu + PATH |
-| Debian | `x86_64`, `i686` (32-bit x86) | `systemd` | Static musl binaries (including 32-bit hardware) |
-| Ubuntu | `x86_64` | `systemd` | Plug-and-play `suzu install` |
-| Pop!_OS | `x86_64` | `systemd` | ModemManager mitigated via `60-suzu.rules` |
-| CachyOS / Arch Linux | `x86_64` | `systemd` | Plug-and-play `suzu install` |
-| Bluefin / Fedora Atomic | `x86_64` | `systemd` | Immutable OSTree/composefs, SELinux, automatic `/var` disk detection |
-| Alpine Linux | `x86_64` | `OpenRC` | Static musl + `/etc/init.d/suzu` |
-| Void Linux | `x86_64` | `runit` | Native `/etc/sv/suzu` service |
-| NixOS | `x86_64` | `systemd` | Declarative NixOS module + udev rules |
-| FreeBSD 15.2 | `amd64` | `rc.d` | Built via `cargo install suzu`, `dialer` group, `uchcom` ROM flashing |
-
-macOS (`LaunchAgent`) is supported in the installer and source build; prebuilt macOS release archives are planned.
+- Windows 11
+- Alpine Linux, Bluefin (Fedora Atomic), CachyOS (Arch Linux), Debian, NixOS, Pop!_OS, Ubuntu, and Void Linux
+- FreeBSD 15.2
 
 ## Monitor your computer
 
@@ -128,6 +117,7 @@ To wrap a command, try `suzu run tests -- cargo test` in a Rust project. Suzu re
 | --- | --- |
 | Show a short message | `suzu ok backup "Archive verified"` |
 | Warn about a problem | `suzu warn storage "Low space"` |
+| Show a status badge (expires in 10 min) | `suzu badge lock` or `suzu badge lock off` |
 | Show a custom reading in the dashboard | `suzu set backup.age "12 minutes"` |
 | Remove the reading | `suzu del backup.age` |
 | Dim supported displays or resume normal brightness | `suzu quiet on` or `suzu quiet off` |
@@ -165,6 +155,7 @@ Run `suzu --help` to list commands or `suzu <command> --help` for options. Clien
 | Set up the host | `install`, `doctor` |
 | Manage displays | `boards`, `list`, `setup`, `validate` |
 | Report work | `progress`, `run` |
+| Show status badges | `badge` (`lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`) |
 | Send events | `info`, `ok`, `warn`, `error` |
 | Change or inspect state | `set`, `del`, `quiet`, `state`, `log` |
 | Connect a producer | `suzu -` reads lines from stdin. `suzu mcp` exposes `suzu_cmd` over stdio. |

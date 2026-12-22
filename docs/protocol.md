@@ -38,7 +38,7 @@ An upstream `cfg brightness` reports a raw value from 0 to 255. Report rotation 
 ## 3. Fitting, Scoping & Config Keys
 
 - The composer strips `@<chip-id>/` scopes when delivering to the matching device, with scoped keys overriding unscoped keys of the same name.
-- Every outgoing snapshot and delta applies the same display-limit budget: `max_entries` (default `16`, matching `suzu_core`'s `SUZU_MAX_ENTRIES`), `max_key` (`32` bytes), `max_val` (`64` bytes), and `max_line` (e.g. `128` bytes, truncating values on a UTF-8 boundary). When oversubscribed, slots are reserved in priority order (`cfg.*` → `host.name` → `sys.cpu`/`sys.mem`/`sys.disk`/`sys.gpu`/`sys.hot` → `progress.*` → optional keys) with alphabetical ordering within each tier. The host sends at most the configured number of entries. Oversized keys are omitted.
+- Every outgoing snapshot and delta applies the same display-limit budget: `max_entries` (default `16`, matching `suzu_core`'s `SUZU_MAX_ENTRIES`), `max_key` (`32` bytes), `max_val` (`64` bytes), and `max_line` (e.g. `128` bytes, truncating values on a UTF-8 boundary). When oversubscribed, slots are reserved in priority order (`cfg.*` → `host.name` → `sys.cpu`/`sys.mem`/`sys.disk`/`sys.gpu`/`sys.hot` → `progress.*` & `badge.active` → optional keys) with alphabetical ordering within each tier. The host sends at most the configured number of entries. Oversized keys are omitted.
 - Full snapshots (`snap` … `put` … `end`) are sent on connect and every **10 s** as keepalive and repair.
 - Standard configuration keys (`cfg.*`, never expire):
   - `cfg.rotation` — `0`, `90`, `180`, or `270` (or `0`–`3`)
@@ -46,15 +46,15 @@ An upstream `cfg brightness` reports a raw value from 0 to 255. Report rotation 
   - `cfg.face` — active face id (e.g. `slate`, `aurora`, `spark`, `focus`, `lake`)
   - `cfg.quiet` — `0` or `1` (dims display and pauses non-essential animations)
 
-### Display capabilities in 0.4.0
+### Display capabilities in 0.5.0
 
 | Consumer | Visible data |
 | --- | --- |
-| Pulse | CPU, RAM, disk, optional GPU, activity, overlay and recent events |
-| Web dashboard | Host readings and custom metrics in the grid, activity, overlays and the event log. The face preview uses the four built-in readings. |
-| ESP8266 Slate | Hostname, up to four system rows, a progress footer and event overlays |
-| ESP32 Aurora, Spark and Focus | Hostname, four built-in readings when available, a progress strip and event overlays |
-| RP2040 Lake | Load-driven light patterns for CPU, RAM, disk and GPU when present, plus event ripples |
+| Pulse | CPU, RAM, disk, optional GPU, activity, badges, overlay and recent events |
+| Web dashboard | Host readings and custom metrics in the grid, activity, interactive badges, overlays and the event log. The face preview uses the four built-in readings, header progress, and badges. |
+| ESP8266 Slate | Hostname, XOR ribbon progress, up to 3 visible 9×8 cap-height-aligned badges (smooth sliding carousel on overflow), up to four system rows, and event overlays |
+| ESP32 Aurora, Spark and Focus | Smooth-scrolling hostname, 24 px header progress, 12×12 4-bit alpha badges (sliding carousel on overflow), four built-in readings, and event overlays |
+| RP2040 Lake | Load-driven light patterns for CPU, RAM, disk and GPU when present, bottom-row progress bar, upper-corner color badges (rotating on overflow), and event ripples |
 
 The ESP faces pick the first nonempty `progress.*` entry. They can show `progress.id` or `progress.count` instead of the label and percentage. For new faces, read `progress.label`, `progress.state` and `progress.pct` by name. Filtering by `want` controls delivery, while each face decides what to render.
 
@@ -84,7 +84,10 @@ Keys are 1–64 ASCII characters. Start with a lowercase letter or digit, then u
 | `progress <id> wait [label…]` | Report an activity waiting for human input/approval (outranks routine `running` activities). |
 | `progress <id> done\|fail [text…]` | Clear `<id>` atomically and emit a timed `ok` or `error` completion overlay. |
 | `progress <id> clear` | Clear `<id>` quietly without an overlay. |
-| `set <key> <value…>` | Set a board metric (prefix TTL defaults: `sys.` 10 s, `progress.` 30 s, `cfg.` permanent, others 1 h). |
+| `badge <name> [--ttl <secs>]` | Activate or silently renew a curated status badge (`lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`, plus friendly aliases). Default TTL is 600 s (`badge.` prefix); up to 8 active in stable order, projected to `badge.active` CSV. |
+| `badge <name> off` | Explicitly remove a status badge. |
+| `badge clear` | Remove all active status badges. |
+| `set <key> <value…>` | Set a board metric (prefix TTL defaults: `sys.` 10 s, `progress.` 30 s, `badge.` 600 s, `cfg.` permanent, others 1 h). |
 | `del <key>` | Delete a board key (idempotent). |
 | `quiet on\|off` | Set global `cfg.quiet` to `1` or `0`. |
 
@@ -119,7 +122,7 @@ A batch returns one `ok` or `err <reason>` line per nonblank command. The server
 | Method & Path | Purpose |
 | --- | --- |
 | `GET /api/v1/info` | Service version, host, `started_at_unix_ms`, `disk_mount`, `overlay_secs`, config path, loaded boards & overlay status. |
-| `GET /api/v1/state` | JSON snapshot: `host_name`, `quiet`, `metrics`, `overlay`, optional `activity`. |
+| `GET /api/v1/state` | JSON snapshot: `host_name`, `quiet`, `metrics`, `overlay`, optional `activity`, and active `badges` (`name`, `updated_unix_ms`, `remaining_ms`). |
 | `GET /api/v1/log` | Recent 50-event ring buffer (JSON array). |
 | `GET /api/v1/devices` | JSON inventory: live `devices` (with `update_available`) and serial `ports` (`live`, `candidate`, `busy`, `updating`, `ignored`). |
 | `GET /api/v1/events[?client=pulse]` | Server-Sent Events stream emitting `state`, `log`, and `devices` JSON frames. |

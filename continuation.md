@@ -38,20 +38,9 @@ All three official board packs are auto-embedded into the Rust binary by `crates
   3. `ESP8266_OTP_MAC3` corrected from `0x3FF0_0058` to `0x3FF0_005C` for accurate Espressif OUI reporting.
   4. `suzu doctor` treats `ModemManager` as mitigated (`[OK]`) when `60-suzu.rules` / NixOS udev rules include `ID_MM_DEVICE_IGNORE`.
 
-### LAN Fleet Inventory (Reference Only — No Credentials)
-- **Live on `0.4.2` (10 hosts):**
-  - `leo-desktop-01` (Windows host, `COM20`, `esp8266-oled@0.1.4`, installed at `%LOCALAPPDATA%\Programs\Suzu\suzu.exe`).
-  - `stone-platinum-brook` (`192.168.1.44`), `stone-granite-spring` (`192.168.1.55`), `stone-topaz-butte` (`192.168.1.111`), `stone-halcyon-savanna` (`192.168.1.112`), `stone-quartz-fen` (`192.168.1.168`), `stone-obsidian-summit` (`192.168.1.195`), `stone-ochre-alcove` (`192.168.1.214`, **32-bit `i686` Sony Vaio**) — user `stone`, passwordless sudo, key `%USERPROFILE%\.ssh\stone_claude_ed25519`, all `esp8266-oled@0.1.4`.
-  - `test-cachyos` (Arch/CachyOS, default shell **`fish`**, passwordless sudo, `esp8266-oled@0.1.4`).
-  - `test-ubuntu` (`192.168.1.96`, Ubuntu systemd, user `test`, no SSH key installed yet — installed live via `suzu install`).
-- **Staged with `0.4.2`, awaiting user `sudo`/`doas` flip (6 hosts, all already on latest firmware `0.1.4`/`0.1.6`):**
-  - `test-void` (`192.168.1.82`, Void Linux `runit`, `/tmp/suzu`, `esp8266-oled@0.1.4`).
-  - `test-03` (`192.168.1.221`, Alpine OpenRC, `/tmp/suzu`, `esp32-tdisplay@0.1.6`).
-  - `test-popos` (`192.168.1.201`, Pop!_OS systemd, `/tmp/suzu`, `esp8266-oled@0.1.4`).
-  - `test-bluefin` (Bluefin OSTree systemd, `/tmp/suzu`, `esp32-tdisplay@0.1.6`, `/var/lib/suzu/test/suzu.toml` has `disk_mount = "/var"`).
-  - `test-nixos` (`192.168.1.167`, NixOS, `/tmp/suzu.nix`, `esp8266-oled@0.1.4`).
-  - `test-freebsd` (`192.168.1.242`, FreeBSD 15.2 `rc.d`, `/home/test/.cargo/bin/suzu` built at `0.4.2`, uses **`doas`**, `esp8266-oled@0.1.4`).
-- **Offline during `0.4.2` push:** `stone-limpid-dune` (`192.168.1.97`).
+### Tested operating systems
+
+The [README](README.md#verified-operating-systems) lists the tested operating systems. Keep machine-specific rollout notes local.
 
 ---
 
@@ -156,11 +145,9 @@ git -C ..\homebrew-tap -c credential.helper='!gh auth git-credential' push https
    # .\scripts\publish.ps1 npm --execute
    ```
 
-### E. LAN Fleet Rollout Patterns
-- **Passwordless `stone-*` hosts:** Use `-i "$env:USERPROFILE\.ssh\stone_claude_ed25519"` with `stone@<ip>`, upload `dist\suzu-linux-i686` for `stone-ochre-alcove` (`192.168.1.214`) and `dist\suzu-linux-x86_64` for all other `stone-*` hosts via `scp`, then `sudo -n /tmp/suzu install --user stone --yes`. Always probe numeric IPs directly with `-n -o ConnectTimeout=4 -o BatchMode=yes` (never `.local` DNS, which stalls when a host is off).
-- **Interactive sudo Linux hosts (`test-void`, `test-03`, `test-popos`, `test-bluefin`):** Stage binary at `/tmp/suzu` (`scp` works even when a host lacks outbound DNS like `test-void`; `curl -fsSL` from GitHub Release works cleanly on `test-bluefin` if `scp` drops). Then hand the user a clean `ssh -t <host> "sudo /tmp/suzu install --yes --user test"` block.
-- **NixOS (`test-nixos`):** Update `/tmp/suzu.nix` with new version + `suzu-linux-x86_64` SHA-256 from `dist/SHA256SUMS.txt` (via stdin + `tr -d '\r' | sh`), then hand the user `ssh -t test-nixos "sudo cp /tmp/suzu.nix /etc/nixos/suzu.nix && sudo nixos-rebuild switch"`.
-- **FreeBSD (`test-freebsd`):** After crates.io publishes, run `ssh -n -o BatchMode=yes test-freebsd 'cargo install suzu --version X.Y.Z --force'` (~4.5 min release compile), then hand the user `ssh -t test-freebsd "doas /home/test/.cargo/bin/suzu install --user test --yes"`.
+### E. Verifying an installation
+
+Run `suzu --version` to check the installed binary. When the service is running, use `suzu state` to check the reported metrics and `suzu list` to see connected displays. Both commands work offline without `curl`.
 
 ---
 
@@ -178,12 +165,8 @@ git -C ..\homebrew-tap -c credential.helper='!gh auth git-credential' push https
    - Never pass nested escaped double quotes (`\"`) inside single-quoted remote commands via PowerShell to `ssh.exe` — Windows `CreateProcess` strips them silently.
    - PowerShell here-strings (`@' ... '@`) emit CRLF (`\r\n`) when piped! Always pipe through `ssh host "tr -d '\r' | sh"` so Linux `sh` never sees stray `\r` characters.
    - PowerShell interprets backtick-`u` (`` `u ``) inside double-quoted strings as a Unicode escape (e.g. `` `uchcom` `` in release notes fails parsing). Always use single-quoted `@' ... '@` for markdown strings containing backticks!
-5. **Host-specific quirks across the test lab:**
-   - `test-cachyos` uses **`fish`** as login shell — POSIX `v=$(...)` fails unless wrapped in `sh -c '...'`.
-   - `test-freebsd` has **`doas`**, not `sudo`; `rc.d/suzu` supervises via `daemon -f -P /var/run/suzu/suzu.pid -r` running as user `test`.
-   - `test-void` may not resolve external DNS (`github.com`) — stage via `scp` from local `dist/`.
-   - `stone-halcyon-savanna`, `stone-ochre-alcove`, and `stone-quartz-fen` do not have `curl` installed — use `/usr/local/bin/suzu list` / `suzu state` instead of `curl` to verify them.
-   - `test-bluefin` runs `suzu@test.service` with `Restart=on-failure` and config at `/var/lib/suzu/test/suzu.toml` (owned by `test:test`).
+5. **Shell compatibility during installation**
+   - On systems that use `fish` as the login shell, run POSIX shell snippets with `sh -c '...'`.
 6. **`tokio::io::split` in tests (`compatibility.rs`):**
    - Dropping `WriteHalf` alone does not trigger EOF while `ReadHalf` is still held; always send cancellation and drop both halves to avoid hanging tests.
 7. **Sylin UI consistency (`crates/suzu/ui/`):**
@@ -194,6 +177,5 @@ git -C ..\homebrew-tap -c credential.helper='!gh auth git-credential' push https
 ## 5. Suggested Next Steps (Post-`v0.4.2` / Toward `1.0`)
 
 1. **Physical bench verification for `rp2040-matrix` (`0.1.1`):** When an RP2040-Matrix board is connected, verify UF2 auto-detection, silicon/board safety gating, and the bottom-row cyan/orange progress LED bar live.
-2. **Catch `stone-limpid-dune` (`192.168.1.97`):** Upgrade it to `v0.4.2` the next time it is powered on.
-3. **Update `ROADMAP.md` & `1.0` readiness checklist:** Refresh the top status table from `0.4.0` to `0.4.2+` and record physical-board verification results against `docs/compatibility.md` before tagging `1.0.0`.
-4. **macOS release packaging (optional / when hardware available):** Add `darwin-aarch64` / `darwin-x86_64` binaries to `dist/`, `packaging/npm/`, and `..\homebrew-tap\Formula\suzu.rb`.
+2. **Update `ROADMAP.md` & `1.0` readiness checklist:** Refresh the top status table from `0.4.0` to `0.4.2+` and record physical-board verification results against `docs/compatibility.md` before tagging `1.0.0`.
+3. **macOS release packaging (optional / when hardware available):** Add `darwin-aarch64` / `darwin-x86_64` binaries to `dist/`, `packaging/npm/`, and `..\homebrew-tap\Formula\suzu.rb`.
