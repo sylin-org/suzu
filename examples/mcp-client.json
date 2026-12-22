@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "suzu": {
+      "command": "suzu",
+      "args": ["mcp"],
+      "env": {}
+    }
+  }
+}

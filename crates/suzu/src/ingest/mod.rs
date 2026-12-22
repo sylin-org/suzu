@@ -7,7 +7,7 @@ pub mod http_api;
 pub mod http_app;
 pub mod mcp;
 
-use crate::snapshot::{EventLevel, SnapshotStore};
+use crate::snapshot::{ActivityState, EventLevel, SnapshotStore};
 
 /// Execute a single plain-text Suzu command line against `SnapshotStore`.
 /// Returns `Ok(())` (wire reply `ok`) or `Err(reason)` (wire reply `err <reason>`).
@@ -43,6 +43,7 @@ pub fn execute_line(store: &SnapshotStore, line: &str) -> Result<(), String> {
             store.del(key).map_err(str::to_string)?;
             Ok(())
         }
+        "progress" => execute_progress(store, rest),
         "quiet" => match rest.trim() {
             "on" | "1" | "true" => {
                 store.set("cfg.quiet", "1").map_err(str::to_string)?;
@@ -75,6 +76,47 @@ pub fn execute_batch(store: &SnapshotStore, body: &str) -> (bool, Vec<String>) {
         }
     }
     (all_ok, replies)
+}
+
+fn execute_progress(store: &SnapshotStore, rest: &str) -> Result<(), String> {
+    let (id, tail) = split_first_word(rest);
+    if id.is_empty() {
+        return Err("usage: progress <id> [<0..100>%|wait|done|fail|clear] [label/text]".into());
+    }
+    let (tok, after) = split_first_word(tail);
+    match tok {
+        "" => store
+            .set_activity(id, ActivityState::Running, id, None)
+            .map_err(str::to_string),
+        "wait" | "waiting" => store
+            .set_activity(id, ActivityState::Waiting, after, None)
+            .map_err(str::to_string),
+        "done" | "ok" => store
+            .finish_activity(id, EventLevel::Ok, after)
+            .map(|_| ())
+            .map_err(str::to_string),
+        "fail" | "error" => store
+            .finish_activity(id, EventLevel::Error, after)
+            .map(|_| ())
+            .map_err(str::to_string),
+        "clear" | "cancel" => store.clear_activity(id).map(|_| ()).map_err(str::to_string),
+        maybe_pct if maybe_pct.ends_with('%') => {
+            let num_str = &maybe_pct[..maybe_pct.len() - 1];
+            let pct = num_str
+                .parse::<u8>()
+                .ok()
+                .filter(|p| *p <= 100)
+                .ok_or_else(|| {
+                    format!("invalid progress percentage '{maybe_pct}' (expected 0%..100%)")
+                })?;
+            store
+                .set_activity(id, ActivityState::Running, after, Some(pct))
+                .map_err(str::to_string)
+        }
+        _ => store
+            .set_activity(id, ActivityState::Running, tail, None)
+            .map_err(str::to_string),
+    }
 }
 
 fn split_first_word(s: &str) -> (&str, &str) {
@@ -123,5 +165,36 @@ mod tests {
         assert!(!ok);
         assert!(replies[0].starts_with("err "));
         assert_eq!(replies[1], "ok");
+    }
+
+    #[test]
+    fn executes_progress_running_waiting_done_fail_and_clear() {
+        let s = store();
+        let (ok, replies) = execute_batch(
+            &s,
+            "progress backup 42% Uploading snapshots\nprogress agent wait Approve deploy?\n",
+        );
+        assert!(ok);
+        assert_eq!(replies, vec!["ok", "ok"]);
+        let snap = s.current();
+        assert_eq!(snap.activity.as_ref().unwrap().0.id, "agent");
+        assert_eq!(
+            snap.activity.as_ref().unwrap().0.state,
+            ActivityState::Waiting
+        );
+        assert_eq!(snap.activity.as_ref().unwrap().1, 2);
+
+        assert!(execute_line(&s, "progress agent clear").is_ok());
+        let snap2 = s.current();
+        assert_eq!(snap2.activity.as_ref().unwrap().0.id, "backup");
+        assert_eq!(snap2.activity.as_ref().unwrap().0.pct, Some(42));
+
+        assert!(execute_line(&s, "progress backup done Finished in 12s").is_ok());
+        let snap3 = s.current();
+        assert!(snap3.activity.is_none());
+        assert_eq!(snap3.overlay.as_ref().unwrap().level, EventLevel::Ok);
+        assert_eq!(snap3.overlay.as_ref().unwrap().key, "backup");
+
+        assert!(execute_line(&s, "progress build 150% bad").is_err());
     }
 }

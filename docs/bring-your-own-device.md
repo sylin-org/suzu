@@ -130,13 +130,70 @@ Ask the user for explicit approval before flashing, then flash and bench-test:
 6. Verify `NamedIdle`: stop `suzu serve` and confirm the display enters idle while keeping the hostname.
 7. Iterate visually with the user until they are happy with the face.
 
-### Step 5 — Prepare the Pull Request (Agent Does the Work)
+### Step 5 — Validate Offline & Prepare the Pull Request
 
-Once the user approves the display on their desk:
+Before touching hardware or opening a PR, run the offline validation suite:
 
-1. Run `cargo test --all-targets` to verify the new `devices/<board-id>/` folder auto-embeds cleanly into `suzu` (remember: **zero Rust edits are needed**!).
-2. Keep the PR strictly scoped to:
-   - `devices/<board-id>/board.toml` + `devices/<board-id>/<firmware>`
-   - `firmware/<board-id>/src/*` + `firmware/platformio.ini` + `tools/build_firmware.py`
-   - Optional 1-row addition to the **Supported Displays** table in `README.md`
-3. Open the PR with chip magic, VID:PID, display pinout, and a brief note on what was bench-tested.
+```sh
+suzu validate devices/<board-id> --firmware-src firmware   # manifest, binary header, overlay load, hi version agreement
+cargo test --all-targets                                   # verifies devices/<board-id>/ auto-embeds cleanly
+```
+
+#### Minimal Complete Firmware Skeleton
+
+Every new C++17 firmware only needs `suzu_core` plus a render callback:
+
+```cpp
+#include <Arduino.h>
+#include "suzu_core.hpp"
+
+static suzu::Core g_core;
+
+void setup() {
+    Serial.begin(115200);
+    Serial.println();            // flush ROM boot noise
+    g_core.reset(millis());
+}
+
+void loop() {
+    const uint32_t now = millis();
+    while (Serial.available() > 0) {
+        g_core.feed_byte(static_cast<uint8_t>(Serial.read()), now);
+    }
+    if (g_core.tick(now)) {
+        Serial.println("hi myboard-001 my-board 0.1.0 faces=default");
+    }
+    if (g_core.consume_dirty()) {
+        // Render g_core.state() (UnnamedIdle / Monitor / NamedIdle),
+        // g_core.host_name(), g_core.get("sys.cpu"), g_core.get("sys.hot"),
+        // g_core.get("progress.label"), and g_core.overlay().
+    }
+    delay(5);
+}
+```
+
+#### Compatibility & Capability Budgets
+
+- **`suzu_core` defaults:** `MAX_ENTRIES = 16`, `MAX_KEY = 32`, `MAX_VAL = 64`, `MAX_LINE_BYTES = 128` (or `256` on ESP32). Suzu's host composer budgets every outgoing snapshot and delta identically to these limits and preserves `cfg.*` → `host.name` → `sys.{cpu,mem,disk,gpu,hot}` → `progress.*` → optional keys in priority order.
+- **Hot threshold blinking (`sys.hot`):** Use `suzu::is_hot_metric(core.get("sys.hot"), "sys.cpu")` and `suzu::hot_blink_hidden(now_ms, core.quiet())` (650 ms on / 250 ms off, suppressed in quiet mode). Remember to skip `"sys.hot"` if your face iterates generic `sys.*` keys.
+- **Work in progress (`progress.*`):** The winning ephemeral activity projects onto `progress.id`, `progress.state`, `progress.label`, optional `progress.pct`, and `progress.count` — older firmwares that simply read `progress.*` continue working without protocol changes.
+
+#### Verification Checklist (Simulated vs. Physical Bench)
+
+Distinguish offline/simulated checks from physical hardware checks in your PR description:
+
+- **Simulated / offline checks (required in CI, zero serial ports touched):**
+  - [ ] `suzu validate devices/<board-id> --firmware-src firmware` exits `0`
+  - [ ] `g++ -std=c++17 -Wall -Wextra -Werror firmware/suzu_core/suzu_core.cpp firmware/suzu_core/test_suzu_core.cpp && ./a.out` passes all transcripts
+  - [ ] `pio run -d firmware -e <board-id>` compiles cleanly with pinned versions in `firmware/platformio.ini`
+  - [ ] `suzu boards --devices-dir <temp-dir>` loads the folder as a runtime overlay without recompiling Rust
+  - [ ] `cargo test --all-targets` passes with the new folder embedded from `devices/<board-id>/`
+- **Physical bench checks (explicit user approval required before flashing):**
+  - [ ] `suzu setup --probe-only --port <PORT>` matches `chip_magic` / `uf2_board_id`
+  - [ ] `suzu setup --port <PORT>` flashes cleanly and device attaches as `live` in `suzu list`
+  - [ ] Verified live telemetry, hot-number blink (`>= 90%`), 6 s timed overlay (`suzu warn test hi`), 3 s identify, `quiet on`, and `NamedIdle` on `suzu serve` stop
+
+Once approved on the bench, keep the PR strictly scoped to:
+- `devices/<board-id>/board.toml` + `devices/<board-id>/<firmware>`
+- `firmware/<board-id>/src/*` + `firmware/platformio.ini` + `tools/build_firmware.py`
+- Optional 1-row addition to the **Supported Displays** table in `README.md`

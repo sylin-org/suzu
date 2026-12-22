@@ -9,6 +9,7 @@ pub mod protocol;
 pub mod pulse;
 pub mod serial;
 pub mod setup;
+pub mod validate;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -485,6 +486,21 @@ impl DeviceManager {
         };
 
         let was_live_rp2040 = is_rp2040 && live_tx.is_some();
+        // Snapshot pre-existing UF2 mounts BEFORE triggering bootloader so we never
+        // accidentally overwrite a different RP2040 that was already mounted in BOOTSEL.
+        let pre_existing_uf2: HashSet<PathBuf> = if is_rp2040 {
+            let expected_id = board_override
+                .or(live_board.as_deref())
+                .and_then(|id| self.manifest.by_id(id))
+                .and_then(|s| s.uf2_board_id.as_deref())
+                .unwrap_or(rp2040_uf2::DEFAULT_UF2_BOARD_ID);
+            rp2040_uf2::find_uf2_volumes(expected_id)
+                .into_iter()
+                .map(|v| v.root)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         if was_live_rp2040 && let Some(tx) = live_tx {
             let _ = tx.send(DeviceFrame::Boot).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -519,6 +535,7 @@ impl DeviceManager {
                 dir_owned.as_deref(),
                 is_rp2040,
                 was_live_rp2040,
+                &pre_existing_uf2,
             )
         })
         .await
@@ -608,6 +625,7 @@ fn flash_target_blocking(
     firmware_dir: Option<&Path>,
     is_rp2040: bool,
     was_live_rp2040: bool,
+    pre_existing_uf2: &HashSet<PathBuf>,
 ) -> Result<String, String> {
     if is_rp2040 {
         return flash_rp2040_blocking(
@@ -618,6 +636,7 @@ fn flash_target_blocking(
             vid_pid,
             firmware_dir,
             was_live_rp2040,
+            pre_existing_uf2,
         )
         .map_err(|e| format!("{e:#}"));
     }
@@ -702,6 +721,7 @@ fn flash_slip_blocking(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flash_rp2040_blocking(
     manifest: &BoardManifest,
     port: &str,
@@ -710,6 +730,7 @@ fn flash_rp2040_blocking(
     vid_pid: Option<(u16, u16)>,
     firmware_dir: Option<&Path>,
     was_live_rp2040: bool,
+    pre_existing_uf2: &HashSet<PathBuf>,
 ) -> Result<String> {
     let spec = resolve_rp2040_spec(manifest, board_override, live_board, vid_pid)?;
     let expected_board_id = spec
@@ -720,10 +741,14 @@ fn flash_rp2040_blocking(
     rp2040_uf2::validate_uf2_image(&image)?;
     let digest = sha256_hex(&image);
 
-    if !was_live_rp2040 && rp2040_uf2::find_uf2_volumes(expected_board_id).is_empty() {
+    if !was_live_rp2040 {
         let _ = rp2040_uf2::trigger_bootloader_serial(port);
     }
-    let vol = rp2040_uf2::wait_for_uf2_volume(expected_board_id, Duration::from_secs(20))?;
+    let vol = rp2040_uf2::wait_for_new_uf2_volume(
+        expected_board_id,
+        pre_existing_uf2,
+        Duration::from_secs(20),
+    )?;
     match flash::flash_board(&vol.root, spec, &image, &mut |_| {})? {
         FlashOutcome::Rp2040Uf2(info) => Ok(format!(
             "flashed '{}' ({}) onto {} (UF2 {}, {} bytes, sha256 {})",

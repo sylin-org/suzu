@@ -20,16 +20,33 @@ Plug a cheap USB display into a server or workstation — or open a console moni
 
 1. **Install and run the service:** `suzu serve` binds `127.0.0.1:7899` with zero config.
 2. **Plug in a supported USB display:** `suzu list` shows live and candidate ports. New or non-Suzu boards are never flashed blindly — confirm once via `suzu setup`, `suzu setup auto`, or the **Flash** button in `/app/`. Confirmed Suzu devices auto-update hands-free whenever newer firmware is embedded.
-3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU (Windows PDH, Linux AMD/DRM sysfs, Linux NVIDIA `nvidia-smi`), and any custom metrics — with calm, zero-config threshold nudges (sustained CPU/RAM ≥ 95% or disk ≥ 90%, configurable or disableable via `[alerts]` in `suzu.toml`).
+3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU (Windows PDH, Linux AMD/DRM sysfs, Linux NVIDIA `nvidia-smi`), and any custom metrics — with immediate in-place hot-number blinking at ≥ 90% (configurable via `[alerts]` in `suzu.toml`, plus black/orange annunciator panes on color displays) instead of covering the screen.
 4. **Idle mode:** When the host powers down or `suzu serve` stops while USB power remains, displays glide into an ambient idle animation while retaining the server name in RAM until power is lost or the board is unplugged. Fresh power-on starts in unnamed idle.
 5. **Hardware controls (RAM-only devices, host-persisted):** Supported boards with physical buttons (`esp32-tdisplay`: `GPIO 0` rotation + `GPIO 35` face; `esp8266-oled`: `FLASH`/`GPIO 0` rotation) report changes back to `suzu serve`, which syncs `/app/` live and saves per-device choices atomically to `suzu.toml` (`%APPDATA%\suzu\suzu.toml` on Windows, `~/.config/suzu/suzu.toml` on Linux/macOS) — zero flash wear on the display itself.
-6. **Timed event overlays:** Any script, cron job, service, or AI agent can emit an alert that overrides monitor mode for a few seconds and returns cleanly:
+6. **Work in progress & timed event overlays:** Any script, build, cron job, or AI agent can report live progress (with optional percentage or `wait` state — auto-expiring after 30 s if the producer disappears) and emit timed completion alerts:
    ```sh
+   suzu progress backup 42% "Uploading snapshots"
+   suzu progress agent wait "Approve deploy?"
+   suzu progress backup done "Finished in 42s"
+   suzu run backup -- restic backup /data    # transparent even if suzu serve is stopped
    suzu warn cpu.load 96
-   suzu ok backup "Finished in 42s"
-   suzu run backup -- restic backup /data
    ```
-7. **Zero-hardware displays:** Run `suzu pulse` (or `suzu pulse <ssh-host>` to watch a remote machine over loopback SSH), or run `suzu launch` to open `http://127.0.0.1:7899/app/` in your default browser.
+7. **Zero-hardware displays & offline demo:** Run `suzu demo` (or `suzu demo --web`) to try the full monitoring, progress, hot-blinking, overlay, recovery, and idle sequence offline with zero hardware and zero changes to your live daemon or `suzu.toml`. For live hosts, run `suzu pulse` (or `suzu pulse <ssh-host>` over loopback SSH) or `suzu launch` to open `http://127.0.0.1:7899/app/`.
+
+## Try Suzu Without Hardware
+
+```sh
+suzu demo           # opens the live Pulse TUI against an isolated synthetic host
+suzu demo --web     # opens the /app/ web dashboard (switch faces: Aurora, Spark, Focus, Slate)
+```
+
+`suzu demo` binds an ephemeral loopback port (`127.0.0.1:0`), skips serial discovery, and never touches `suzu.toml` — safe to run even beside a live `suzu serve`. Each 24-second loop walks through:
+1. **Normal monitoring** — calm CPU, RAM, Disk, and GPU readings + rolling sparklines.
+2. **Work in progress** — determinate build progress (`25% → 58%`), preempted by an agent `waiting` for approval (`Approve deploy?`), then finishing with a timed `ok` overlay (`Release ready`).
+3. **Hot threshold & warning** — CPU jumps to `94%` (blinking numeral + black/orange pane) alongside a timed `warn` overlay.
+4. **Recovery & idle** — CPU cools, hot indicator clears, `ok` recovery flashes, then enters quiet/idle mode before looping.
+
+Ready to connect scripts, builds, backups, or coding agents? See the copy-pasteable local recipes in [`examples/`](examples/README.md).
 
 ## Supported Displays
 
@@ -46,7 +63,7 @@ All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only
 
 ### Linux (`x86_64`, 32-bit `i686`, `aarch64`)
 
-Works on Debian 12/13, Ubuntu 22.04+, Arch/CachyOS, Fedora, Bluefin / Fedora Atomic (SELinux Enforcing), and Alpine (`systemd` or `OpenRC`):
+Works on Debian 12/13, Ubuntu 22.04+, Pop!_OS, Arch/CachyOS, Fedora, Bluefin / Fedora Atomic (SELinux Enforcing), Alpine, and Void Linux (`systemd`, `OpenRC`, or `runit`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/linux/install.sh | sh
@@ -100,16 +117,19 @@ npx @sylin-org/suzu pulse
 | Command | Purpose |
 | --- | --- |
 | `suzu serve [--no-ui] [--no-auto-update] [--config PATH] [--devices-dir DIR] [--firmware-dir DIR]` | Run the loopback daemon on `127.0.0.1:7899` |
+| `suzu demo [--web] [--no-open] [--once]` | Try Suzu offline without hardware (isolated ephemeral server + synthetic storyboard on Pulse or `/app/`) |
 | `suzu launch [--host URL]` | Open the Suzu web UI (`/app/`) in your default browser when available |
 | `suzu pulse [this \| <ssh-host>]` | Full-screen responsive terminal monitor (local or over loopback SSH tunnel) |
 | `suzu install [--dry-run] [--yes] [--uninstall]` | Transparent OS setup (udev/SELinux/systemd/OpenRC on Linux, `dialer` + `rc.d` on FreeBSD, PATH/Start Menu on Windows, LaunchAgent on macOS) |
 | `suzu doctor [--devices-dir DIR]` | Check daemon health, `PATH`, board overlays, and serial permissions/conflicts |
 | `suzu list` | List live Suzu devices and candidate/busy ports |
 | `suzu boards [--devices-dir DIR]` | List all supported boards (built-in + local overlay directories) |
+| `suzu validate [PATH] [--firmware-src DIR]` | Validate board packs offline (manifest, capabilities, binary magic, overlay load, firmware source version) |
 | `suzu setup` / `suzu setup auto` / `suzu setup --probe-only` | Safe silicon-verified onboarding, flashing, and tuning |
+| `suzu progress <id> [pct%\|wait\|done\|fail\|clear] [label…]` | Report ephemeral work in progress (`waiting` beats `running`, 30 s TTL, auto-returns to monitoring) |
 | `suzu info\|ok\|warn\|error <key> [text…]` | Emit a timed overlay event |
 | `suzu set <key> <value…>` / `suzu del <key>` | Set or clear a custom monitor metric |
-| `suzu run <key> -- <command…>` | Wrap a command; emit start + ok/error overlay automatically |
+| `suzu run <key> -- <command…>` | Transparent command wrapper; shows live progress + `done`/`fail` overlay (runs normally if daemon is offline) |
 | `suzu state` / `suzu log` / `suzu quiet on\|off` | Inspect state, recent 50 events, or toggle quiet mode |
 | `suzu mcp` | Lightweight stdio MCP server (`suzu_cmd`) |
 | `suzu -` | Execute newline-delimited commands from stdin |
@@ -180,7 +200,7 @@ All publish commands run in **Plan (dry-run) mode by default** and require `--ex
 
 ## Architecture
 
-Suzu is a single-binary **5-context DDD monolith** — see [`DESIGN.md`](DESIGN.md) and [`docs/protocol.md`](docs/protocol.md).
+Suzu is a single-binary **5-context DDD monolith** — see [`DESIGN.md`](DESIGN.md), [`docs/protocol.md`](docs/protocol.md), [`docs/compatibility.md`](docs/compatibility.md), and [`examples/README.md`](examples/README.md).
 
 - **`snapshot`** — Pure in-memory state core (`watch<Arc<Snapshot>>`): hostname, expiring metrics, severity-aware timed overlay, 50-event ring, per-device config.
 - **`sensor`** — Built-in OS metrics capture (CPU, RAM, disk, Windows/Linux GPU).

@@ -6,11 +6,31 @@ use serde::{Deserialize, Serialize};
 
 const EMBEDDED_MANIFEST: &str = include_str!(concat!(env!("OUT_DIR"), "/embedded_boards.toml"));
 
+pub const DEFAULT_MAX_ENTRIES: usize = 16;
+pub const DEFAULT_MAX_KEY: usize = 32;
+pub const DEFAULT_MAX_VAL: usize = 64;
+
+fn default_max_entries() -> usize {
+    DEFAULT_MAX_ENTRIES
+}
+fn default_max_key() -> usize {
+    DEFAULT_MAX_KEY
+}
+fn default_max_val() -> usize {
+    DEFAULT_MAX_VAL
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub want: Vec<String>,
     pub hz: u16,
     pub max_line: usize,
+    #[serde(default = "default_max_entries")]
+    pub max_entries: usize,
+    #[serde(default = "default_max_key")]
+    pub max_key: usize,
+    #[serde(default = "default_max_val")]
+    pub max_val: usize,
     pub faces: Vec<String>,
 }
 
@@ -20,6 +40,9 @@ impl Default for Capabilities {
             want: vec!["host.".into(), "sys.".into(), "cfg.".into()],
             hz: 2,
             max_line: 128,
+            max_entries: DEFAULT_MAX_ENTRIES,
+            max_key: DEFAULT_MAX_KEY,
+            max_val: DEFAULT_MAX_VAL,
             faces: vec!["default".into()],
         }
     }
@@ -46,6 +69,12 @@ pub struct BoardSpec {
     pub default_want: Vec<String>,
     pub default_hz: u16,
     pub default_max: usize,
+    #[serde(default)]
+    pub default_max_entries: Option<usize>,
+    #[serde(default)]
+    pub default_max_key: Option<usize>,
+    #[serde(default)]
+    pub default_max_val: Option<usize>,
     pub faces: Vec<String>,
     /// Directory this board spec was overlaid from at runtime (`None` for compiled-in boards).
     #[serde(skip)]
@@ -58,6 +87,15 @@ impl BoardSpec {
             want: self.default_want.clone(),
             hz: self.default_hz.max(1),
             max_line: self.default_max.max(32),
+            max_entries: self
+                .default_max_entries
+                .unwrap_or(DEFAULT_MAX_ENTRIES)
+                .clamp(1, 64),
+            max_key: self.default_max_key.unwrap_or(DEFAULT_MAX_KEY).clamp(8, 64),
+            max_val: self
+                .default_max_val
+                .unwrap_or(DEFAULT_MAX_VAL)
+                .clamp(16, 256),
             faces: self.faces.clone(),
         }
     }

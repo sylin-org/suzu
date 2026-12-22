@@ -556,4 +556,60 @@ bool Core::consume_boot_requested() {
     return was_requested;
 }
 
+static inline char ascii_lower(char ch) {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+}
+
+bool is_hot_metric(const char* hot_csv, const char* token) {
+    if (hot_csv == nullptr || hot_csv[0] == '\0' || token == nullptr || token[0] == '\0') {
+        return false;
+    }
+    if (std::strncmp(token, "sys.", 4) == 0 && token[4] != '\0') {
+        token += 4;
+    }
+    const size_t tok_len = std::strlen(token);
+    if (tok_len == 0) {
+        return false;
+    }
+
+    const char* p = hot_csv;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == ',') {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char* start = p;
+        while (*p != '\0' && *p != ',') {
+            ++p;
+        }
+        const char* end = p;
+        while (end > start && *(end - 1) == ' ') {
+            --end;
+        }
+        const size_t seg_len = static_cast<size_t>(end - start);
+        if (seg_len == tok_len) {
+            bool eq = true;
+            for (size_t i = 0; i < tok_len; ++i) {
+                if (ascii_lower(start[i]) != ascii_lower(token[i])) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool hot_blink_hidden(uint32_t now_ms, bool quiet) {
+    if (quiet) {
+        return false;
+    }
+    return (now_ms % 900u) >= 650u;
+}
+
 } // namespace suzu

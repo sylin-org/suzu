@@ -19,6 +19,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::config::{AlertsConfig, Config};
 use crate::device::manifest::{BoardManifest, Capabilities};
+use crate::device::protocol::brightness_pct_to_u8;
 use crate::device::{DeviceKind, DeviceManager};
 use crate::ingest::execute_batch;
 use crate::snapshot::SnapshotStore;
@@ -50,6 +51,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/log", get(handle_log))
         .route("/api/v1/devices", get(handle_devices))
         .route("/api/v1/events", get(handle_events))
+        .route("/api/v1/devices/{id}/id", post(handle_identify))
         .route("/api/v1/devices/{id}/identify", post(handle_identify))
         .route("/api/v1/devices/{id}/config", post(handle_device_config))
         .route("/api/v1/devices/{target}/flash", post(handle_flash))
@@ -78,6 +80,7 @@ struct ServiceInfo {
     started_at_unix_ms: u64,
     sample_ms: u64,
     overlay_secs: u64,
+    disk_mount: String,
     auto_update: bool,
     config_path: Option<String>,
     config_exists: bool,
@@ -88,31 +91,42 @@ struct ServiceInfo {
 
 async fn handle_info(State(state): State<ApiState>) -> impl IntoResponse {
     let snap = state.store.current();
-    let (listen, sample_ms, overlay_secs, auto_update, alerts, config_path, config_exists) =
-        if let Ok(guard) = state.config.lock() {
-            let (cfg, path) = &*guard;
-            let exists = path.as_deref().is_some_and(|p| p.is_file());
-            (
-                cfg.listen.clone(),
-                cfg.sample_interval().as_millis() as u64,
-                cfg.overlay_secs,
-                cfg.auto_update,
-                cfg.alerts.clone(),
-                path.as_deref().map(|p| p.display().to_string()),
-                exists,
-            )
-        } else {
-            let def = Config::default();
-            (
-                def.listen.clone(),
-                def.sample_interval().as_millis() as u64,
-                def.overlay_secs,
-                def.auto_update,
-                def.alerts,
-                None,
-                false,
-            )
-        };
+    let (
+        listen,
+        sample_ms,
+        overlay_secs,
+        disk_mount,
+        auto_update,
+        alerts,
+        config_path,
+        config_exists,
+    ) = if let Ok(guard) = state.config.lock() {
+        let (cfg, path) = &*guard;
+        let exists = path.as_deref().is_some_and(|p| p.is_file());
+        (
+            cfg.listen.clone(),
+            cfg.sample_interval().as_millis() as u64,
+            cfg.overlay_secs,
+            cfg.resolved_disk_mount(),
+            cfg.auto_update,
+            cfg.alerts.clone(),
+            path.as_deref().map(|p| p.display().to_string()),
+            exists,
+        )
+    } else {
+        let def = Config::default();
+        let dm = def.resolved_disk_mount();
+        (
+            def.listen.clone(),
+            def.sample_interval().as_millis() as u64,
+            def.overlay_secs,
+            dm,
+            def.auto_update,
+            def.alerts,
+            None,
+            false,
+        )
+    };
 
     let boards = state
         .devices
@@ -149,6 +163,7 @@ async fn handle_info(State(state): State<ApiState>) -> impl IntoResponse {
         started_at_unix_ms: state.started_at_unix_ms,
         sample_ms,
         overlay_secs,
+        disk_mount,
         auto_update,
         config_path,
         config_exists,
@@ -158,14 +173,67 @@ async fn handle_info(State(state): State<ApiState>) -> impl IntoResponse {
     })
 }
 
+/// Strict loopback Origin parser: accepts only `http://` with exact host
+/// `127.0.0.1`, `localhost`, or `[::1]` and an optional valid port (`1..=65535`).
+/// Rejects prefix-spoofed origins like `http://localhost.evil.com` or `http://127.0.0.1@evil.com`.
+pub fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let Some(rest) = trimmed.strip_prefix("http://").or_else(|| {
+        (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://")).then(|| &trimmed[7..])
+    }) else {
+        return false;
+    };
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@'])
+        || rest.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+
+    let (host, port_opt) = if let Some(after_bracket) = rest.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if ipv6 != "::1" {
+            return false;
+        }
+        let port_opt = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        ("[::1]", port_opt)
+    } else if let Some((h, p)) = rest.split_once(':') {
+        (h, Some(p))
+    } else {
+        (rest, None)
+    };
+
+    let host_ok = host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost");
+    if !host_ok {
+        return false;
+    }
+
+    match port_opt {
+        None => true,
+        Some(port_str) => {
+            !port_str.is_empty()
+                && port_str.bytes().all(|b| b.is_ascii_digit())
+                && port_str.parse::<u16>().is_ok_and(|p| p >= 1)
+        }
+    }
+}
+
 fn check_origin(headers: &HeaderMap) -> Result<(), Response> {
-    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+    let Some(origin) = headers.get("origin") else {
         return Ok(());
     };
-    let ok = origin.starts_with("http://127.0.0.1")
-        || origin.starts_with("http://localhost")
-        || origin.starts_with("http://[::1]");
-    if ok {
+    let Ok(origin_str) = origin.to_str() else {
+        return Err((StatusCode::FORBIDDEN, "cross-origin request rejected").into_response());
+    };
+    if is_allowed_loopback_origin(origin_str) {
         Ok(())
     } else {
         Err((StatusCode::FORBIDDEN, "cross-origin request rejected").into_response())
@@ -225,10 +293,23 @@ async fn handle_identify(
 
 #[derive(Debug, Deserialize)]
 struct DeviceConfigUpdate {
+    /// UI brightness percentage (`0..=100`), converted to the `0..=255` firmware scale.
     brightness: Option<u8>,
+    /// Optional raw firmware brightness (`0..=255`). Mutually exclusive with `brightness`.
+    brightness_raw: Option<u8>,
     rotation: Option<u16>,
     quiet: Option<bool>,
     face: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceConfigResponse {
+    applied: bool,
+    saved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 async fn handle_device_config(
@@ -241,8 +322,28 @@ async fn handle_device_config(
         return resp;
     }
     let mut updates = Vec::new();
-    if let Some(b) = patch.brightness {
-        updates.push((format!("@{id}/cfg.brightness"), b.min(100).to_string()));
+    if patch.brightness.is_some() && patch.brightness_raw.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "err specify either brightness (0..=100) or brightness_raw (0..=255), not both\n",
+        )
+            .into_response();
+    }
+    if let Some(pct) = patch.brightness {
+        if pct > 100 {
+            return (
+                StatusCode::BAD_REQUEST,
+                "err brightness must be between 0 and 100\n",
+            )
+                .into_response();
+        }
+        updates.push((
+            format!("@{id}/cfg.brightness"),
+            brightness_pct_to_u8(pct).to_string(),
+        ));
+    }
+    if let Some(raw) = patch.brightness_raw {
+        updates.push((format!("@{id}/cfg.brightness"), raw.to_string()));
     }
     if let Some(r) = patch.rotation {
         if !matches!(r, 0 | 90 | 180 | 270) {
@@ -267,17 +368,53 @@ async fn handle_device_config(
         }
     }
 
-    // Persist user intent to suzu.toml if a config path is configured.
-    if let Ok(mut guard) = state.config.lock() {
-        for (k, v) in updates {
-            guard.0.keys.insert(k, v);
+    // Persist user intent to suzu.toml if a config path is configured, reporting
+    // write failures explicitly so callers know when a change is RAM-only.
+    let (saved, config_path, save_err) = match state.config.lock() {
+        Ok(mut guard) => {
+            for (k, v) in updates {
+                guard.0.keys.insert(k, v);
+            }
+            if let Some(path) = guard.1.clone() {
+                let path_str = Some(path.display().to_string());
+                match guard.0.save_atomic(&path) {
+                    Ok(()) => (true, path_str, None),
+                    Err(err) => (
+                        false,
+                        path_str,
+                        Some(format!(
+                            "applied in RAM only; failed to save {}: {err:#}",
+                            path.display()
+                        )),
+                    ),
+                }
+            } else {
+                (false, None, None)
+            }
         }
-        if let Some(path) = guard.1.clone() {
-            let _ = guard.0.save_atomic(&path);
-        }
-    }
+        Err(_) => (
+            false,
+            None,
+            Some("applied in RAM only; config state lock poisoned".into()),
+        ),
+    };
 
-    (StatusCode::OK, "ok\n").into_response()
+    let status = if save_err.is_some() {
+        StatusCode::INTERNAL_SERVER_ERROR
+    } else {
+        StatusCode::OK
+    };
+
+    (
+        status,
+        Json(DeviceConfigResponse {
+            applied: true,
+            saved,
+            config_path,
+            error: save_err,
+        }),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -380,6 +517,9 @@ async fn handle_events(
                 want: vec!["".into()],
                 hz: 10,
                 max_line: 512,
+                max_entries: 64,
+                max_key: 64,
+                max_val: 256,
                 faces: vec!["default".into()],
             },
         );
@@ -568,5 +708,236 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.starts_with("err "), "expected 'err ...', got {text:?}");
+    }
+
+    #[test]
+    fn strict_loopback_origin_parser_rejects_prefix_spoofing() {
+        for good in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:7899",
+            "http://localhost",
+            "http://localhost:7899",
+            "http://LOCALHOST:3000",
+            "http://[::1]",
+            "http://[::1]:7899",
+        ] {
+            assert!(is_allowed_loopback_origin(good), "should allow {good}");
+        }
+        for bad in [
+            "http://localhost.evil.com",
+            "http://localhost.evil.com:7899",
+            "http://127.0.0.1.evil.com",
+            "http://127.0.0.1@evil.com",
+            "http://localhost@evil.com",
+            "http://[::1]evil.com",
+            "http://[::1]:7899/extra",
+            "http://127.0.0.1:7899/path",
+            "http://127.0.0.2:7899",
+            "http://localhost:0",
+            "http://localhost:99999",
+            "http://localhost:",
+            "https://127.0.0.1:7899",
+            "https://localhost:7899",
+            "null",
+            "",
+        ] {
+            assert!(!is_allowed_loopback_origin(bad), "should reject {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_mutating_route_enforces_origin_and_allows_absent_origin() {
+        let store = SnapshotStore::new(
+            "nas-01".into(),
+            BTreeMap::new(),
+            Duration::from_secs(6),
+            &BTreeMap::new(),
+        );
+        let devices = DeviceManager::new(BoardManifest::embedded());
+        let _rx = devices.attach(
+            "esp8266-test".into(),
+            "esp8266-oled".into(),
+            "0.1.2".into(),
+            DeviceKind::Serial,
+            "COM1".into(),
+            Capabilities::default(),
+        );
+        let (_tx, shut_rx) = watch::channel(false);
+        let app = router(ApiState {
+            store,
+            devices,
+            config: Arc::new(Mutex::new((Config::default(), None))),
+            firmware_dir: None,
+            shutdown: shut_rx,
+            started_at_unix_ms: 1_700_000_000_000,
+        });
+
+        let routes: [(&str, &str, &str); 5] = [
+            ("/api/v1/cmd", "text/plain", "info test ok\n"),
+            ("/api/v1/devices/esp8266-test/id", "text/plain", ""),
+            ("/api/v1/devices/esp8266-test/identify", "text/plain", ""),
+            (
+                "/api/v1/devices/esp8266-test/config",
+                "application/json",
+                r#"{"rotation":90}"#,
+            ),
+            (
+                "/api/v1/devices/no-such-dev/flash",
+                "application/json",
+                "{}",
+            ),
+        ];
+
+        for (uri, ct, body) in routes {
+            // Spoofed prefix origin must be rejected on every mutating route.
+            let bad = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("origin", "http://localhost.evil.com:7899")
+                .header("content-type", ct)
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(bad).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "spoofed origin must be forbidden on {uri}"
+            );
+
+            // Local CLI/script without an Origin header must NOT be rejected with 403.
+            let no_origin = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", ct)
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(no_origin).await.unwrap();
+            assert_ne!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "missing Origin must be allowed on {uri}"
+            );
+            if !uri.ends_with("/flash") {
+                assert_eq!(resp.status(), StatusCode::OK, "expected 200 on {uri}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn device_config_converts_brightness_scale_and_reports_save_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let good_cfg_path = dir.path().join("suzu.toml");
+
+        let store = SnapshotStore::new(
+            "nas-01".into(),
+            BTreeMap::new(),
+            Duration::from_secs(6),
+            &BTreeMap::new(),
+        );
+        let devices = DeviceManager::new(BoardManifest::embedded());
+        let (_tx, shut_rx) = watch::channel(false);
+        let app = router(ApiState {
+            store: store.clone(),
+            devices: devices.clone(),
+            config: Arc::new(Mutex::new((Config::default(), Some(good_cfg_path.clone())))),
+            firmware_dir: None,
+            shutdown: shut_rx.clone(),
+            started_at_unix_ms: 1_700_000_000_000,
+        });
+
+        // 100% -> 255 in snapshot and saved to suzu.toml
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/devices/esp8266-a1/config")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"brightness":100}"#))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(body["applied"], true);
+        assert_eq!(body["saved"], true);
+        assert_eq!(
+            store
+                .current()
+                .resolved_for_device("esp8266-a1")
+                .get("cfg.brightness")
+                .map(String::as_str),
+            Some("255")
+        );
+        assert!(good_cfg_path.is_file());
+
+        // 50% -> 128, 0% -> 0, 101% -> 400
+        let req50 = Request::builder()
+            .method("POST")
+            .uri("/api/v1/devices/esp8266-a1/config")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"brightness":50}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req50).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            store
+                .current()
+                .resolved_for_device("esp8266-a1")
+                .get("cfg.brightness")
+                .map(String::as_str),
+            Some("128")
+        );
+
+        let req_bad = Request::builder()
+            .method("POST")
+            .uri("/api/v1/devices/esp8266-a1/config")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"brightness":101}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req_bad).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Save failure: point config_path at an existing directory so atomic rename fails.
+        let unwritable_path = dir.path().join("is-a-directory");
+        std::fs::create_dir(&unwritable_path).unwrap();
+        let app_fail = router(ApiState {
+            store: store.clone(),
+            devices,
+            config: Arc::new(Mutex::new((Config::default(), Some(unwritable_path)))),
+            firmware_dir: None,
+            shutdown: shut_rx,
+            started_at_unix_ms: 1_700_000_000_000,
+        });
+        let req_fail = Request::builder()
+            .method("POST")
+            .uri("/api/v1/devices/esp8266-a1/config")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"rotation":180}"#))
+            .unwrap();
+        let resp = app_fail.oneshot(req_fail).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(body["applied"], true);
+        assert_eq!(body["saved"], false);
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("applied in RAM only")
+        );
+        // Change WAS still applied in RAM even though disk save failed.
+        assert_eq!(
+            store
+                .current()
+                .resolved_for_device("esp8266-a1")
+                .get("cfg.rotation")
+                .map(String::as_str),
+            Some("180")
+        );
     }
 }

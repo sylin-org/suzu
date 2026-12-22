@@ -541,12 +541,16 @@ fn run_uf2_board_setup(
         return confirm_and_flash_uf2_volume(&vol, spec, &image, &digest, opts, stdin, out);
     }
 
-    if let Some(vol) = rp2040_uf2::find_uf2_volumes(expected_board_id)
-        .into_iter()
-        .next()
+    let existing_vols = rp2040_uf2::find_uf2_volumes(expected_board_id);
+    if opts.port.is_none()
+        && let Some(vol) =
+            rp2040_uf2::select_single_existing_uf2_volume(&existing_vols, expected_board_id)?
     {
         return confirm_and_flash_uf2_volume(&vol, spec, &image, &digest, opts, stdin, out);
     }
+
+    let pre_existing: std::collections::HashSet<PathBuf> =
+        existing_vols.into_iter().map(|v| v.root).collect();
 
     let serial_port = match opts.port.as_deref() {
         Some(p) => Some(p.to_string()),
@@ -583,7 +587,11 @@ fn run_uf2_board_setup(
         out,
         "Waiting for {expected_board_id} drive (hold BOOTSEL while plugging if needed)..."
     )?;
-    let vol = rp2040_uf2::wait_for_uf2_volume(expected_board_id, Duration::from_secs(30))?;
+    let vol = rp2040_uf2::wait_for_new_uf2_volume(
+        expected_board_id,
+        &pre_existing,
+        Duration::from_secs(30),
+    )?;
     flash_board_and_report(&vol.root, spec, &image, &digest, out)
 }
 

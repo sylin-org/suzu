@@ -11,21 +11,21 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:7899";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AlertsConfig {
-    /// Enable zero-config host threshold nudges (timed warn/ok overlays).
+    /// Enable zero-config in-place hot-number blinking (`sys.hot`) for host metrics.
     pub enabled: bool,
-    /// Warn when `sys.cpu` stays at or above this percentage (None disables).
+    /// Blink `sys.cpu` when at or above this percentage (None disables).
     pub cpu_warn: Option<u8>,
-    /// Warn when `sys.mem` stays at or above this percentage (None disables).
+    /// Blink `sys.mem` when at or above this percentage (None disables).
     pub mem_warn: Option<u8>,
-    /// Warn when `sys.disk` stays at or above this percentage (None disables).
+    /// Blink `sys.disk` when at or above this percentage (None disables).
     pub disk_warn: Option<u8>,
-    /// Warn when `sys.gpu` stays at or above this percentage (disabled by default).
+    /// Blink `sys.gpu` when at or above this percentage (None disables).
     pub gpu_warn: Option<u8>,
-    /// Seconds a metric must stay at or above threshold before nudging.
+    /// Legacy field retained for config compatibility.
     pub hold_secs: u64,
-    /// Minimum seconds between repeated nudges while a metric remains high.
+    /// Legacy field retained for config compatibility.
     pub cooldown_secs: u64,
-    /// Percentage points below threshold required to clear/recover and re-arm.
+    /// Percentage points below threshold required to stop blinking and re-arm.
     pub hysteresis: u8,
 }
 
@@ -33,10 +33,10 @@ impl Default for AlertsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            cpu_warn: Some(95),
-            mem_warn: Some(95),
+            cpu_warn: Some(90),
+            mem_warn: Some(90),
             disk_warn: Some(90),
-            gpu_warn: None,
+            gpu_warn: Some(90),
             hold_secs: 10,
             cooldown_secs: 300,
             hysteresis: 5,
@@ -51,6 +51,9 @@ pub struct Config {
     pub host_name: Option<String>,
     pub overlay_secs: u64,
     pub sample_ms: u64,
+    /// Optional explicit filesystem mount point to monitor for `sys.disk`
+    /// (defaults to the OS root/system drive: `/` on Unix, `C:\` on Windows).
+    pub disk_mount: Option<String>,
     #[serde(default = "default_true")]
     pub auto_update: bool,
     pub devices_dir: Option<PathBuf>,
@@ -64,12 +67,14 @@ impl Default for Config {
     fn default() -> Self {
         let mut ttl_secs = BTreeMap::new();
         ttl_secs.insert("sys.".into(), 10);
+        ttl_secs.insert("progress.".into(), 30);
         ttl_secs.insert("*".into(), 3600);
         Self {
             listen: DEFAULT_LISTEN.into(),
             host_name: None,
             overlay_secs: 6,
             sample_ms: 1000,
+            disk_mount: None,
             auto_update: true,
             devices_dir: None,
             ignored_ports: Vec::new(),
@@ -159,6 +164,17 @@ impl Config {
         Duration::from_millis(self.sample_ms.clamp(250, 60_000))
     }
 
+    /// Resolved filesystem mount point monitored for `sys.disk`.
+    pub fn resolved_disk_mount(&self) -> String {
+        if let Some(m) = self.disk_mount.as_deref() {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        default_root_mount()
+    }
+
     pub fn ttl_for_key(&self, key: &str) -> Option<Duration> {
         let bare = key
             .strip_prefix('@')
@@ -192,6 +208,26 @@ impl Config {
         std::fs::rename(&tmp, path)
             .with_context(|| format!("renaming temp config to {}", path.display()))?;
         Ok(())
+    }
+}
+
+fn default_root_mount() -> String {
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("SystemDrive")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "C:".into());
+        if drive.ends_with('\\') {
+            drive
+        } else {
+            format!("{drive}\\")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "/".into()
     }
 }
 
@@ -255,9 +291,10 @@ mod tests {
         assert!(minimal.auto_update);
         assert_eq!(minimal.sample_interval(), Duration::from_secs(1));
         assert!(minimal.alerts.enabled);
-        assert_eq!(minimal.alerts.cpu_warn, Some(95));
+        assert_eq!(minimal.alerts.cpu_warn, Some(90));
+        assert_eq!(minimal.alerts.mem_warn, Some(90));
         assert_eq!(minimal.alerts.disk_warn, Some(90));
-        assert_eq!(minimal.alerts.gpu_warn, None);
+        assert_eq!(minimal.alerts.gpu_warn, Some(90));
 
         let fast: Config = toml::from_str("sample_ms = 50\n").unwrap();
         assert_eq!(fast.sample_interval(), Duration::from_millis(250));

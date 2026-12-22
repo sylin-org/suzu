@@ -96,6 +96,54 @@ start_pre() {{
     )
 }
 
+/// Render the runit `/etc/sv/suzu/run` script for Void Linux / Artix hosts.
+#[cfg(any(target_os = "linux", test))]
+pub fn render_runit_run_script(target_user: &str, has_dialout: bool, has_uucp: bool) -> String {
+    if target_user == "root" {
+        return "\
+#!/bin/sh
+exec 2>&1
+mkdir -p /var/lib/suzu
+exec /usr/local/bin/suzu serve --config /var/lib/suzu/suzu.toml
+"
+        .to_string();
+    }
+
+    let mut groups = vec!["suzu-hw"];
+    if has_dialout {
+        groups.push("dialout");
+    }
+    if has_uucp {
+        groups.push("uucp");
+    }
+    let chpst_spec = format!("{target_user}:{}", groups.join(":"));
+
+    format!(
+        "\
+#!/bin/sh
+exec 2>&1
+mkdir -p /var/lib/suzu
+chown {target_user}:suzu-hw /var/lib/suzu 2>/dev/null || chown {target_user} /var/lib/suzu 2>/dev/null || true
+chmod 0750 /var/lib/suzu 2>/dev/null || true
+if command -v chpst >/dev/null 2>&1; then
+    exec chpst -u {chpst_spec} /usr/local/bin/suzu serve --config /var/lib/suzu/suzu.toml
+fi
+exec /usr/local/bin/suzu serve --config /var/lib/suzu/suzu.toml
+"
+    )
+}
+
+/// Render the runit `/etc/sv/suzu/log/run` script using `svlogd`.
+#[cfg(any(target_os = "linux", test))]
+pub fn render_runit_log_script() -> String {
+    "\
+#!/bin/sh
+mkdir -p /var/log/suzu
+exec svlogd -tt /var/log/suzu
+"
+    .to_string()
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct InstallOptions {
@@ -112,6 +160,7 @@ pub struct InstallOptions {
 enum LinuxInit {
     Systemd,
     OpenRc,
+    Runit,
     None,
 }
 
@@ -226,6 +275,9 @@ fn format_linux_plan(env: &LinuxEnv, opts: &InstallOptions) -> String {
             LinuxInit::OpenRc => lines.push(
                 "  1. Stop & remove OpenRC service `/etc/init.d/suzu`".to_string(),
             ),
+            LinuxInit::Runit => lines.push(
+                "  1. Stop & remove runit service `/var/service/suzu` and `/etc/sv/suzu`".to_string(),
+            ),
             LinuxInit::None => {}
         }
         lines.push("  2. Remove udev rules at /etc/udev/rules.d/60-suzu.rules".to_string());
@@ -289,9 +341,14 @@ fn format_linux_plan(env: &LinuxEnv, opts: &InstallOptions) -> String {
                         "  {step}. Install & enable OpenRC service `/etc/init.d/suzu`"
                     ));
                 }
+                LinuxInit::Runit => {
+                    lines.push(format!(
+                        "  {step}. Install & enable runit service `/etc/sv/suzu` -> `/var/service/suzu`"
+                    ));
+                }
                 LinuxInit::None => {
                     lines.push(format!(
-                        "  {step}. No systemd/OpenRC detected — skip service install (run `suzu serve` manually)"
+                        "  {step}. No systemd/OpenRC/runit detected — skip service install (run `suzu serve` manually)"
                     ));
                 }
             }
@@ -374,6 +431,11 @@ fn inspect_linux_env(opts: &InstallOptions) -> Result<LinuxEnv> {
         LinuxInit::Systemd
     } else if command_exists("rc-service") {
         LinuxInit::OpenRc
+    } else if command_exists("sv")
+        && Path::new("/etc/sv").is_dir()
+        && Path::new("/var/service").is_dir()
+    {
+        LinuxInit::Runit
     } else {
         LinuxInit::None
     };
@@ -512,6 +574,9 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
         LinuxInit::OpenRc => {
             let _ = run_cmd_quiet("rc-service", &["suzu", "stop"]);
         }
+        LinuxInit::Runit => {
+            let _ = run_cmd_quiet("sv", &["down", "suzu"]);
+        }
         LinuxInit::None => {}
     }
 
@@ -606,10 +671,48 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
                 run_cmd_checked("rc-service", &["suzu", "start"])?;
                 writeln!(out, "==> OpenRC service suzu started")?;
             }
+            LinuxInit::Runit => {
+                let sv_dir = Path::new("/etc/sv/suzu");
+                let log_dir = sv_dir.join("log");
+                std::fs::create_dir_all(&log_dir)
+                    .with_context(|| format!("failed to create {}", log_dir.display()))?;
+                let run_script = render_runit_run_script(
+                    &env.target_user,
+                    group_exists("dialout"),
+                    group_exists("uucp"),
+                );
+                let run_path = sv_dir.join("run");
+                std::fs::write(&run_path, run_script)
+                    .with_context(|| format!("failed to write {}", run_path.display()))?;
+                std::fs::set_permissions(&run_path, std::fs::Permissions::from_mode(0o755))?;
+
+                let log_run_path = log_dir.join("run");
+                std::fs::write(&log_run_path, render_runit_log_script())
+                    .with_context(|| format!("failed to write {}", log_run_path.display()))?;
+                std::fs::set_permissions(&log_run_path, std::fs::Permissions::from_mode(0o755))?;
+
+                let link_path = Path::new("/var/service/suzu");
+                if link_path.symlink_metadata().is_err() {
+                    std::os::unix::fs::symlink(sv_dir, link_path).with_context(|| {
+                        format!(
+                            "failed to symlink {} -> {}",
+                            link_path.display(),
+                            sv_dir.display()
+                        )
+                    })?;
+                    writeln!(
+                        out,
+                        "==> Enabled runit service /var/service/suzu (runsvdir starts it within 5s)"
+                    )?;
+                } else {
+                    let _ = run_cmd_quiet("sv", &["up", "suzu"]);
+                    writeln!(out, "==> runit service suzu started")?;
+                }
+            }
             LinuxInit::None => {
                 writeln!(
                     out,
-                    "==> No systemd or OpenRC detected; start manually with `suzu serve`"
+                    "==> No systemd, OpenRC, or runit detected; start manually with `suzu serve`"
                 )?;
             }
         }
@@ -636,6 +739,11 @@ fn execute_linux_uninstall(env: &LinuxEnv, out: &mut dyn Write) -> Result<()> {
             let _ = run_cmd_quiet("rc-service", &["suzu", "stop"]);
             let _ = run_cmd_quiet("rc-update", &["del", "suzu", "default"]);
             let _ = std::fs::remove_file("/etc/init.d/suzu");
+        }
+        LinuxInit::Runit => {
+            let _ = run_cmd_quiet("sv", &["down", "suzu"]);
+            let _ = std::fs::remove_file("/var/service/suzu");
+            let _ = std::fs::remove_dir_all("/etc/sv/suzu");
         }
         LinuxInit::None => {}
     }
@@ -1415,6 +1523,15 @@ mod tests {
         assert!(rc.contains("suzu_user:=\"test\""));
         assert!(rc.contains("/var/db/suzu/suzu.toml"));
         assert!(rc.contains("/usr/sbin/daemon"));
+    }
+
+    #[test]
+    fn renders_void_runit_scripts() {
+        let run = render_runit_run_script("test", true, false);
+        assert!(run.contains("exec chpst -u test:suzu-hw:dialout /usr/local/bin/suzu serve"));
+        assert!(run.contains("/var/lib/suzu/suzu.toml"));
+        let log = render_runit_log_script();
+        assert!(log.contains("exec svlogd -tt /var/log/suzu"));
     }
 
     #[test]

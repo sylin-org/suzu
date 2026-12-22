@@ -77,6 +77,8 @@ inline constexpr uint16_t COL_INFO    = rgb565(0x78, 0xAF, 0xF0);
 inline constexpr uint16_t COL_AUR_HI  = rgb565(0x60, 0xE0, 0xC8);
 inline constexpr uint16_t COL_AUR_LO  = rgb565(0x38, 0x70, 0xB8);
 inline constexpr uint16_t COL_TRACK   = rgb565(0x16, 0x22, 0x36);
+inline constexpr uint16_t COL_HOT_BG  = rgb565(0x00, 0x00, 0x00);
+inline constexpr uint16_t COL_HOT_FG  = rgb565(0xFF, 0x8C, 0x1A);
 
 // Fast integer RGB565 linear interpolation (alpha in 0..255).
 inline uint16_t blend565(uint16_t bg, uint16_t fg, uint8_t alpha) {
@@ -323,7 +325,13 @@ struct MetricItem {
     const char* raw;
     uint8_t pct;
     bool has_pct;
+    bool hot;
 };
+
+inline bool has_hot_metrics(const suzu::Core& core) {
+    const char* hot = core.get("sys.hot");
+    return hot != nullptr && hot[0] != '\0';
+}
 
 inline size_t collect_metrics(const suzu::Core& core, MetricItem (&items)[4]) {
     struct KeySpec {
@@ -337,13 +345,15 @@ inline size_t collect_metrics(const suzu::Core& core, MetricItem (&items)[4]) {
         {2, "sys.disk", "DISK"},
         {3, "sys.gpu", "GPU"},
     };
+    const char* hot_csv = core.get("sys.hot");
     size_t count = 0;
     for (const auto& spec : SPECS) {
         const char* val = core.get(spec.key);
         if (val != nullptr && val[0] != '\0') {
             uint8_t pct = 0;
             const bool ok = parse_percent(val, pct);
-            items[count++] = MetricItem{spec.series, spec.label, val, pct, ok};
+            const bool hot = suzu::is_hot_metric(hot_csv, spec.key);
+            items[count++] = MetricItem{spec.series, spec.label, val, pct, ok, hot};
         }
     }
     return count;

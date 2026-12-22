@@ -34,6 +34,9 @@ jobs:
       - name: Test
         run: cargo test --all-targets
 
+      - name: Validate embedded board packs (offline)
+        run: cargo run --bin suzu -- validate devices --firmware-src firmware
+
   rust-i686:
     name: Rust cross-check (linux-i686-musl)
     runs-on: ubuntu-latest
@@ -66,3 +69,32 @@ jobs:
             firmware/suzu_core/test_suzu_core.cpp \
             -o test_suzu_core
           ./test_suzu_core
+
+  firmware:
+    name: Firmware (${{ matrix.board }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [esp8266-oled, esp32-tdisplay, rp2040-matrix]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            firmware/.pio
+          key: pio-${{ matrix.board }}-${{ hashFiles('firmware/platformio.ini') }}
+
+      - name: Install PlatformIO CLI
+        run: python -m pip install --upgrade platformio
+
+      - name: Compile ${{ matrix.board }} firmware
+        run: pio run -d firmware -e ${{ matrix.board }}

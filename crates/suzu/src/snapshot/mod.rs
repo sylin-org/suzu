@@ -15,6 +15,51 @@ pub const MAX_KEYS: usize = 512;
 pub const MAX_KEY_BYTES: usize = 64;
 pub const MAX_VALUE_BYTES: usize = 256;
 pub const MAX_EVENT_RING: usize = 50;
+pub const MAX_ACTIVITIES: usize = 32;
+pub const DEFAULT_ACTIVITY_TTL_SECS: u64 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityState {
+    /// Routine background work in progress (build, backup, sync).
+    Running = 0,
+    /// Work paused awaiting human input or approval (outranks `Running`).
+    Waiting = 1,
+}
+
+impl ActivityState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activity {
+    pub id: String,
+    pub state: ActivityState,
+    pub label: String,
+    pub pct: Option<u8>,
+    pub updated_at: Instant,
+    pub updated_unix_ms: u64,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityView {
+    pub id: String,
+    pub state: ActivityState,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pct: Option<u8>,
+    pub updated_unix_ms: u64,
+    pub remaining_ms: u64,
+    /// Total number of currently live activities (including this winner).
+    #[serde(default)]
+    pub active_count: usize,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,6 +126,8 @@ pub struct SnapshotView {
     pub quiet: bool,
     pub metrics: BTreeMap<String, String>,
     pub overlay: Option<OverlayView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<ActivityView>,
 }
 
 /// Immutable domain snapshot shared across all consumers via `watch`.
@@ -89,6 +136,7 @@ pub struct Snapshot {
     pub host_name: String,
     pub metrics: BTreeMap<String, String>,
     pub overlay: Option<OverlayEvent>,
+    pub activity: Option<(Activity, usize)>,
     pub recent_events: VecDeque<LogEntry>,
 }
 
@@ -106,12 +154,26 @@ impl Snapshot {
                     remaining_ms: rem.as_millis() as u64,
                 })
         });
+        let activity = self.activity.as_ref().and_then(|(act, count)| {
+            act.expires_at
+                .checked_duration_since(now)
+                .map(|rem| ActivityView {
+                    id: act.id.clone(),
+                    state: act.state,
+                    label: act.label.clone(),
+                    pct: act.pct,
+                    updated_unix_ms: act.updated_unix_ms,
+                    remaining_ms: rem.as_millis() as u64,
+                    active_count: *count,
+                })
+        });
         let quiet = self.metrics.get("cfg.quiet").is_some_and(|v| v == "1");
         SnapshotView {
             host_name: self.host_name.clone(),
             quiet,
             metrics: self.metrics.clone(),
             overlay,
+            activity,
         }
     }
 
@@ -146,6 +208,7 @@ struct Entry {
 struct Inner {
     host_name: String,
     entries: BTreeMap<String, Entry>,
+    activities: BTreeMap<String, Activity>,
     overlay: Option<OverlayEvent>,
     recent_events: VecDeque<LogEntry>,
     next_seq: u64,
@@ -154,6 +217,31 @@ struct Inner {
 }
 
 impl Inner {
+    fn activity_ttl(&self) -> Duration {
+        let secs = self
+            .ttl_rules
+            .get("progress.")
+            .copied()
+            .unwrap_or(DEFAULT_ACTIVITY_TTL_SECS);
+        Duration::from_secs(secs.clamp(1, 86_400))
+    }
+
+    fn winning_activity(&self, now: Instant) -> Option<(Activity, usize)> {
+        let live: Vec<&Activity> = self
+            .activities
+            .values()
+            .filter(|a| a.expires_at > now)
+            .collect();
+        let count = live.len();
+        let winner = live.into_iter().max_by(|a, b| {
+            a.state
+                .cmp(&b.state)
+                .then_with(|| a.updated_at.cmp(&b.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        })?;
+        Some((winner.clone(), count))
+    }
+
     fn ttl_for(&self, key: &str) -> Option<Duration> {
         let (_, bare) = split_scope(key);
         if bare == "host.name" || bare.starts_with("cfg.") {
@@ -177,6 +265,30 @@ impl Inner {
                 metrics.insert(k.clone(), entry.value.clone());
             }
         }
+        let activity = self.winning_activity(now);
+        // Project the winning activity onto standard `progress.*` keys so existing
+        // serial firmwares and simple consumers render it without protocol breakage.
+        if let Some((ref act, count)) = activity {
+            metrics
+                .entry("progress.id".into())
+                .or_insert_with(|| act.id.clone());
+            metrics
+                .entry("progress.state".into())
+                .or_insert_with(|| act.state.as_str().into());
+            metrics
+                .entry("progress.label".into())
+                .or_insert_with(|| act.label.clone());
+            if let Some(pct) = act.pct {
+                metrics
+                    .entry("progress.pct".into())
+                    .or_insert_with(|| pct.to_string());
+            }
+            if count > 1 {
+                metrics
+                    .entry("progress.count".into())
+                    .or_insert_with(|| count.to_string());
+            }
+        }
         let overlay = self
             .overlay
             .as_ref()
@@ -186,6 +298,7 @@ impl Inner {
             host_name: self.host_name.clone(),
             metrics,
             overlay,
+            activity,
             recent_events: self.recent_events.clone(),
         })
     }
@@ -226,6 +339,7 @@ impl SnapshotStore {
         let inner = Inner {
             host_name,
             entries,
+            activities: BTreeMap::new(),
             overlay: None,
             recent_events: VecDeque::with_capacity(MAX_EVENT_RING),
             next_seq: 1,
@@ -356,17 +470,161 @@ impl SnapshotStore {
         Ok(seq)
     }
 
+    pub fn set_activity(
+        &self,
+        id: &str,
+        state: ActivityState,
+        label: &str,
+        pct: Option<u8>,
+    ) -> Result<(), &'static str> {
+        self.set_activity_at(id, state, label, pct, Instant::now(), unix_now_ms())
+    }
+
+    pub fn set_activity_at(
+        &self,
+        id: &str,
+        state: ActivityState,
+        label: &str,
+        pct: Option<u8>,
+        now: Instant,
+        updated_unix_ms: u64,
+    ) -> Result<(), &'static str> {
+        validate_key(id)?;
+        if split_scope(id).0.is_some() {
+            return Err("activity id cannot be device-scoped");
+        }
+        if label.len() > MAX_VALUE_BYTES {
+            return Err("label too long");
+        }
+        if let Some(p) = pct
+            && p > 100
+        {
+            return Err("percentage must be 0..=100");
+        }
+        let clean_label = {
+            let s = sanitize_value(label);
+            let t = s.trim();
+            if t.is_empty() {
+                id.to_string()
+            } else {
+                t.to_string()
+            }
+        };
+
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        // Drop already-expired activities before checking capacity.
+        guard.activities.retain(|_, a| a.expires_at > now);
+        if !guard.activities.contains_key(id) && guard.activities.len() >= MAX_ACTIVITIES {
+            return Err("too many concurrent activities");
+        }
+        let expires_at = now + guard.activity_ttl();
+        guard.activities.insert(
+            id.to_string(),
+            Activity {
+                id: id.to_string(),
+                state,
+                label: clean_label,
+                pct,
+                updated_at: now,
+                updated_unix_ms,
+                expires_at,
+            },
+        );
+        let snap = guard.build_snapshot(now);
+        let _ = self.tx.send_replace(snap);
+        Ok(())
+    }
+
+    pub fn clear_activity(&self, id: &str) -> Result<bool, &'static str> {
+        self.clear_activity_at(id, Instant::now())
+    }
+
+    pub fn clear_activity_at(&self, id: &str, now: Instant) -> Result<bool, &'static str> {
+        validate_key(id)?;
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        let removed = guard.activities.remove(id).is_some();
+        if removed {
+            let snap = guard.build_snapshot(now);
+            let _ = self.tx.send_replace(snap);
+        }
+        Ok(removed)
+    }
+
+    /// Atomically clear an activity and emit its completion/failure overlay event.
+    pub fn finish_activity(
+        &self,
+        id: &str,
+        level: EventLevel,
+        text: &str,
+    ) -> Result<u64, &'static str> {
+        self.finish_activity_at(id, level, text, Instant::now(), unix_now_ms())
+    }
+
+    pub fn finish_activity_at(
+        &self,
+        id: &str,
+        level: EventLevel,
+        text: &str,
+        now: Instant,
+        at_unix_ms: u64,
+    ) -> Result<u64, &'static str> {
+        validate_key(id)?;
+        if text.len() > MAX_VALUE_BYTES {
+            return Err("text too long");
+        }
+        let clean = sanitize_value(text);
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        guard.activities.remove(id);
+
+        let seq = guard.next_seq;
+        guard.next_seq += 1;
+        if guard.recent_events.len() >= MAX_EVENT_RING {
+            guard.recent_events.pop_front();
+        }
+        guard.recent_events.push_back(LogEntry {
+            seq,
+            level,
+            key: id.to_string(),
+            text: clean.clone(),
+            at_unix_ms,
+        });
+
+        let should_preempt = match &guard.overlay {
+            None => true,
+            Some(active) => active.expires_at <= now || level >= active.level,
+        };
+        if should_preempt {
+            guard.overlay = Some(OverlayEvent {
+                seq,
+                level,
+                key: id.to_string(),
+                text: clean,
+                at_unix_ms,
+                expires_at: now + guard.overlay_duration,
+            });
+        }
+
+        let snap = guard.build_snapshot(now);
+        let _ = self.tx.send_replace(snap);
+        Ok(seq)
+    }
+
     pub fn sweep(&self) -> usize {
         self.sweep_at(Instant::now())
     }
 
     pub fn sweep_at(&self, now: Instant) -> usize {
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let before = guard.entries.len();
+        let before_keys = guard.entries.len();
         guard
             .entries
             .retain(|_, entry| entry.expires_at.is_none_or(|exp| exp > now));
-        let expired_keys = before - guard.entries.len();
+        let expired_keys = before_keys - guard.entries.len();
+
+        let before_acts = guard.activities.len();
+        guard.activities.retain(|_, act| act.expires_at > now);
+        let expired_acts = before_acts - guard.activities.len();
+
         let expired_overlay = guard
             .overlay
             .as_ref()
@@ -374,11 +632,11 @@ impl SnapshotStore {
         if expired_overlay {
             guard.overlay = None;
         }
-        if expired_keys > 0 || expired_overlay {
+        if expired_keys > 0 || expired_acts > 0 || expired_overlay {
             let snap = guard.build_snapshot(now);
             let _ = self.tx.send_replace(snap);
         }
-        expired_keys + usize::from(expired_overlay)
+        expired_keys + expired_acts + usize::from(expired_overlay)
     }
 }
 
@@ -537,5 +795,99 @@ mod tests {
         assert_eq!(snap.recent_events.len(), MAX_EVENT_RING);
         assert_eq!(snap.recent_events.front().unwrap().text, "15");
         assert_eq!(snap.recent_events.back().unwrap().text, "64");
+    }
+
+    #[test]
+    fn activity_priority_refresh_completion_and_auto_expiry() {
+        let store = test_store();
+        let t0 = Instant::now();
+
+        // Start a routine running activity with percentage.
+        store
+            .set_activity_at(
+                "backup",
+                ActivityState::Running,
+                "restic /data",
+                Some(35),
+                t0,
+                1000,
+            )
+            .unwrap();
+        let snap = store.current();
+        let (act, count) = snap.activity.as_ref().unwrap();
+        assert_eq!(act.id, "backup");
+        assert_eq!(act.state, ActivityState::Running);
+        assert_eq!(act.pct, Some(35));
+        assert_eq!(*count, 1);
+        assert_eq!(
+            snap.metrics.get("progress.label").map(String::as_str),
+            Some("restic /data")
+        );
+        assert_eq!(
+            snap.metrics.get("progress.pct").map(String::as_str),
+            Some("35")
+        );
+
+        // A competing `waiting` activity (e.g. agent awaiting input) wins the display slot!
+        store
+            .set_activity_at(
+                "agent",
+                ActivityState::Waiting,
+                "Approve deploy?",
+                None,
+                t0 + Duration::from_secs(2),
+                3000,
+            )
+            .unwrap();
+        let snap2 = store.current();
+        let (act2, count2) = snap2.activity.as_ref().unwrap();
+        assert_eq!(act2.id, "agent");
+        assert_eq!(act2.state, ActivityState::Waiting);
+        assert_eq!(*count2, 2);
+        assert_eq!(
+            snap2.metrics.get("progress.state").map(String::as_str),
+            Some("waiting")
+        );
+        assert_eq!(
+            snap2.metrics.get("progress.count").map(String::as_str),
+            Some("2")
+        );
+
+        // Refreshing `backup` extends its TTL without displacing `Waiting` agent.
+        store
+            .set_activity_at(
+                "backup",
+                ActivityState::Running,
+                "restic /data",
+                Some(70),
+                t0 + Duration::from_secs(10),
+                11000,
+            )
+            .unwrap();
+        assert_eq!(store.current().activity.as_ref().unwrap().0.id, "agent");
+
+        // Completing `agent` emits an `ok` overlay and promotes `backup` back to the slot!
+        store
+            .finish_activity_at(
+                "agent",
+                EventLevel::Ok,
+                "approved",
+                t0 + Duration::from_secs(12),
+                13000,
+            )
+            .unwrap();
+        let snap3 = store.current();
+        assert_eq!(snap3.overlay.as_ref().unwrap().key, "agent");
+        assert_eq!(snap3.activity.as_ref().unwrap().0.id, "backup");
+        assert_eq!(snap3.activity.as_ref().unwrap().0.pct, Some(70));
+
+        // If `backup` disappears midway without finishing, sweep expires it cleanly after 30s!
+        assert_eq!(store.sweep_at(t0 + Duration::from_secs(35)), 1); // overlay expired, backup alive until t+40s
+        assert!(store.current().activity.is_some());
+        assert_eq!(store.sweep_at(t0 + Duration::from_secs(41)), 1); // backup expired
+        let final_snap = store.current();
+        assert!(final_snap.activity.is_none());
+        assert!(!final_snap.metrics.contains_key("progress.label"));
+        assert!(!final_snap.metrics.contains_key("progress.pct"));
     }
 }

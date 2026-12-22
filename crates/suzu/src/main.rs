@@ -5,6 +5,7 @@ use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod demo;
 mod doctor;
 mod install;
 
@@ -61,6 +62,21 @@ enum Cmd {
     },
     /// Open the Suzu web UI (/app/) in the default browser when available
     Launch,
+    /// Try Suzu offline without hardware (isolated synthetic demo on Pulse or /app/)
+    Demo {
+        /// Serve the /app/ web dashboard and open your browser instead of Pulse TUI
+        #[arg(long)]
+        web: bool,
+        /// With --web, print the URL without auto-opening the browser
+        #[arg(long)]
+        no_open: bool,
+        /// Run a single deterministic demo cycle and exit (useful for scripts/CI)
+        #[arg(long)]
+        once: bool,
+        /// Duration of each synthetic storyboard step in milliseconds
+        #[arg(long, default_value_t = 1000)]
+        step_ms: u64,
+    },
     /// Check daemon health, PATH, board overlays, and serial permissions
     Doctor {
         /// Extra directory of drop-in device folders to inspect
@@ -117,6 +133,15 @@ enum Cmd {
         #[arg(long)]
         devices_dir: Option<PathBuf>,
     },
+    /// Validate a board pack folder (or devices/ root) offline without hardware
+    Validate {
+        /// Path to a `<board-id>/` folder or a parent `devices/` directory
+        #[arg(default_value = "devices")]
+        path: PathBuf,
+        /// Optional `firmware/` source root to check `hi` beacon version agreement
+        #[arg(long)]
+        firmware_src: Option<PathBuf>,
+    },
     /// List live Suzu devices and detected candidate/busy ports
     List,
     /// Emit an info overlay event
@@ -151,6 +176,12 @@ enum Cmd {
     },
     /// Delete a monitor metric key
     Del { key: String },
+    /// Report work in progress (`suzu progress backup 42% Uploading`, `wait`, `done`, `fail`, `clear`)
+    Progress {
+        id: String,
+        #[arg(trailing_var_arg = true)]
+        args: Vec<String>,
+    },
     /// Toggle night/quiet mode (on|off)
     Quiet { mode: String },
     /// Show current snapshot state
@@ -216,6 +247,18 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Launch => run_launch(&cli.host),
+        Cmd::Demo {
+            web,
+            no_open,
+            once,
+            step_ms,
+        } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(demo::run(web, no_open, once, step_ms))?;
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Doctor { devices_dir } => Ok(doctor::run(&cli.host, devices_dir, |h, path| {
             http_request(h, "GET", path, None)
         })),
@@ -284,6 +327,36 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Validate { path, firmware_src } => {
+            let reports = suzu::device::validate::validate_path(&path, firmware_src.as_deref());
+            let mut failed = 0usize;
+            for r in &reports {
+                let id = r
+                    .board_id
+                    .as_deref()
+                    .unwrap_or_else(|| r.board_dir.to_str().unwrap_or("unknown"));
+                if r.is_ok() {
+                    println!("[OK  ] {:<18} {}", id, r.checks.join(" · "));
+                } else {
+                    failed += 1;
+                    println!("[FAIL] {:<18} ({})", id, r.board_dir.display());
+                    for err in &r.errors {
+                        println!("       - {err}");
+                    }
+                }
+            }
+            println!(
+                "\nValidated {} board pack(s): {} passed, {} failed.",
+                reports.len(),
+                reports.len() - failed,
+                failed
+            );
+            Ok(if failed == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
         Cmd::List => {
             let body = http_request(&cli.host, "GET", "/api/v1/devices", None)?;
             let inv: suzu::device::DeviceInventory = serde_json::from_str(&body)?;
@@ -325,6 +398,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             send_cmd_line(&cli.host, &format!("set {key} {}", value.join(" ")))
         }
         Cmd::Del { key } => send_cmd_line(&cli.host, &format!("del {key}")),
+        Cmd::Progress { id, args } => send_cmd_line(&cli.host, &join_evt("progress", &id, &args)),
         Cmd::Quiet { mode } => send_cmd_line(&cli.host, &format!("quiet {mode}")),
         Cmd::State => {
             let body = http_request(&cli.host, "GET", "/api/v1/state", None)?;
@@ -333,6 +407,22 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             println!("quiet: {}", view.quiet);
             if let Some(ov) = view.overlay {
                 println!("overlay: [{}] {} {}", ov.level.as_str(), ov.key, ov.text);
+            }
+            if let Some(act) = view.activity {
+                let pct = act.pct.map(|p| format!(" {p}%")).unwrap_or_default();
+                let extra = if act.active_count > 1 {
+                    format!(" (+{} more)", act.active_count - 1)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "activity: [{}] {} {}{}{}",
+                    act.state.as_str(),
+                    act.id,
+                    act.label,
+                    pct,
+                    extra
+                );
             }
             for (k, v) in view.metrics {
                 println!("{k} = {v}");
@@ -428,6 +518,7 @@ async fn run_serve(
     let sensor_task = tokio::spawn(sensor::system::run(
         store.clone(),
         cfg.sample_interval(),
+        cfg.resolved_disk_mount(),
         cfg.alerts.clone(),
         shutdown_rx.clone(),
     ));
@@ -570,7 +661,7 @@ fn run_launch(host: &str) -> Result<ExitCode> {
 
 /// Launch `url` in the OS default browser when a desktop session is available.
 /// Returns `Ok(true)` if launched, or `Ok(false)` when no graphical session/opener is available.
-fn open_in_browser(url: &str) -> Result<bool> {
+pub(crate) fn open_in_browser(url: &str) -> Result<bool> {
     #[cfg(target_os = "windows")]
     {
         ProcessCommand::new("rundll32.exe")
@@ -622,35 +713,100 @@ fn open_in_browser(url: &str) -> Result<bool> {
     }
 }
 
+fn format_run_label(cmd: &[String]) -> String {
+    let joined = cmd.join(" ");
+    let trimmed = joined.trim();
+    if trimmed.len() <= 48 {
+        return trimmed.to_string();
+    }
+    let mut end = 48;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_string()
+}
+
 fn run_wrapped(host: &str, key: &str, cmd: &[String]) -> Result<ExitCode> {
-    let _ = http_request(
+    let label = format_run_label(cmd);
+    let progress_line = format!("progress {key} {label}\n");
+    let daemon_reachable = http_request_with_timeout(
         host,
         "POST",
         "/api/v1/cmd",
-        Some(&format!("info {key} running\n")),
-    );
+        Some(&progress_line),
+        Duration::from_millis(300),
+    )
+    .is_ok();
+
+    let (stop_tx, heartbeat) = if daemon_reachable {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let hb_host = host.to_string();
+        let hb_line = progress_line.clone();
+        let handle = std::thread::spawn(move || {
+            while matches!(
+                rx.recv_timeout(Duration::from_secs(10)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = http_request_with_timeout(
+                    &hb_host,
+                    "POST",
+                    "/api/v1/cmd",
+                    Some(&hb_line),
+                    Duration::from_millis(500),
+                );
+            }
+        });
+        (Some(tx), Some(handle))
+    } else {
+        (None, None)
+    };
+
     let start = Instant::now();
-    let status = ProcessCommand::new(&cmd[0])
-        .args(&cmd[1..])
-        .status()
-        .with_context(|| format!("failed to launch '{}'", cmd[0]))?;
+    let status_res = ProcessCommand::new(&cmd[0]).args(&cmd[1..]).status();
+    drop(stop_tx);
+    if let Some(handle) = heartbeat {
+        let _ = handle.join();
+    }
+
+    let status = match status_res {
+        Ok(s) => s,
+        Err(err) => {
+            if daemon_reachable {
+                let _ = http_request_with_timeout(
+                    host,
+                    "POST",
+                    "/api/v1/cmd",
+                    Some(&format!("progress {key} clear\n")),
+                    Duration::from_millis(300),
+                );
+            }
+            return Err(err).with_context(|| format!("failed to launch '{}'", cmd[0]));
+        }
+    };
+
     let secs = start.elapsed().as_secs();
     if status.success() {
-        let _ = http_request(
-            host,
-            "POST",
-            "/api/v1/cmd",
-            Some(&format!("ok {key} done ({secs}s)\n")),
-        );
+        if daemon_reachable {
+            let _ = http_request_with_timeout(
+                host,
+                "POST",
+                "/api/v1/cmd",
+                Some(&format!("progress {key} done ({secs}s)\n")),
+                Duration::from_millis(300),
+            );
+        }
         Ok(ExitCode::SUCCESS)
     } else {
         let code = status.code().unwrap_or(1);
-        let _ = http_request(
-            host,
-            "POST",
-            "/api/v1/cmd",
-            Some(&format!("error {key} exit {code} ({secs}s)\n")),
-        );
+        if daemon_reachable {
+            let _ = http_request_with_timeout(
+                host,
+                "POST",
+                "/api/v1/cmd",
+                Some(&format!("progress {key} fail exit {code} ({secs}s)\n")),
+                Duration::from_millis(300),
+            );
+        }
         Ok(ExitCode::from(code.clamp(1, 255) as u8))
     }
 }
@@ -671,12 +827,28 @@ fn send_cmd_line(host: &str, line: &str) -> Result<ExitCode> {
 
 /// Instant synchronous loopback HTTP/1.1 client — zero Tokio overhead for CLI verbs.
 fn http_request(host: &str, method: &str, path: &str, body: Option<&str>) -> Result<String> {
+    http_request_with_timeout(host, method, path, body, Duration::from_secs(5))
+}
+
+fn http_request_with_timeout(
+    host: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<String> {
+    use std::net::ToSocketAddrs;
     let clean_host = host.trim_start_matches("http://").trim_end_matches('/');
-    let mut stream = TcpStream::connect(clean_host).with_context(|| {
+    let addr = clean_host
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .with_context(|| format!("invalid suzu address '{clean_host}'"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).with_context(|| {
         format!("could not connect to suzu at {clean_host} — is `suzu serve` running?")
     })?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
 
     let payload = body.unwrap_or("");
     let req = format!(
@@ -873,6 +1045,40 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_progress_cli_and_runs_transparently_when_daemon_offline() {
+        let cli = Cli::try_parse_from(["suzu", "progress", "backup", "42%", "Uploading", "data"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Progress { ref id, ref args } if id == "backup" && args == &["42%", "Uploading", "data"]
+        ));
+
+        // Reserve and immediately release a loopback port so nothing is listening.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dead_host = format!("127.0.0.1:{unused_port}");
+
+        #[cfg(windows)]
+        let ok_cmd = vec!["cmd.exe".into(), "/C".into(), "exit 0".into()];
+        #[cfg(not(windows))]
+        let ok_cmd = vec!["sh".into(), "-c".into(), "exit 0".into()];
+        assert_eq!(
+            run_wrapped(&dead_host, "test", &ok_cmd).unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        #[cfg(windows)]
+        let fail_cmd = vec!["cmd.exe".into(), "/C".into(), "exit 7".into()];
+        #[cfg(not(windows))]
+        let fail_cmd = vec!["sh".into(), "-c".into(), "exit 7".into()];
+        assert_eq!(
+            run_wrapped(&dead_host, "test", &fail_cmd).unwrap(),
+            ExitCode::from(7)
+        );
     }
 
     #[test]

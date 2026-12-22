@@ -77,12 +77,18 @@ private:
                                    : (portrait ? static_cast<int16_t>(others * 28 + 4) : 28);
         const int16_t hero_h = static_cast<int16_t>(avail_h - pill_h - (others > 0 ? 6 : 0));
 
-        // Hero card with color-coded left accent stripe & wide segmented utilization bar
-        const uint16_t accent = hero.has_pct ? accent_for_percent(hero.pct) : COL_TEAL;
-        const uint16_t val_col = hero.has_pct ? metric_color(hero.pct) : COL_TEXT;
+        const bool blink_off = suzu::hot_blink_hidden(now_ms, core.quiet());
 
-        canvas.fillRoundRect(margin_x, top, avail_w, hero_h, 5, COL_CARD);
-        canvas.drawRoundRect(margin_x, top, avail_w, hero_h, 5, COL_BORDER);
+        // Hero card with color-coded left accent stripe & wide segmented utilization bar
+        const uint16_t card_bg = hero.hot ? COL_HOT_BG : COL_CARD;
+        const uint16_t card_border = hero.hot ? COL_HOT_FG : COL_BORDER;
+        const uint16_t lbl_col = hero.hot ? COL_HOT_FG : COL_MUTED;
+        const uint16_t accent = hero.hot ? COL_HOT_FG : (hero.has_pct ? accent_for_percent(hero.pct) : COL_TEAL);
+        const uint16_t val_col = hero.hot ? COL_HOT_FG : (hero.has_pct ? metric_color(hero.pct) : COL_TEXT);
+        const uint16_t track_col = hero.hot ? blend565(COL_HOT_BG, COL_HOT_FG, 55) : COL_TRACK;
+
+        canvas.fillRoundRect(margin_x, top, avail_w, hero_h, 5, card_bg);
+        canvas.drawRoundRect(margin_x, top, avail_w, hero_h, 5, card_border);
         canvas.fillRect(margin_x, static_cast<int16_t>(top + 4), 4, static_cast<int16_t>(hero_h - 8), accent);
 
         char hero_val[16];
@@ -92,22 +98,27 @@ private:
             std::snprintf(hero_val, sizeof(hero_val), "%s", hero.raw);
         }
 
+        const bool show_hero_val = !(hero.hot && blink_off);
         if (portrait) {
             draw_text(canvas, PF15, static_cast<int16_t>(margin_x + 12), static_cast<int16_t>(top + 10),
-                      hero.label, COL_MUTED, true, 8);
-            const int16_t vw = static_cast<int16_t>(std::strlen(hero_val) * suzu::fonts::pf22::CHAR_W);
-            draw_text(canvas, PF22,
-                      static_cast<int16_t>(margin_x + (avail_w - vw) / 2),
-                      static_cast<int16_t>(top + (hero_h - suzu::fonts::pf22::CHAR_H) / 2),
-                      hero_val, val_col, false, 6);
+                      hero.label, lbl_col, true, 8);
+            if (show_hero_val) {
+                const int16_t vw = static_cast<int16_t>(std::strlen(hero_val) * suzu::fonts::pf22::CHAR_W);
+                draw_text(canvas, PF22,
+                          static_cast<int16_t>(margin_x + (avail_w - vw) / 2),
+                          static_cast<int16_t>(top + (hero_h - suzu::fonts::pf22::CHAR_H) / 2),
+                          hero_val, val_col, false, 6);
+            }
         } else {
             const int16_t row_y = static_cast<int16_t>(top + (hero_h - 14 - suzu::fonts::pf22::CHAR_H) / 2);
             draw_text(canvas, PF15, static_cast<int16_t>(margin_x + 14),
-                      static_cast<int16_t>(row_y + 4), hero.label, COL_MUTED, true, 8);
-            const int16_t vw = static_cast<int16_t>(std::strlen(hero_val) * suzu::fonts::pf22::CHAR_W);
-            draw_text(canvas, PF22,
-                      static_cast<int16_t>(margin_x + avail_w - 12 - vw),
-                      row_y, hero_val, val_col, false, 6);
+                      static_cast<int16_t>(row_y + 4), hero.label, lbl_col, true, 8);
+            if (show_hero_val) {
+                const int16_t vw = static_cast<int16_t>(std::strlen(hero_val) * suzu::fonts::pf22::CHAR_W);
+                draw_text(canvas, PF22,
+                          static_cast<int16_t>(margin_x + avail_w - 12 - vw),
+                          row_y, hero_val, val_col, false, 6);
+            }
         }
 
         // Segmented utilization bar along the bottom of the hero card
@@ -121,7 +132,7 @@ private:
             const int16_t lit = static_cast<int16_t>((static_cast<int32_t>(hero.pct) * segs + 50) / 100);
             for (int16_t s = 0; s < segs; ++s) {
                 const int16_t sx = static_cast<int16_t>(bx + s * (seg_w + seg_gap));
-                canvas.fillRect(sx, by, seg_w, 5, (s < lit) ? accent : COL_TRACK);
+                canvas.fillRect(sx, by, seg_w, 5, (s < lit) ? accent : track_col);
             }
         }
 
@@ -137,7 +148,7 @@ private:
                         continue;
                     }
                     const int16_t ry = static_cast<int16_t>(py + static_cast<int16_t>(slot) * (row_h + row_gap));
-                    draw_pill(canvas, margin_x, ry, avail_w, row_h, items[i]);
+                    draw_pill(canvas, margin_x, ry, avail_w, row_h, items[i], blink_off);
                     ++slot;
                 }
             } else {
@@ -151,7 +162,7 @@ private:
                     }
                     const int16_t px = static_cast<int16_t>(
                         margin_x + static_cast<int16_t>(slot) * (pw + gap_x));
-                    draw_pill(canvas, px, py, pw, pill_h, items[i]);
+                    draw_pill(canvas, px, py, pw, pill_h, items[i], blink_off);
                     ++slot;
                 }
             }
@@ -167,19 +178,28 @@ private:
                           int16_t py,
                           int16_t pw,
                           int16_t ph,
-                          const ui::MetricItem& item) {
+                          const ui::MetricItem& item,
+                          bool blink_off) {
         using namespace ui;
-        canvas.fillRoundRect(px, py, pw, ph, 4, COL_CARD);
-        canvas.drawRoundRect(px, py, pw, ph, 4, COL_BORDER);
+        const uint16_t pill_bg = item.hot ? COL_HOT_BG : COL_CARD;
+        const uint16_t pill_border = item.hot ? COL_HOT_FG : COL_BORDER;
+        const uint16_t lbl_col = item.hot ? COL_HOT_FG : COL_MUTED;
+        canvas.fillRoundRect(px, py, pw, ph, 4, pill_bg);
+        canvas.drawRoundRect(px, py, pw, ph, 4, pill_border);
 
         const int16_t ty = static_cast<int16_t>(py + (ph - suzu::fonts::pf12::CHAR_H) / 2);
-        draw_text(canvas, PF12, static_cast<int16_t>(px + 6), ty, item.label, COL_MUTED, true, 4);
+        draw_text(canvas, PF12, static_cast<int16_t>(px + 6), ty, item.label, lbl_col, true, 4);
 
+        if (item.hot && blink_off) {
+            return;
+        }
         char vbuf[12];
-        uint16_t vcol = COL_TEXT;
+        uint16_t vcol = item.hot ? COL_HOT_FG : COL_TEXT;
         if (item.has_pct) {
             std::snprintf(vbuf, sizeof(vbuf), "%u%%", static_cast<unsigned>(item.pct));
-            vcol = metric_color(item.pct);
+            if (!item.hot) {
+                vcol = metric_color(item.pct);
+            }
         } else {
             std::snprintf(vbuf, sizeof(vbuf), "%s", item.raw);
         }

@@ -1,159 +1,91 @@
-//! Zero-config host threshold nudges (sustained hold + hysteresis + cooldown).
+//! Zero-config host threshold tracker (immediate hot-state with hysteresis).
 //!
-//! Pure state machine operating over `SystemSample` values with injected
-//! timestamps so it stays 100% deterministic in unit tests and emits calm,
-//! non-spammy timed overlays (`warn` on sustained breach, `ok` on recovery).
-
-use std::time::{Duration, Instant};
+//! Pure state machine operating over `SystemSample` values that publishes
+//! breached metrics as a compact comma-separated token list (`sys.hot`, e.g.
+//! `"cpu"` or `"cpu,disk"`) so displays blink the offending number in-place
+//! without covering the screen with a full-screen banner.
 
 use crate::config::AlertsConfig;
 use crate::sensor::system::SystemSample;
-use crate::snapshot::EventLevel;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Nudge {
-    pub level: EventLevel,
-    pub key: &'static str,
-    pub text: String,
-}
 
 #[derive(Debug, Default)]
-struct MetricWatch {
-    high_since: Option<Instant>,
-    alerted: bool,
-    last_warn_at: Option<Instant>,
+struct MetricHot {
+    hot: bool,
 }
 
 pub struct ThresholdMonitor {
     cfg: AlertsConfig,
-    cpu: MetricWatch,
-    mem: MetricWatch,
-    disk: MetricWatch,
-    gpu: MetricWatch,
+    cpu: MetricHot,
+    mem: MetricHot,
+    disk: MetricHot,
+    gpu: MetricHot,
 }
 
 impl ThresholdMonitor {
     pub fn new(cfg: AlertsConfig) -> Self {
         Self {
             cfg,
-            cpu: MetricWatch::default(),
-            mem: MetricWatch::default(),
-            disk: MetricWatch::default(),
-            gpu: MetricWatch::default(),
+            cpu: MetricHot::default(),
+            mem: MetricHot::default(),
+            disk: MetricHot::default(),
+            gpu: MetricHot::default(),
         }
     }
 
-    pub fn evaluate(&mut self, sample: &SystemSample, now: Instant) -> Vec<Nudge> {
+    /// Evaluate the latest host sample and return the comma-separated list of
+    /// currently hot metrics (`cpu`, `mem`, `disk`, `gpu`), or `None` if all
+    /// monitored metrics are cool.
+    pub fn evaluate(&mut self, sample: &SystemSample) -> Option<String> {
         if !self.cfg.enabled {
-            return Vec::new();
+            self.cpu.hot = false;
+            self.mem.hot = false;
+            self.disk.hot = false;
+            self.gpu.hot = false;
+            return None;
         }
-        let hold = Duration::from_secs(self.cfg.hold_secs);
-        let cooldown = Duration::from_secs(self.cfg.cooldown_secs.max(10));
         let hyst = self.cfg.hysteresis;
 
-        let mut out = Vec::new();
-        check_metric(
-            &mut self.cpu,
-            "sys.cpu",
-            "CPU",
-            sample.cpu,
-            self.cfg.cpu_warn,
-            hold,
-            cooldown,
-            hyst,
-            now,
-            &mut out,
-        );
-        check_metric(
-            &mut self.mem,
-            "sys.mem",
-            "RAM",
-            sample.mem,
-            self.cfg.mem_warn,
-            hold,
-            cooldown,
-            hyst,
-            now,
-            &mut out,
-        );
-        check_metric(
-            &mut self.disk,
-            "sys.disk",
-            "Disk",
-            sample.disk,
-            self.cfg.disk_warn,
-            hold,
-            cooldown,
-            hyst,
-            now,
-            &mut out,
-        );
-        check_metric(
-            &mut self.gpu,
-            "sys.gpu",
-            "GPU",
-            sample.gpu,
-            self.cfg.gpu_warn,
-            hold,
-            cooldown,
-            hyst,
-            now,
-            &mut out,
-        );
-        out
+        let mut tokens: Vec<&'static str> = Vec::with_capacity(4);
+        if update_hot(&mut self.cpu, sample.cpu, self.cfg.cpu_warn, hyst) {
+            tokens.push("cpu");
+        }
+        if update_hot(&mut self.mem, sample.mem, self.cfg.mem_warn, hyst) {
+            tokens.push("mem");
+        }
+        if update_hot(&mut self.disk, sample.disk, self.cfg.disk_warn, hyst) {
+            tokens.push("disk");
+        }
+        if update_hot(&mut self.gpu, sample.gpu, self.cfg.gpu_warn, hyst) {
+            tokens.push("gpu");
+        }
+
+        if tokens.is_empty() {
+            None
+        } else {
+            Some(tokens.join(","))
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn check_metric(
-    state: &mut MetricWatch,
-    key: &'static str,
-    label: &str,
+fn update_hot(
+    state: &mut MetricHot,
     reading: Option<u8>,
     threshold: Option<u8>,
-    hold: Duration,
-    cooldown: Duration,
     hysteresis: u8,
-    now: Instant,
-    out: &mut Vec<Nudge>,
-) {
+) -> bool {
     let (Some(val), Some(limit)) = (reading, threshold) else {
-        state.high_since = None;
-        return;
+        state.hot = false;
+        return false;
     };
     let limit = limit.clamp(1, 100);
     let recover_below = limit.saturating_sub(hysteresis.max(1));
 
     if val >= limit {
-        let since = *state.high_since.get_or_insert(now);
-        if now.saturating_duration_since(since) < hold {
-            return;
-        }
-        let due = match state.last_warn_at {
-            None => true,
-            Some(prev) => now.saturating_duration_since(prev) >= cooldown,
-        };
-        if due {
-            state.alerted = true;
-            state.last_warn_at = Some(now);
-            out.push(Nudge {
-                level: EventLevel::Warn,
-                key,
-                text: format!("{label} at {val}%"),
-            });
-        }
-    } else {
-        state.high_since = None;
-        if state.alerted && val <= recover_below {
-            state.alerted = false;
-            state.last_warn_at = None;
-            out.push(Nudge {
-                level: EventLevel::Ok,
-                key,
-                text: format!("{label} back to {val}%"),
-            });
-        }
+        state.hot = true;
+    } else if val <= recover_below {
+        state.hot = false;
     }
+    state.hot
 }
 
 #[cfg(test)]
@@ -170,94 +102,64 @@ mod tests {
     }
 
     #[test]
-    fn ignores_brief_spikes_and_nudges_on_sustained_breach() {
+    fn triggers_immediately_at_default_90_for_all_metrics() {
         let mut mon = ThresholdMonitor::new(AlertsConfig::default());
-        let t0 = Instant::now();
 
-        // Brief spike for 6s (< 10s hold) followed by drop -> no nudge.
-        assert!(mon.evaluate(&sample(98, 40, 50, Some(100)), t0).is_empty());
-        assert!(
-            mon.evaluate(&sample(97, 40, 50, Some(100)), t0 + Duration::from_secs(6))
-                .is_empty()
-        );
-        assert!(
-            mon.evaluate(&sample(40, 40, 50, Some(100)), t0 + Duration::from_secs(8))
-                .is_empty()
-        );
-
-        // Sustained CPU >= 95% for 10s -> emits single warn; GPU=100% stays silent by default.
-        let t1 = t0 + Duration::from_secs(20);
-        assert!(mon.evaluate(&sample(96, 40, 50, Some(100)), t1).is_empty());
-        let nudges = mon.evaluate(&sample(97, 40, 50, Some(100)), t1 + Duration::from_secs(10));
+        assert_eq!(mon.evaluate(&sample(89, 89, 89, Some(89))), None);
         assert_eq!(
-            nudges,
-            vec![Nudge {
-                level: EventLevel::Warn,
-                key: "sys.cpu",
-                text: "CPU at 97%".into(),
-            }]
+            mon.evaluate(&sample(90, 40, 50, Some(95))).as_deref(),
+            Some("cpu,gpu")
         );
-
-        // Inside cooldown -> stays quiet.
-        assert!(
-            mon.evaluate(&sample(99, 40, 50, None), t1 + Duration::from_secs(60))
-                .is_empty()
-        );
-
-        // After 300s cooldown -> nudges again.
-        let repeat = mon.evaluate(&sample(96, 40, 50, None), t1 + Duration::from_secs(310));
-        assert_eq!(repeat.len(), 1);
-        assert_eq!(repeat[0].level, EventLevel::Warn);
-        assert_eq!(repeat[0].key, "sys.cpu");
-    }
-
-    #[test]
-    fn hysteresis_prevents_flapping_and_emits_recovery() {
-        let mut mon = ThresholdMonitor::new(AlertsConfig::default());
-        let t0 = Instant::now();
-
-        // Trigger disk warn (default 90%, hysteresis 5 -> recovers at <= 85%).
-        assert!(mon.evaluate(&sample(10, 20, 91, None), t0).is_empty());
-        let warn = mon.evaluate(&sample(10, 20, 92, None), t0 + Duration::from_secs(10));
-        assert_eq!(warn.len(), 1);
-        assert_eq!(warn[0].level, EventLevel::Warn);
-        assert_eq!(warn[0].key, "sys.disk");
-
-        // Dipping to 88% (above 85%) does not clear yet.
-        assert!(
-            mon.evaluate(&sample(10, 20, 88, None), t0 + Duration::from_secs(20))
-                .is_empty()
-        );
-
-        // Dropping to 84% emits ok recovery and re-arms.
-        let ok = mon.evaluate(&sample(10, 20, 84, None), t0 + Duration::from_secs(30));
         assert_eq!(
-            ok,
-            vec![Nudge {
-                level: EventLevel::Ok,
-                key: "sys.disk",
-                text: "Disk back to 84%".into(),
-            }]
+            mon.evaluate(&sample(91, 90, 92, Some(90))).as_deref(),
+            Some("cpu,mem,disk,gpu")
         );
     }
 
     #[test]
-    fn disabled_alerts_never_emit() {
-        let mut mon = ThresholdMonitor::new(AlertsConfig {
+    fn hysteresis_prevents_flickering_near_threshold() {
+        let mut mon = ThresholdMonitor::new(AlertsConfig::default());
+
+        // Breaches at 90% immediately (default hysteresis 5 -> clears at <= 85%).
+        assert_eq!(
+            mon.evaluate(&sample(10, 20, 90, None)).as_deref(),
+            Some("disk")
+        );
+
+        // Dipping to 88% or 86% stays hot.
+        assert_eq!(
+            mon.evaluate(&sample(10, 20, 88, None)).as_deref(),
+            Some("disk")
+        );
+        assert_eq!(
+            mon.evaluate(&sample(10, 20, 86, None)).as_deref(),
+            Some("disk")
+        );
+
+        // Dropping to 85% clears immediately.
+        assert_eq!(mon.evaluate(&sample(10, 20, 85, None)), None);
+
+        // Rising to 88% does not re-trigger until >= 90%.
+        assert_eq!(mon.evaluate(&sample(10, 20, 88, None)), None);
+        assert_eq!(
+            mon.evaluate(&sample(10, 20, 90, None)).as_deref(),
+            Some("disk")
+        );
+    }
+
+    #[test]
+    fn disabled_alerts_and_missing_readings_never_mark_hot() {
+        let mut disabled = ThresholdMonitor::new(AlertsConfig {
             enabled: false,
             ..Default::default()
         });
-        let t0 = Instant::now();
-        assert!(
-            mon.evaluate(&sample(100, 100, 100, Some(100)), t0)
-                .is_empty()
-        );
-        assert!(
-            mon.evaluate(
-                &sample(100, 100, 100, Some(100)),
-                t0 + Duration::from_secs(600)
-            )
-            .is_empty()
-        );
+        assert_eq!(disabled.evaluate(&sample(100, 100, 100, Some(100))), None);
+
+        let mut custom = ThresholdMonitor::new(AlertsConfig {
+            gpu_warn: None,
+            ..Default::default()
+        });
+        assert_eq!(custom.evaluate(&sample(20, 20, 20, Some(100))), None);
+        assert_eq!(custom.evaluate(&sample(20, 20, 20, None)), None);
     }
 }
