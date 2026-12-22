@@ -306,6 +306,11 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   box-shadow: inset 0 0 24px rgba(0, 0, 0, .65);
 }
 .vscreen-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 5px 11px;
   font-size: 11px;
   font-weight: 600;
@@ -314,6 +319,81 @@ body.runtime-offline .state-word { color: var(--ink-4); }
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.vscreen-bar.has-prog > .vbar-label,
+.vscreen-bar.has-prog > .vbar-badge,
+.vscreen-bar.has-prog > .vbar-text {
+  position: relative;
+  z-index: 1;
+}
+.vscreen-bar.has-prog > .vbar-label,
+.vscreen-bar.has-prog > .vbar-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vscreen-bar.has-prog > .vbar-badge {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.vbar-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--prog-pct, 0%);
+  pointer-events: none;
+  transition: width .3s var(--calm);
+}
+@keyframes suzu-vbar-slide {
+  0%, 100% { left: 0; }
+  50% { left: 76%; }
+}
+@keyframes suzu-vbar-pulse {
+  0%, 54% { opacity: 1; }
+  55%, 100% { opacity: .18; }
+}
+/* Slate (dual-color OLED): yellow ribbon itself acts as an XOR progress bar */
+.vscreen.mode-slate .vscreen-bar.has-prog {
+  background: #07070a;
+  color: #fbbf24;
+  border-bottom: 1px solid rgba(251, 191, 36, .35);
+}
+.vscreen.mode-slate .vscreen-bar.has-prog .vbar-fill {
+  background: #fbbf24;
+}
+.vscreen.mode-slate .vscreen-bar.has-prog .vbar-text {
+  color: #fbbf24;
+  mix-blend-mode: difference;
+}
+.vscreen.mode-slate .vscreen-bar.has-prog.is-indet.is-running .vbar-fill {
+  width: 24%;
+  animation: suzu-vbar-slide 2.4s linear infinite;
+}
+.vscreen.mode-slate .vscreen-bar.has-prog.is-indet.is-waiting .vbar-fill {
+  width: 100%;
+  animation: suzu-vbar-pulse 1.2s linear infinite;
+}
+/* Color TFT faces (Aurora / Spark / Focus): tinted header bar + 2px rail */
+.vscreen:not(.mode-slate) .vscreen-bar.has-prog.is-running .vbar-fill {
+  background: rgba(94, 234, 212, .22);
+  border-bottom: 2px solid #5eead4;
+}
+.vscreen:not(.mode-slate) .vscreen-bar.has-prog.is-running .vbar-badge { color: #5eead4; }
+.vscreen:not(.mode-slate) .vscreen-bar.has-prog.is-waiting .vbar-fill {
+  background: rgba(255, 148, 38, .26);
+  border-bottom: 2px solid #ff9426;
+}
+.vscreen:not(.mode-slate) .vscreen-bar.has-prog.is-waiting .vbar-badge { color: #ff9426; }
+.vscreen:not(.mode-slate) .vscreen-bar.has-prog.is-indet.is-running .vbar-fill {
+  width: 24%;
+  animation: suzu-vbar-slide 2.2s linear infinite;
+}
+.vscreen:not(.mode-slate) .vscreen-bar.has-prog.is-indet.is-waiting .vbar-fill {
+  width: 100%;
+  animation: suzu-vbar-pulse 1.4s ease-in-out infinite;
+}
+.vscreen.is-quiet .vbar-fill { animation: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  .vbar-fill { animation: none !important; }
 }
 .vscreen.mode-slate .vscreen-bar {
   background: rgba(251, 191, 36, .12);

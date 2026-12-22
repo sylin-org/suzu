@@ -231,6 +231,13 @@ uint32_t render_cadence_ms(const suzu::Core& c) {
     if (!c.overlay().active && !has_monitor_metrics(c)) {
         return 60u;
     }
+    const suzu::ProgressView prog =
+        (st == suzu::State::Monitor && !c.overlay().active)
+            ? suzu::read_progress(c)
+            : suzu::ProgressView{};
+    if (prog.active) {
+        return (!prog.has_pct) ? 60u : 125u;
+    }
     const int16_t cur_w = canvas ? canvas->width() : suzu::tdisplay::SCREEN_W;
     const size_t view_chars = suzu::tdisplay::ui::header_view_chars(cur_w, c.quiet());
     if (c.has_host_name() && std::strlen(c.host_name()) > view_chars) {
@@ -359,7 +366,7 @@ void loop() {
     }
 
     if (core.tick(now)) {
-        Serial.printf("hi %s esp32-tdisplay 0.1.5 faces=aurora,spark,focus\n", chip_id);
+        Serial.printf("hi %s esp32-tdisplay 0.1.6 faces=aurora,spark,focus\n", chip_id);
     }
 
     sample_history(now);

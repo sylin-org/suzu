@@ -448,6 +448,38 @@ void test_hot_metric_and_blink_timing() {
     CHECK(!suzu::hot_blink_hidden(700, true), "quiet suppresses blink");
 }
 
+void test_read_progress_structured_and_legacy() {
+    suzu::Core core;
+    CHECK(!suzu::read_progress(core).active, "inactive by default");
+
+    // Structured v0.4 keys
+    CHECK(core.feed_line("put progress.id build", 10), "put progress.id");
+    CHECK(core.feed_line("put progress.state running", 20), "put progress.state");
+    CHECK(core.feed_line("put progress.label Compiling crate", 30), "put progress.label");
+    CHECK(core.feed_line("put progress.pct 65", 40), "put progress.pct");
+
+    suzu::ProgressView pv = suzu::read_progress(core);
+    CHECK(pv.active, "structured progress active");
+    CHECK(!pv.waiting, "running is not waiting");
+    CHECK(pv.has_pct && pv.pct == 65, "pct == 65");
+    CHECK(std::strcmp(pv.label, "Compiling crate") == 0, "label matches");
+
+    // Waiting state without pct
+    CHECK(core.feed_line("del progress.pct", 50), "del pct");
+    CHECK(core.feed_line("put progress.state waiting", 60), "put waiting");
+    CHECK(core.feed_line("put progress.label Approve deploy?", 70), "put wait label");
+    pv = suzu::read_progress(core);
+    CHECK(pv.active && pv.waiting && !pv.has_pct, "waiting without pct");
+    CHECK(std::strcmp(pv.label, "Approve deploy?") == 0, "waiting label matches");
+
+    // Legacy single-key fallback
+    suzu::Core legacy;
+    CHECK(legacy.feed_line("put progress.backup 42%", 10), "legacy put");
+    pv = suzu::read_progress(legacy);
+    CHECK(pv.active && !pv.waiting && pv.has_pct && pv.pct == 42, "legacy pct 42");
+    CHECK(std::strcmp(pv.label, "backup") == 0, "legacy subkey label");
+}
+
 std::string resolve_transcript_path(const std::string& rel) {
     std::ifstream f1(rel);
     if (f1.good()) {
@@ -487,6 +519,7 @@ int main(int argc, char** argv) {
     test_cfg_getters_and_utf8_clamp();
     test_millis_rollover_and_bounce_edge_cases();
     test_hot_metric_and_blink_timing();
+    test_read_progress_structured_and_legacy();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed.\n";

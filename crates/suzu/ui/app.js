@@ -305,19 +305,47 @@
     };
   }
 
-  function renderVirtualProgress(prog) {
-    if (!prog) return "";
+  function renderVirtualHeader(vbar, snap, prog) {
+    vbar.className = "vscreen-bar";
+    vbar.style.removeProperty("--prog-pct");
+    if (!prog || snap.overlay) {
+      vbar.textContent = (snap.host_name || "SUZU") + (snap.quiet ? "  · QUIET" : "");
+      return;
+    }
+
     const waiting = String(prog.state).toLowerCase() === "waiting";
-    const pct = prog.pct !== null && prog.pct !== undefined ? Math.min(100, Math.max(0, Number(prog.pct))) : null;
-    const extra = prog.active_count > 1 ? ` +${prog.active_count - 1}` : "";
-    return `<div class="v-prog ${waiting ? "waiting" : "running"}">
-      <div class="v-prog-head">
-        <span>${waiting ? "WAIT" : "WORK"} · ${esc(prog.label)}${esc(extra)}</span>
-        ${pct !== null ? `<strong>${pct}%</strong>` : `<span>…</span>`}
-      </div>
-      ${pct !== null ? `<div class="v-prog-bar"><div style="width:${pct}%"></div></div>` : ""}
-    </div>`;
+    const pct = prog.pct !== null && prog.pct !== undefined
+      ? Math.min(100, Math.max(0, Number(prog.pct)))
+      : null;
+    const host = snap.host_name || "SUZU";
+    const showProgText = (Math.floor(Date.now() / 3500) % 2) === 1;
+    const rightBadge = pct !== null ? `${pct}%` : (waiting ? "WAIT" : (snap.quiet ? "QUIET" : ""));
+    const leftText = showProgText
+      ? (waiting && state.previewFace === "slate" ? `WAIT ${prog.label}` : prog.label)
+      : host;
+    const slateText = showProgText && pct !== null ? `${leftText} ${pct}%` : leftText;
+
+    vbar.classList.add("has-prog", waiting ? "is-waiting" : "is-running");
+    if (pct !== null) {
+      vbar.classList.add("is-det");
+      vbar.style.setProperty("--prog-pct", `${pct}%`);
+    } else {
+      vbar.classList.add("is-indet");
+    }
+
+    if (state.previewFace === "slate") {
+      vbar.innerHTML = `<span class="vbar-fill" aria-hidden="true"></span><span class="vbar-text">${esc(slateText)}</span>`;
+    } else {
+      vbar.innerHTML = `<span class="vbar-fill" aria-hidden="true"></span><span class="vbar-label">${esc(leftText)}</span>${rightBadge ? `<span class="vbar-badge">${esc(rightBadge)}</span>` : ""}`;
+    }
   }
+
+  // Toggle virtual header between hostname and progress label every 3.5 s while progress is active.
+  setInterval(() => {
+    if (state.connected && state.snapshot && !state.snapshot.overlay && activeProgress(state.snapshot)) {
+      renderVirtualHeader($("v-bar"), state.snapshot, activeProgress(state.snapshot));
+    }
+  }, 1750);
 
   function renderVirtualScreen() {
     const vscreen = $("vscreen");
@@ -326,14 +354,17 @@
     vscreen.className = `vscreen mode-${state.previewFace}`;
 
     if (!state.connected || !state.snapshot) {
+      vbar.className = "vscreen-bar";
+      vbar.style.removeProperty("--prog-pct");
       vbar.textContent = state.rememberedHost ? `${state.rememberedHost} · IDLE` : "SUZU";
       vbody.innerHTML = `<div class="v-idle">· ✦ • ✧ ·</div>`;
       return;
     }
 
     const snap = state.snapshot;
+    const prog = activeProgress(snap);
     vscreen.classList.toggle("is-quiet", Boolean(snap.quiet));
-    vbar.textContent = (snap.host_name || "SUZU") + (snap.quiet ? "  · QUIET" : "");
+    renderVirtualHeader(vbar, snap, prog);
 
     if (snap.overlay) {
       const ov = snap.overlay;
@@ -360,10 +391,7 @@
         hot: hotSet.has(k.slice(4)),
       }));
 
-    const prog = activeProgress(snap);
-    const progHtml = renderVirtualProgress(prog);
-
-    if (!items.length && !prog) {
+    if (!items.length) {
       vbody.innerHTML = `<div class="v-idle">· ✦ ·</div>`;
       return;
     }
@@ -371,25 +399,23 @@
     if (state.previewFace === "slate") {
       vbody.innerHTML = items.map((m) =>
         `<div class="v-row${m.hot ? " is-hot" : ""}"><span>${m.label}</span><strong class="v-num">${esc(m.raw)}%</strong></div>`
-      ).join("") + progHtml;
+      ).join("");
     } else if (state.previewFace === "aurora") {
       vbody.innerHTML = `<div class="v-grid">${items.map((m) =>
         `<div class="v-card${m.hot ? " is-hot" : ""}"><div class="v-card-head"><span>${m.label}</span></div><div class="v-card-val v-num ${m.hot ? "" : pctClass(m.num)}">${esc(m.raw)}%</div></div>`
-      ).join("")}</div>` + progHtml;
+      ).join("")}</div>`;
     } else if (state.previewFace === "spark") {
       vbody.innerHTML = `<div class="v-grid">${items.map((m) => {
         const stroke = m.hot ? "#ff9426" : m.num >= 90 ? "#f87171" : m.num >= 75 ? "#fbbf24" : "#5eead4";
         return `<div class="v-card${m.hot ? " is-hot" : ""}"><div class="v-card-head"><span>${m.label}</span><span class="v-num ${m.hot ? "" : pctClass(m.num)}">${esc(m.raw)}%</span></div>${sparkSvg(state.history.get(m.key) || [m.num, m.num], stroke)}</div>`;
-      }).join("")}</div>` + progHtml;
-    } else if (items.length) {
+      }).join("")}</div>`;
+    } else {
       const hero = items.reduce((best, cur) => (cur.num > best.num ? cur : best), items[0]);
       const rest = items.filter((m) => m !== hero);
       vbody.innerHTML = `
         <div class="v-focus-hero${hero.hot ? " is-hot" : ""}"><span>${hero.label}</span><strong class="v-num ${hero.hot ? "" : pctClass(hero.num)}">${esc(hero.raw)}%</strong></div>
         <div class="v-focus-pills">${rest.map((m) => `<div class="v-pill${m.hot ? " is-hot" : ""}"><span>${m.label}</span><span class="v-num ${m.hot ? "" : pctClass(m.num)}">${esc(m.raw)}%</span></div>`).join("")}</div>
-      ` + progHtml;
-    } else {
-      vbody.innerHTML = progHtml;
+      `;
     }
   }
 

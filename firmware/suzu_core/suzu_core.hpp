@@ -64,6 +64,14 @@ struct Overlay {
     uint32_t start_ms = 0;
 };
 
+struct ProgressView {
+    bool active = false;
+    bool waiting = false;
+    bool has_pct = false;
+    uint8_t pct = 0;
+    char label[MAX_VAL + 1] = {};
+};
+
 /// Deterministic ping-pong scroll offset for long hostnames.
 /// Returns 0 when text fits in view_chars or when quiet mode is active.
 size_t bounce_scroll_offset(size_t text_len,
@@ -79,6 +87,11 @@ bool is_hot_metric(const char* hot_csv, const char* token);
 /// Calm 900 ms blink cycle (650 ms visible / 250 ms hidden) for hot metric numbers.
 /// Always returns false (steady visible) when quiet mode is active.
 bool hot_blink_hidden(uint32_t now_ms, bool quiet);
+
+class Core;
+
+/// Extract structured `progress.*` activity (or legacy `progress.<name> <val>`).
+ProgressView read_progress(const Core& core);
 
 /// Pure zero-allocation RAM-only protocol & state engine shared by board firmwares.
 class Core {

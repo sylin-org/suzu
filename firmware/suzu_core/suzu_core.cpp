@@ -612,4 +612,121 @@ bool hot_blink_hidden(uint32_t now_ms, bool quiet) {
     return (now_ms % 900u) >= 650u;
 }
 
+static bool parse_progress_pct(const char* raw, uint8_t& out_pct) {
+    if (raw == nullptr) {
+        return false;
+    }
+    size_t i = 0;
+    while (raw[i] == ' ') {
+        ++i;
+    }
+    if (raw[i] < '0' || raw[i] > '9') {
+        return false;
+    }
+    uint32_t val = 0;
+    while (raw[i] >= '0' && raw[i] <= '9') {
+        if (val < 1000u) {
+            val = val * 10u + static_cast<uint32_t>(raw[i] - '0');
+        }
+        ++i;
+    }
+    if (raw[i] == '.' && raw[i + 1] >= '0' && raw[i + 1] <= '9') {
+        if (raw[i + 1] >= '5') {
+            ++val;
+        }
+        ++i;
+        while (raw[i] >= '0' && raw[i] <= '9') {
+            ++i;
+        }
+    }
+    if (raw[i] == '%') {
+        ++i;
+    }
+    while (raw[i] == ' ') {
+        ++i;
+    }
+    if (raw[i] != '\0') {
+        return false;
+    }
+    out_pct = val > 100u ? static_cast<uint8_t>(100) : static_cast<uint8_t>(val);
+    return true;
+}
+
+static void copy_label(char (&dst)[MAX_VAL + 1], const char* src) {
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t n = std::strlen(src);
+    if (n > MAX_VAL) {
+        n = MAX_VAL;
+    }
+    std::memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+ProgressView read_progress(const Core& core) {
+    ProgressView out{};
+    const char* p_label = core.get("progress.label");
+    const char* p_id = core.get("progress.id");
+    const char* p_state = core.get("progress.state");
+    const char* p_pct = core.get("progress.pct");
+
+    const bool has_structured =
+        (p_label != nullptr && p_label[0] != '\0') ||
+        (p_id != nullptr && p_id[0] != '\0') ||
+        (p_state != nullptr && p_state[0] != '\0') ||
+        (p_pct != nullptr && p_pct[0] != '\0');
+
+    if (has_structured) {
+        out.active = true;
+        if (p_state != nullptr) {
+            out.waiting = (std::strcmp(p_state, "waiting") == 0 ||
+                           std::strcmp(p_state, "WAIT") == 0);
+        }
+        uint8_t parsed = 0;
+        if (parse_progress_pct(p_pct, parsed)) {
+            out.has_pct = true;
+            out.pct = parsed;
+        }
+        if (p_label != nullptr && p_label[0] != '\0') {
+            copy_label(out.label, p_label);
+        } else if (p_id != nullptr && p_id[0] != '\0') {
+            copy_label(out.label, p_id);
+        } else {
+            copy_label(out.label, "TASK");
+        }
+        return out;
+    }
+
+    // Legacy fallback: single `progress.<name> <val>` metric
+    for (size_t i = 0; i < core.entry_count(); ++i) {
+        const Entry* e = core.entry(i);
+        if (e == nullptr || std::strncmp(e->key, "progress.", 9) != 0 || e->val[0] == '\0') {
+            continue;
+        }
+        const char* sub = e->key + 9;
+        if (std::strcmp(sub, "count") == 0) {
+            continue;
+        }
+        out.active = true;
+        uint8_t parsed = 0;
+        if (parse_progress_pct(e->val, parsed)) {
+            out.has_pct = true;
+            out.pct = parsed;
+            if (sub[0] != '\0' && std::strcmp(sub, "pct") != 0 &&
+                std::strcmp(sub, "value") != 0) {
+                copy_label(out.label, sub);
+            } else {
+                copy_label(out.label, "PROGRESS");
+            }
+        } else {
+            copy_label(out.label, e->val);
+        }
+        return out;
+    }
+
+    return out;
+}
+
 } // namespace suzu

@@ -359,16 +359,6 @@ inline size_t collect_metrics(const suzu::Core& core, MetricItem (&items)[4]) {
     return count;
 }
 
-inline const suzu::Entry* find_progress(const suzu::Core& core) {
-    for (size_t i = 0; i < core.entry_count(); ++i) {
-        const suzu::Entry* e = core.entry(i);
-        if (e != nullptr && std::strncmp(e->key, "progress.", 9) == 0 && e->val[0] != '\0') {
-            return e;
-        }
-    }
-    return nullptr;
-}
-
 struct Star {
     uint8_t fx; // 0..255 fractional X
     uint8_t fy; // 0..255 fractional Y
@@ -384,10 +374,10 @@ inline constexpr Star STARS[] = {
     {218, 136, 110, 2},{244, 163, 192, 1},
 };
 
-inline size_t header_view_chars(int16_t width, bool quiet) {
+inline size_t header_view_chars(int16_t width, bool has_right_badge) {
     const int16_t pad = 16;
-    const int16_t quiet_w = quiet ? (5 * suzu::fonts::pf12::CHAR_W + 8) : 0;
-    const int16_t avail = static_cast<int16_t>(width - pad - quiet_w);
+    const int16_t badge_w = has_right_badge ? (5 * suzu::fonts::pf12::CHAR_W + 8) : 0;
+    const int16_t avail = static_cast<int16_t>(width - pad - badge_w);
     const int16_t chars = avail / suzu::fonts::pf15::CHAR_W;
     return chars > 4 ? static_cast<size_t>(chars) : 4u;
 }
@@ -397,32 +387,97 @@ inline void render_header(GFXcanvas16& canvas,
                           const char* chip_id,
                           uint32_t now_ms) {
     const int16_t w = canvas.width();
+    const bool quiet = core.quiet();
+    const int16_t margin_x = (w >= 200) ? 10 : 6;
+
+    const suzu::ProgressView prog =
+        (core.state() == suzu::State::Monitor && !core.overlay().active)
+            ? suzu::read_progress(core)
+            : suzu::ProgressView{};
+
     canvas.fillRect(0, 0, w, 24, COL_BG);
 
+    // Progress bar integrated directly into the 24 px top header (zero card height lost).
+    char badge[8] = {};
+    uint16_t badge_col = COL_MUTED;
+    if (prog.active) {
+        const uint16_t tint = prog.waiting ? COL_HOT_FG : COL_TEAL;
+        if (prog.has_pct) {
+            int16_t fill_w = static_cast<int16_t>((static_cast<int32_t>(w) * prog.pct) / 100);
+            if (prog.pct > 0 && fill_w < 4) {
+                fill_w = 4;
+            }
+            const uint16_t fill_bg = blend565(COL_BG, tint, quiet ? 42 : 76);
+            if (fill_w > 0) {
+                canvas.fillRect(0, 0, fill_w, 22, fill_bg);
+            }
+            canvas.fillRect(0, 22, w, 2, COL_TRACK);
+            if (fill_w > 0) {
+                canvas.fillRect(0, 22, fill_w, 2, tint);
+            }
+            std::snprintf(badge, sizeof(badge), "%u%%", static_cast<unsigned>(prog.pct));
+            badge_col = tint;
+        } else if (prog.waiting) {
+            uint8_t alpha = 48;
+            if (!quiet) {
+                const int32_t s = sin_i((now_ms / 10u) & 0xFFu);
+                alpha = static_cast<uint8_t>(42 + ((s + 127) * 44) / 254);
+            }
+            canvas.fillRect(0, 0, w, 22, blend565(COL_BG, COL_HOT_FG, alpha));
+            canvas.fillRect(0, 22, w, 2, COL_HOT_FG);
+            std::snprintf(badge, sizeof(badge), "WAIT");
+            badge_col = COL_HOT_FG;
+        } else {
+            // Indeterminate running: smooth glowing comet along the 2 px bottom rail.
+            const int16_t comet_w = (w >= 200) ? 44 : 28;
+            const int16_t span = static_cast<int16_t>(std::max<int16_t>(1, w - comet_w));
+            int16_t cx = 0;
+            if (!quiet) {
+                const uint32_t step = (now_ms / 12u) % static_cast<uint32_t>(span * 2);
+                cx = (step <= static_cast<uint32_t>(span))
+                         ? static_cast<int16_t>(step)
+                         : static_cast<int16_t>(span * 2 - step);
+            }
+            canvas.fillRect(cx, 0, comet_w, 22, blend565(COL_BG, COL_TEAL, 36));
+            canvas.fillRect(0, 22, w, 2, COL_TRACK);
+            canvas.fillRect(cx, 22, comet_w, 2, COL_TEAL);
+            if (quiet) {
+                std::snprintf(badge, sizeof(badge), "QUIET");
+            }
+        }
+    } else {
+        if (quiet) {
+            std::snprintf(badge, sizeof(badge), "QUIET");
+        }
+        canvas.drawFastHLine(0, 23, w, COL_BORDER);
+        const int16_t teal_w = (w >= 200) ? 24 : 18;
+        const int16_t gold_w = (w >= 200) ? 12 : 9;
+        canvas.drawFastHLine(margin_x, 23, teal_w, COL_TEAL);
+        canvas.drawFastHLine(static_cast<int16_t>(margin_x + teal_w), 23, gold_w, COL_GOLD);
+    }
+
+    const bool has_badge = (badge[0] != '\0');
     const char* raw_name = core.has_host_name()
                                ? core.host_name()
                                : (chip_id != nullptr ? chip_id : "SUZU");
-    const size_t name_len = std::strlen(raw_name);
-    const bool quiet = core.quiet();
-    const size_t view_chars = header_view_chars(w, quiet);
+    // Alternate left header text every 3.5 s between hostname and progress label.
+    const bool show_prog_label = prog.active && (((now_ms / 3500u) % 2u) == 1u);
+    const char* display_text = show_prog_label ? prog.label : raw_name;
+    const size_t text_len = std::strlen(display_text);
+    const size_t view_chars = header_view_chars(w, has_badge);
     const size_t scroll = suzu::bounce_scroll_offset(
-        name_len, view_chars, now_ms, 220, quiet);
+        text_len, view_chars, now_ms, 220, quiet);
 
-    const int16_t margin_x = (w >= 200) ? 10 : 6;
-    draw_text(canvas, PF15, margin_x, 4, raw_name + scroll, COL_TEXT, true,
+    const uint16_t text_col = (show_prog_label && prog.waiting) ? COL_HOT_FG : COL_TEXT;
+    draw_text(canvas, PF15, margin_x, 4, display_text + scroll, text_col, true,
               static_cast<int16_t>(view_chars));
 
-    if (quiet) {
+    if (has_badge) {
+        const int16_t bw = static_cast<int16_t>(std::strlen(badge) * suzu::fonts::pf12::CHAR_W);
         draw_text(canvas, PF12,
-                  static_cast<int16_t>(w - margin_x - (5 * suzu::fonts::pf12::CHAR_W)), 6,
-                  "QUIET", COL_MUTED, false, 5);
+                  static_cast<int16_t>(w - margin_x - bw), 6,
+                  badge, badge_col, false, 6);
     }
-
-    canvas.drawFastHLine(0, 23, w, COL_BORDER);
-    const int16_t teal_w = (w >= 200) ? 24 : 18;
-    const int16_t gold_w = (w >= 200) ? 12 : 9;
-    canvas.drawFastHLine(margin_x, 23, teal_w, COL_TEAL);
-    canvas.drawFastHLine(static_cast<int16_t>(margin_x + teal_w), 23, gold_w, COL_GOLD);
 }
 
 inline void render_aurora_sky(GFXcanvas16& canvas,
@@ -537,50 +592,6 @@ inline void render_aurora_sky(GFXcanvas16& canvas,
                                 + static_cast<size_t>(fx);
             buf[fidx] = blend565(buf[fidx], COL_GOLD, core_a);
         }
-    }
-}
-
-inline void render_progress_strip(GFXcanvas16& canvas, const suzu::Entry* entry) {
-    const int16_t w = canvas.width();
-    const int16_t h = canvas.height();
-    const int16_t strip_y = static_cast<int16_t>(h - 17);
-    const int16_t margin_x = (w >= 200) ? 10 : 6;
-
-    canvas.fillRect(0, strip_y, w, 17, COL_CARD);
-    canvas.drawFastHLine(0, strip_y, w, COL_BORDER);
-
-    const char* label = entry->key + 9;
-    if (label[0] == '\0') {
-        label = "TASK";
-    }
-    const int16_t max_label = static_cast<int16_t>((w - 2 * margin_x - 36) / suzu::fonts::pf12::CHAR_W);
-    draw_text(canvas, PF12, margin_x, static_cast<int16_t>(strip_y + 2),
-              label, COL_MUTED, true, max_label > 2 ? max_label : 2);
-
-    uint8_t pct = 0;
-    if (parse_percent(entry->val, pct)) {
-        char pct_buf[8];
-        std::snprintf(pct_buf, sizeof(pct_buf), "%u%%", static_cast<unsigned>(pct));
-        const int16_t pw = static_cast<int16_t>(
-            std::strlen(pct_buf) * suzu::fonts::pf12::CHAR_W);
-        draw_text(canvas, PF12,
-                  static_cast<int16_t>(w - margin_x - pw), static_cast<int16_t>(strip_y + 2),
-                  pct_buf, COL_TEAL, false, 5);
-
-        const int16_t bar_w = static_cast<int16_t>(w - 2 * margin_x);
-        const int16_t fill_w = static_cast<int16_t>((bar_w * pct) / 100u);
-        canvas.fillRect(margin_x, static_cast<int16_t>(h - 3), bar_w, 2, COL_BORDER);
-        if (fill_w > 0) {
-            canvas.fillRect(margin_x, static_cast<int16_t>(h - 3), fill_w, 2, COL_TEAL);
-        }
-    } else {
-        const int16_t max_val = (w >= 200) ? 14 : 8;
-        const int16_t vw = static_cast<int16_t>(
-            std::min<size_t>(std::strlen(entry->val), static_cast<size_t>(max_val))
-            * suzu::fonts::pf12::CHAR_W);
-        draw_text(canvas, PF12,
-                  static_cast<int16_t>(w - margin_x - vw), static_cast<int16_t>(strip_y + 2),
-                  entry->val, COL_TEAL, false, max_val);
     }
 }
 

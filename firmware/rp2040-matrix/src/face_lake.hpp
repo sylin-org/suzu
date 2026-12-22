@@ -56,6 +56,11 @@ public:
         const Overlay& ov = core.overlay();
         if (ov.active) {
             render_overlay(ov, now_ms, quiet, rot, out);
+        } else if (core.state() == State::Monitor) {
+            const ProgressView prog = read_progress(core);
+            if (prog.active) {
+                render_progress_row(prog, now_ms, quiet, rot, out);
+            }
         }
     }
 
@@ -354,6 +359,59 @@ private:
                     const float ring = (1.0f - diff / 0.85f) * cycle_fade * life_fade;
                     out.add_xy(x, y, color, rot, ring);
                 }
+            }
+        }
+    }
+
+    static void render_progress_row(const ProgressView& prog,
+                                    uint32_t now_ms,
+                                    bool quiet,
+                                    uint8_t rot,
+                                    Matrix5x5& out) {
+        static constexpr uint8_t ROW = Matrix5x5::HEIGHT - 1u;
+        static constexpr Rgb COL_RUN{40, 216, 208};
+        static constexpr Rgb COL_WAIT{255, 148, 38};
+
+        if (prog.waiting && !prog.has_pct) {
+            float gain = 0.35f;
+            if (!quiet) {
+                const float phase = static_cast<float>(now_ms % 1400u) / 1400.0f;
+                const float wave = 0.5f - 0.5f * std::cos(phase * 6.2831853f);
+                gain = 0.20f + 0.70f * wave;
+            }
+            for (uint8_t x = 0; x < Matrix5x5::WIDTH; ++x) {
+                out.add_xy(x, ROW, COL_WAIT, rot, gain);
+            }
+            return;
+        }
+
+        if (prog.has_pct) {
+            const Rgb col = prog.waiting ? COL_WAIT : COL_RUN;
+            const float lit = (static_cast<float>(prog.pct) * static_cast<float>(Matrix5x5::WIDTH)) / 100.0f;
+            for (uint8_t x = 0; x < Matrix5x5::WIDTH; ++x) {
+                const float rem = lit - static_cast<float>(x);
+                if (rem <= 0.0f) {
+                    continue;
+                }
+                const float frac = rem >= 1.0f ? 1.0f : rem;
+                const float gain = (quiet ? 0.45f : 0.85f) * frac;
+                out.add_xy(x, ROW, col, rot, gain);
+            }
+            return;
+        }
+
+        // Indeterminate running: calm cyan-teal Larson scanner across bottom row.
+        if (quiet) {
+            out.add_xy(2, ROW, COL_RUN, rot, 0.40f);
+            return;
+        }
+        const float cycle = static_cast<float>(now_ms % 1600u) / 1600.0f;
+        const float pos = (cycle < 0.5f) ? (cycle * 8.0f) : ((1.0f - cycle) * 8.0f);
+        for (uint8_t x = 0; x < Matrix5x5::WIDTH; ++x) {
+            const float dist = std::fabs(static_cast<float>(x) - pos);
+            if (dist < 1.25f) {
+                const float gain = (1.0f - dist / 1.25f) * 0.85f;
+                out.add_xy(x, ROW, COL_RUN, rot, gain);
             }
         }
     }
