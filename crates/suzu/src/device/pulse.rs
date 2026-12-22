@@ -755,6 +755,12 @@ fn render_metrics(
         .constraints(row_constraints)
         .split(area);
 
+    let hot_raw = model.metrics.get("sys.hot").map(String::as_str);
+    let blink_off = hot_blink_hidden(model.started.elapsed(), model.quiet);
+    let hot_fg = Color::Rgb(255, 148, 38);
+    let hot_bg = Color::Rgb(0, 0, 0);
+    let hot_track = Color::Rgb(42, 24, 8);
+
     for (i, (key, label, pct)) in cards.iter().enumerate() {
         let cell = if two_col {
             let cols = Layout::default()
@@ -766,7 +772,10 @@ fn render_metrics(
             row_areas[i]
         };
 
-        let bar_color = if model.quiet {
+        let is_hot = is_hot_metric(hot_raw, key);
+        let bar_color = if is_hot {
+            hot_fg
+        } else if model.quiet {
             accent
         } else if *pct >= 90 {
             Color::Rgb(240, 88, 80)
@@ -776,15 +785,49 @@ fn render_metrics(
             accent
         };
 
-        let block = Block::default()
-            .title(Span::styled(
-                format!(" {label}  {pct}% "),
+        let pct_str = format!("{pct}%");
+        let title_spans = if is_hot {
+            let num_text = if blink_off {
+                " ".repeat(pct_str.len())
+            } else {
+                pct_str.clone()
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {label}  "),
+                    Style::default().fg(hot_fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{num_text} "),
+                    Style::default().fg(hot_fg).add_modifier(Modifier::BOLD),
+                ),
+            ])
+        } else {
+            Line::from(Span::styled(
+                format!(" {label}  {pct_str} "),
                 Style::default().fg(fg).add_modifier(Modifier::BOLD),
             ))
+        };
+
+        let mut block = Block::default()
+            .title(title_spans)
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Rgb(32, 44, 58)));
+            .border_style(Style::default().fg(if is_hot {
+                hot_fg
+            } else {
+                Color::Rgb(32, 44, 58)
+            }));
+        if is_hot {
+            block = block.style(Style::default().bg(hot_bg));
+        }
         let inner = block.inner(cell);
         frame.render_widget(block, cell);
+
+        let track_bg = if is_hot {
+            hot_track
+        } else {
+            Color::Rgb(24, 34, 46)
+        };
 
         if inner.height >= 3 {
             let parts = Layout::default()
@@ -796,22 +839,30 @@ fn render_metrics(
                 .get(*key)
                 .map(|r| r.iter().copied().collect())
                 .unwrap_or_else(|| vec![u64::from(*pct)]);
-            let spark = Sparkline::default()
+            let mut spark = Sparkline::default()
                 .data(&data)
                 .max(100)
                 .style(Style::default().fg(bar_color));
+            if is_hot {
+                spark = spark.style(Style::default().fg(bar_color).bg(hot_bg));
+            }
             frame.render_widget(spark, parts[0]);
 
             let gauge = Gauge::default()
                 .percent(*pct)
                 .label("")
-                .gauge_style(Style::default().fg(bar_color).bg(Color::Rgb(24, 34, 46)));
+                .gauge_style(Style::default().fg(bar_color).bg(track_bg));
             frame.render_widget(gauge, parts[1]);
         } else {
+            let gauge_label = if is_hot && blink_off {
+                String::new()
+            } else {
+                pct_str
+            };
             let gauge = Gauge::default()
                 .percent(*pct)
-                .label(format!("{pct}%"))
-                .gauge_style(Style::default().fg(bar_color).bg(Color::Rgb(24, 34, 46)));
+                .label(gauge_label)
+                .gauge_style(Style::default().fg(bar_color).bg(track_bg));
             frame.render_widget(gauge, inner);
         }
     }
@@ -867,6 +918,20 @@ fn render_idle(frame: &mut ratatui::Frame, area: Rect, model: &PulseModel) {
 
     let p = Paragraph::new(lines).alignment(Alignment::Center);
     frame.render_widget(p, area);
+}
+
+fn is_hot_metric(hot_csv: Option<&str>, key: &str) -> bool {
+    let Some(raw) = hot_csv else {
+        return false;
+    };
+    let needle = key.strip_prefix("sys.").unwrap_or(key);
+    raw.split(',')
+        .map(str::trim)
+        .any(|tok| !tok.is_empty() && tok.eq_ignore_ascii_case(needle))
+}
+
+fn hot_blink_hidden(elapsed: Duration, quiet: bool) -> bool {
+    !quiet && (elapsed.as_millis() % 900) >= 650
 }
 
 fn level_color(level: &str) -> Color {
@@ -1013,5 +1078,12 @@ mod tests {
         assert!(!model.connected);
         assert!(model.activity.is_none());
         assert_eq!(model.host_name.as_deref(), Some("workstation"));
+
+        assert!(is_hot_metric(Some("cpu,disk"), "sys.cpu"));
+        assert!(is_hot_metric(Some("cpu, disk"), "disk"));
+        assert!(!is_hot_metric(Some("cpu,disk"), "sys.mem"));
+        assert!(!hot_blink_hidden(Duration::from_millis(640), false));
+        assert!(hot_blink_hidden(Duration::from_millis(700), false));
+        assert!(!hot_blink_hidden(Duration::from_millis(700), true));
     }
 }

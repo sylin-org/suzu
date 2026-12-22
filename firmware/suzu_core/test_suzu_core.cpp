@@ -430,6 +430,24 @@ void test_millis_rollover_and_bounce_edge_cases() {
     CHECK(suzu::bounce_scroll_offset(12, 8, 500, 100, true) == 0, "quiet -> 0");
 }
 
+void test_hot_metric_and_blink_timing() {
+    CHECK(!suzu::is_hot_metric(nullptr, "cpu"), "null hot_csv -> false");
+    CHECK(!suzu::is_hot_metric("", "cpu"), "empty hot_csv -> false");
+    CHECK(suzu::is_hot_metric("cpu", "cpu"), "single match");
+    CHECK(suzu::is_hot_metric("cpu", "sys.cpu"), "sys. prefix stripped");
+    CHECK(suzu::is_hot_metric("cpu, disk , gpu", "sys.disk"), "trimmed multi match");
+    CHECK(suzu::is_hot_metric("MEM,GPU", "sys.mem"), "case-insensitive match");
+    CHECK(!suzu::is_hot_metric("cpuload,disk", "sys.cpu"), "no partial prefix false match");
+    CHECK(!suzu::is_hot_metric("cpu,disk", "sys.mem"), "absent token -> false");
+
+    CHECK(!suzu::hot_blink_hidden(0, false), "visible at 0 ms");
+    CHECK(!suzu::hot_blink_hidden(649, false), "visible at 649 ms");
+    CHECK(suzu::hot_blink_hidden(650, false), "hidden at 650 ms");
+    CHECK(suzu::hot_blink_hidden(899, false), "hidden at 899 ms");
+    CHECK(!suzu::hot_blink_hidden(900, false), "visible again at 900 ms");
+    CHECK(!suzu::hot_blink_hidden(700, true), "quiet suppresses blink");
+}
+
 std::string resolve_transcript_path(const std::string& rel) {
     std::ifstream f1(rel);
     if (f1.good()) {
@@ -468,6 +486,7 @@ int main(int argc, char** argv) {
     test_feed_byte_overlong_and_crlf();
     test_cfg_getters_and_utf8_clamp();
     test_millis_rollover_and_bounce_edge_cases();
+    test_hot_metric_and_blink_timing();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed.\n";

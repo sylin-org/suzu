@@ -419,6 +419,43 @@ body.runtime-offline .state-word { color: var(--ink-4); }
 .metric-bar > div { height: 100%; background: var(--ink-3); transition: width .25s var(--calm); }
 .metric-bar > div.warn { background: var(--warn); }
 .metric-bar > div.crit { background: var(--danger); }
+
+/* Hot threshold indicator: black pane + vivid orange foreground + blinking number */
+@keyframes suzu-hot-blink {
+  0%, 72% { opacity: 1; }
+  72.1%, 100% { opacity: 0; }
+}
+.metric-cell.is-hot,
+.v-card.is-hot,
+.v-focus-hero.is-hot,
+.v-pill.is-hot {
+  background: #000;
+  border-color: #ff9426;
+  color: #ff9426;
+}
+.v-focus-hero.is-hot { border-left-color: #ff9426; }
+.metric-cell.is-hot .metric-key,
+.v-card.is-hot .v-card-head,
+.v-focus-hero.is-hot > span,
+.v-pill.is-hot > span { color: #ff9426; }
+.metric-cell.is-hot .metric-val,
+.v-card.is-hot .v-num,
+.v-focus-hero.is-hot .v-num,
+.v-pill.is-hot .v-num {
+  color: #ff9426;
+  animation: suzu-hot-blink .9s linear infinite;
+}
+.vscreen.mode-slate .v-row.is-hot .v-num {
+  animation: suzu-hot-blink .9s linear infinite;
+}
+.metric-cell.is-hot .metric-bar { background: rgba(255, 148, 38, .22); }
+.metric-cell.is-hot .metric-bar > div { background: #ff9426; }
+body.runtime-quiet .metric-cell.is-hot .metric-val,
+.vscreen.is-quiet .is-hot .v-num { animation: none; opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .metric-cell.is-hot .metric-val,
+  .is-hot .v-num { animation: none; opacity: 1; }
+}
 .spark { width: 100%; height: 22px; display: block; margin-top: 5px; }
 
 .hero-meta {

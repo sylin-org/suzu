@@ -65,6 +65,7 @@ private:
         const int16_t avail_h = static_cast<int16_t>(bottom - top);
         const int16_t margin_x = portrait ? 6 : 8;
         const int16_t avail_w = static_cast<int16_t>(w - 2 * margin_x);
+        const bool blink_off = suzu::hot_blink_hidden(now_ms, core.quiet());
 
         if (portrait || count == 1) {
             const int16_t gap_y = 5;
@@ -72,7 +73,7 @@ private:
                 (avail_h - gap_y * static_cast<int16_t>(count - 1)) / static_cast<int16_t>(count));
             for (size_t i = 0; i < count; ++i) {
                 const int16_t cy = static_cast<int16_t>(top + static_cast<int16_t>(i) * (ch + gap_y));
-                draw_spark_card(canvas, margin_x, cy, avail_w, ch, items[i]);
+                draw_spark_card(canvas, margin_x, cy, avail_w, ch, items[i], blink_off);
             }
         } else if (count == 2) {
             const int16_t gap_x = 6;
@@ -80,7 +81,7 @@ private:
             for (size_t i = 0; i < 2; ++i) {
                 const int16_t cx = static_cast<int16_t>(
                     margin_x + static_cast<int16_t>(i) * (cw + gap_x));
-                draw_spark_card(canvas, cx, top, cw, avail_h, items[i]);
+                draw_spark_card(canvas, cx, top, cw, avail_h, items[i], blink_off);
             }
         } else {
             // 3 or 4 metrics in landscape: crisp 2x2 grid (if 3 metrics, 3rd spans full bottom width!).
@@ -91,13 +92,13 @@ private:
             for (size_t i = 0; i < count; ++i) {
                 if (count == 3 && i == 2) {
                     draw_spark_card(canvas, margin_x, static_cast<int16_t>(top + ch + gap_y),
-                                    avail_w, ch, items[i]);
+                                    avail_w, ch, items[i], blink_off);
                 } else {
                     const int16_t col = static_cast<int16_t>(i % 2u);
                     const int16_t row = static_cast<int16_t>(i / 2u);
                     const int16_t cx = static_cast<int16_t>(margin_x + col * (cw + gap_x));
                     const int16_t cy = static_cast<int16_t>(top + row * (ch + gap_y));
-                    draw_spark_card(canvas, cx, cy, cw, ch, items[i]);
+                    draw_spark_card(canvas, cx, cy, cw, ch, items[i], blink_off);
                 }
             }
         }
@@ -112,31 +113,40 @@ private:
                          int16_t cy,
                          int16_t cw,
                          int16_t ch,
-                         const ui::MetricItem& item) const {
+                         const ui::MetricItem& item,
+                         bool blink_off) const {
         using namespace ui;
-        canvas.fillRoundRect(cx, cy, cw, ch, 4, COL_CARD);
-        canvas.drawRoundRect(cx, cy, cw, ch, 4, COL_BORDER);
+        const uint16_t card_bg = item.hot ? COL_HOT_BG : COL_CARD;
+        const uint16_t card_border = item.hot ? COL_HOT_FG : COL_BORDER;
+        const uint16_t lbl_col = item.hot ? COL_HOT_FG : COL_MUTED;
+        const uint16_t track_col = item.hot ? blend565(COL_HOT_BG, COL_HOT_FG, 50) : COL_TRACK;
+        canvas.fillRoundRect(cx, cy, cw, ch, 4, card_bg);
+        canvas.drawRoundRect(cx, cy, cw, ch, 4, card_border);
 
         char val_buf[16];
-        uint16_t accent = COL_TEAL;
-        uint16_t val_col = COL_TEXT;
+        uint16_t accent = item.hot ? COL_HOT_FG : COL_TEAL;
+        uint16_t val_col = item.hot ? COL_HOT_FG : COL_TEXT;
         if (item.has_pct) {
             std::snprintf(val_buf, sizeof(val_buf), "%u%%", static_cast<unsigned>(item.pct));
-            accent = accent_for_percent(item.pct);
-            val_col = metric_color(item.pct);
+            if (!item.hot) {
+                accent = accent_for_percent(item.pct);
+                val_col = metric_color(item.pct);
+            }
         } else {
             std::snprintf(val_buf, sizeof(val_buf), "%s", item.raw);
         }
 
         draw_text(canvas, PF12, static_cast<int16_t>(cx + 6), static_cast<int16_t>(cy + 4),
-                  item.label, COL_MUTED, true, 6);
+                  item.label, lbl_col, true, 6);
 
-        const int16_t vw = static_cast<int16_t>(
-            std::strlen(val_buf) * suzu::fonts::pf12::CHAR_W);
-        draw_text(canvas, PF12,
-                  static_cast<int16_t>(std::max<int16_t>(cx + 36, cx + cw - 6 - vw)),
-                  static_cast<int16_t>(cy + 4),
-                  val_buf, val_col, false, 6);
+        if (!(item.hot && blink_off)) {
+            const int16_t vw = static_cast<int16_t>(
+                std::strlen(val_buf) * suzu::fonts::pf12::CHAR_W);
+            draw_text(canvas, PF12,
+                      static_cast<int16_t>(std::max<int16_t>(cx + 36, cx + cw - 6 - vw)),
+                      static_cast<int16_t>(cy + 4),
+                      val_buf, val_col, false, 6);
+        }
 
         // Sparkline plot box
         const int16_t px = static_cast<int16_t>(cx + 5);
@@ -150,11 +160,11 @@ private:
         // Subtle baseline & 50% guide line
         const int16_t mid_y = static_cast<int16_t>(py + ph / 2);
         for (int16_t x = px; x < px + pw; x += 4) {
-            canvas.drawPixel(x, mid_y, COL_TRACK);
+            canvas.drawPixel(x, mid_y, track_col);
         }
-        canvas.drawFastHLine(px, static_cast<int16_t>(py + ph - 1), pw, COL_TRACK);
+        canvas.drawFastHLine(px, static_cast<int16_t>(py + ph - 1), pw, track_col);
 
-        const uint16_t fill_col = blend565(COL_CARD, accent, 85);
+        const uint16_t fill_col = blend565(card_bg, accent, 85);
         const size_t n = (history_ != nullptr) ? history_->count[item.series] : 0u;
         if (n == 0u) {
             // Fall back to a flat line at the current percentage until history fills.

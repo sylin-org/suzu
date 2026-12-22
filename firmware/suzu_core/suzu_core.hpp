@@ -72,6 +72,14 @@ size_t bounce_scroll_offset(size_t text_len,
                             uint32_t step_ms,
                             bool quiet);
 
+/// Check whether `token` (e.g. "cpu" or "sys.cpu") appears in a comma-separated
+/// `sys.hot` value (e.g. "cpu,disk"). Case-insensitive exact token match.
+bool is_hot_metric(const char* hot_csv, const char* token);
+
+/// Calm 900 ms blink cycle (650 ms visible / 250 ms hidden) for hot metric numbers.
+/// Always returns false (steady visible) when quiet mode is active.
+bool hot_blink_hidden(uint32_t now_ms, bool quiet);
+
 /// Pure zero-allocation RAM-only protocol & state engine shared by board firmwares.
 class Core {
 public:

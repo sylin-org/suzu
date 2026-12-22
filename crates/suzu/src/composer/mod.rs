@@ -108,7 +108,10 @@ fn key_priority_tier(key: &str) -> u8 {
         0
     } else if key == "host.name" {
         1
-    } else if matches!(key, "sys.cpu" | "sys.mem" | "sys.disk" | "sys.gpu") {
+    } else if matches!(
+        key,
+        "sys.cpu" | "sys.mem" | "sys.disk" | "sys.gpu" | "sys.hot"
+    ) {
         2
     } else if key.starts_with("progress.") {
         3

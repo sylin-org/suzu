@@ -158,8 +158,13 @@ pub async fn run(
                 if let Some(v) = s.gpu {
                     let _ = store.set("sys.gpu", &v.to_string());
                 }
-                for nudge in monitor.evaluate(&s, Instant::now()) {
-                    let _ = store.emit(nudge.level, nudge.key, &nudge.text);
+                match monitor.evaluate(&s) {
+                    Some(hot) => {
+                        let _ = store.set("sys.hot", &hot);
+                    }
+                    None => {
+                        let _ = store.del("sys.hot");
+                    }
                 }
             }
             changed = shutdown.changed() => {

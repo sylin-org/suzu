@@ -204,7 +204,7 @@
     $("state-word").textContent = word;
 
     const metricCount = snap
-      ? Object.keys(snap.metrics || {}).filter((k) => !k.startsWith("cfg.") && k !== "host.name" && !k.startsWith("@")).length
+      ? Object.keys(snap.metrics || {}).filter((k) => !k.startsWith("cfg.") && k !== "host.name" && k !== "sys.hot" && !k.startsWith("@")).length
       : 0;
     const host = snap?.host_name || state.rememberedHost || "—";
     const facts = [
@@ -277,6 +277,17 @@
     });
   }
 
+  function hotMetricsSet(snap) {
+    const raw = snap?.metrics?.["sys.hot"];
+    const out = new Set();
+    if (!raw) return out;
+    for (const tok of String(raw).split(",")) {
+      const clean = tok.trim().toLowerCase();
+      if (clean) out.add(clean);
+    }
+    return out;
+  }
+
   function activeProgress(snap) {
     if (!snap) return null;
     if (snap.activity) return snap.activity;
@@ -321,6 +332,7 @@
     }
 
     const snap = state.snapshot;
+    vscreen.classList.toggle("is-quiet", Boolean(snap.quiet));
     vbar.textContent = (snap.host_name || "SUZU") + (snap.quiet ? "  · QUIET" : "");
 
     if (snap.overlay) {
@@ -332,6 +344,7 @@
       return;
     }
 
+    const hotSet = hotMetricsSet(snap);
     const items = [
       ["sys.cpu", "CPU"],
       ["sys.mem", "MEM"],
@@ -339,7 +352,13 @@
       ["sys.gpu", "GPU"],
     ]
       .filter(([k]) => snap.metrics[k] !== undefined)
-      .map(([k, label]) => ({ key: k, label, raw: snap.metrics[k], num: Number(snap.metrics[k]) }));
+      .map(([k, label]) => ({
+        key: k,
+        label,
+        raw: snap.metrics[k],
+        num: Number(snap.metrics[k]),
+        hot: hotSet.has(k.slice(4)),
+      }));
 
     const prog = activeProgress(snap);
     const progHtml = renderVirtualProgress(prog);
@@ -351,23 +370,23 @@
 
     if (state.previewFace === "slate") {
       vbody.innerHTML = items.map((m) =>
-        `<div class="v-row"><span>${m.label}</span><strong>${esc(m.raw)}%</strong></div>`
+        `<div class="v-row${m.hot ? " is-hot" : ""}"><span>${m.label}</span><strong class="v-num">${esc(m.raw)}%</strong></div>`
       ).join("") + progHtml;
     } else if (state.previewFace === "aurora") {
       vbody.innerHTML = `<div class="v-grid">${items.map((m) =>
-        `<div class="v-card"><div class="v-card-head"><span>${m.label}</span></div><div class="v-card-val ${pctClass(m.num)}">${esc(m.raw)}%</div></div>`
+        `<div class="v-card${m.hot ? " is-hot" : ""}"><div class="v-card-head"><span>${m.label}</span></div><div class="v-card-val v-num ${m.hot ? "" : pctClass(m.num)}">${esc(m.raw)}%</div></div>`
       ).join("")}</div>` + progHtml;
     } else if (state.previewFace === "spark") {
       vbody.innerHTML = `<div class="v-grid">${items.map((m) => {
-        const stroke = m.num >= 90 ? "#f87171" : m.num >= 75 ? "#fbbf24" : "#5eead4";
-        return `<div class="v-card"><div class="v-card-head"><span>${m.label}</span><span class="${pctClass(m.num)}">${esc(m.raw)}%</span></div>${sparkSvg(state.history.get(m.key) || [m.num, m.num], stroke)}</div>`;
+        const stroke = m.hot ? "#ff9426" : m.num >= 90 ? "#f87171" : m.num >= 75 ? "#fbbf24" : "#5eead4";
+        return `<div class="v-card${m.hot ? " is-hot" : ""}"><div class="v-card-head"><span>${m.label}</span><span class="v-num ${m.hot ? "" : pctClass(m.num)}">${esc(m.raw)}%</span></div>${sparkSvg(state.history.get(m.key) || [m.num, m.num], stroke)}</div>`;
       }).join("")}</div>` + progHtml;
     } else if (items.length) {
       const hero = items.reduce((best, cur) => (cur.num > best.num ? cur : best), items[0]);
       const rest = items.filter((m) => m !== hero);
       vbody.innerHTML = `
-        <div class="v-focus-hero"><span>${hero.label}</span><strong class="${pctClass(hero.num)}">${esc(hero.raw)}%</strong></div>
-        <div class="v-focus-pills">${rest.map((m) => `<div class="v-pill"><span>${m.label}</span><span class="${pctClass(m.num)}">${esc(m.raw)}%</span></div>`).join("")}</div>
+        <div class="v-focus-hero${hero.hot ? " is-hot" : ""}"><span>${hero.label}</span><strong class="v-num ${hero.hot ? "" : pctClass(hero.num)}">${esc(hero.raw)}%</strong></div>
+        <div class="v-focus-pills">${rest.map((m) => `<div class="v-pill${m.hot ? " is-hot" : ""}"><span>${m.label}</span><span class="v-num ${m.hot ? "" : pctClass(m.num)}">${esc(m.raw)}%</span></div>`).join("")}</div>
       ` + progHtml;
     } else {
       vbody.innerHTML = progHtml;
@@ -431,8 +450,9 @@
       $("overlay-strip").hidden = true;
     }
 
+    const hotSet = hotMetricsSet(snap);
     const entries = Object.entries(snap.metrics || {})
-      .filter(([k]) => !k.startsWith("cfg.") && k !== "host.name" && !k.startsWith("@") && !(prog && k.startsWith("progress.")));
+      .filter(([k]) => !k.startsWith("cfg.") && k !== "host.name" && k !== "sys.hot" && !k.startsWith("@") && !(prog && k.startsWith("progress.")));
 
     if (!entries.length) {
       $("metrics-grid").innerHTML = `<div class="empty">Waiting for host metrics…</div>`;
@@ -440,9 +460,10 @@
       $("metrics-grid").innerHTML = entries.map(([k, v]) => {
         const num = Number(v);
         const isPct = k.startsWith("sys.") && Number.isFinite(num);
-        const cls = isPct ? pctClass(num) : "";
-        const stroke = num >= 90 ? "#f87171" : num >= 75 ? "#fbbf24" : "#a1a1aa";
-        return `<div class="metric-cell">
+        const isHot = k.startsWith("sys.") && hotSet.has(k.slice(4).toLowerCase());
+        const cls = isHot ? "" : (isPct ? pctClass(num) : "");
+        const stroke = isHot ? "#ff9426" : num >= 90 ? "#f87171" : num >= 75 ? "#fbbf24" : "#a1a1aa";
+        return `<div class="metric-cell${isHot ? " is-hot" : ""}">
           <div class="metric-head"><span class="metric-key">${esc(k.replace(/^sys\./, ""))}</span></div>
           <div class="metric-val ${cls}">${esc(isPct ? `${v}%` : v)}</div>
           ${isPct ? `<div class="metric-bar"><div class="${cls}" style="width:${Math.min(100, Math.max(0, num))}%"></div></div>${sparkSvg(state.history.get(k), stroke)}` : ""}

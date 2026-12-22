@@ -236,6 +236,9 @@ uint32_t render_cadence_ms(const suzu::Core& c) {
     if (c.has_host_name() && std::strlen(c.host_name()) > view_chars) {
         return 60u;
     }
+    if (!c.overlay().active && suzu::tdisplay::ui::has_hot_metrics(c)) {
+        return 125u;
+    }
     return 0u;
 }
 
@@ -356,7 +359,7 @@ void loop() {
     }
 
     if (core.tick(now)) {
-        Serial.printf("hi %s esp32-tdisplay 0.1.4 faces=aurora,spark,focus\n", chip_id);
+        Serial.printf("hi %s esp32-tdisplay 0.1.5 faces=aurora,spark,focus\n", chip_id);
     }
 
     sample_history(now);

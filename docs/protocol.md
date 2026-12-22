@@ -35,7 +35,7 @@ log <text…>
 ## 3. Fitting, Scoping & Config Keys
 
 - The composer strips `@<chip-id>/` scopes when delivering to the matching device, with scoped keys overriding unscoped keys of the same name.
-- Every outgoing snapshot and delta applies the same display-limit budget: `max_entries` (default `16`, matching `suzu_core`'s `SUZU_MAX_ENTRIES`), `max_key` (`32` bytes), `max_val` (`64` bytes), and `max_line` (e.g. `128` bytes, truncating values on a UTF-8 boundary). When oversubscribed, slots are reserved in priority order (`cfg.*` → `host.name` → `sys.cpu`/`sys.mem`/`sys.disk`/`sys.gpu` → `progress.*` → optional keys) so essential readings are never dropped.
+- Every outgoing snapshot and delta applies the same display-limit budget: `max_entries` (default `16`, matching `suzu_core`'s `SUZU_MAX_ENTRIES`), `max_key` (`32` bytes), `max_val` (`64` bytes), and `max_line` (e.g. `128` bytes, truncating values on a UTF-8 boundary). When oversubscribed, slots are reserved in priority order (`cfg.*` → `host.name` → `sys.cpu`/`sys.mem`/`sys.disk`/`sys.gpu`/`sys.hot` → `progress.*` → optional keys) so essential readings are never dropped.
 - Full snapshots (`snap` … `put` … `end`) are sent on connect and every **10 s** as keepalive and repair.
 - Standard configuration keys (`cfg.*`, never expire):
   - `cfg.rotation` — `0`, `90`, `180`, or `270` (or `0`–`3`)
@@ -49,6 +49,7 @@ log <text…>
   - `suzu pulse` & `/app/`: all metrics, `host.name`, `cfg.*`, overlays, and 50-event log
 - **Overlay timing:** Both the host default (`overlay_secs = 6` in `suzu.toml`) and `suzu_core` (`OVERLAY_MS = 6000`) use **6 seconds**. Changing `overlay_secs` in `suzu.toml` adjusts the host snapshot/SSE/`/app/`/`suzu pulse` overlay lifetime; serial firmwares expire overlays locally after `6 s`.
 - **Disk monitoring (`sys.disk`):** Monitors the OS root/system mount (`/` on Unix, `C:\` on Windows) by default, configurable via `disk_mount = "/data"` in `suzu.toml` and reported explicitly in `GET /api/v1/info`.
+- **In-place hot metric blinking (`sys.hot`):** When any host metric (`cpu`, `mem`, `disk`, `gpu`) crosses its `[alerts]` threshold (all default to `90%`, with `5%` hysteresis), the host immediately publishes `sys.hot` as a comma-separated token list (e.g. `cpu,disk`) and deletes it once cool — zero bytes on the wire during normal operation. Displays blink the offending number in-place (650 ms on / 250 ms off, suppressed in quiet mode) without covering other metrics, and color pane displays (`esp32-tdisplay`, `suzu pulse`, `/app/`) invert the hot pane to black background with orange border and foreground.
 
 ## 4. Device States (Pure RAM)
 

@@ -30,6 +30,12 @@ public:
                 SPINE_VIEW_PX) {
             return marquee_.holding ? MARQUEE_HOLD_POLL_MS : MARQUEE_STEP_MS;
         }
+        if (st == suzu::State::Monitor && !core.overlay().active) {
+            const char* hot = core.get("sys.hot");
+            if (hot != nullptr && hot[0] != '\0') {
+                return 125;
+            }
+        }
         if (st == suzu::State::UnnamedIdle || st == suzu::State::NamedIdle) {
             return 2000;
         }
@@ -685,7 +691,8 @@ private:
         }
         for (size_t i = 0; i < core.entry_count() && row_count < MAX_SYS_ROWS; ++i) {
             const suzu::Entry* e = core.entry(i);
-            if (e == nullptr || std::strncmp(e->key, "sys.", 4) != 0 || e->val[0] == '\0') {
+            if (e == nullptr || std::strncmp(e->key, "sys.", 4) != 0 ||
+                std::strcmp(e->key, "sys.hot") == 0 || e->val[0] == '\0') {
                 continue;
             }
             bool already = false;
@@ -721,11 +728,18 @@ private:
         const int16_t row_h = (progress != nullptr) ? 36 : (compact ? 32 : 42);
         const int16_t num_off = (progress != nullptr) ? 10 : (compact ? 11 : 13);
 
+        const char* hot_csv = core.get("sys.hot");
+        const bool blink_off = suzu::hot_blink_hidden(now_ms, quiet);
+
         for (size_t i = 0; i < row_count; ++i) {
             const int16_t y = static_cast<int16_t>(i) * row_h;
             char lbl[12];
             const size_t lbl_len = sanitize_text(sys_label(rows[i].key), lbl, sizeof(lbl));
             text_at(d, lay, lay.num_u() + 4 + dx, y + 3 + dy, lbl, lbl_len, 1);
+
+            if (suzu::is_hot_metric(hot_csv, rows[i].key) && blink_off) {
+                continue;
+            }
 
             const ParsedMetric pm = parse_metric(rows[i].val);
             if (pm.is_numeral) {
