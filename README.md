@@ -63,7 +63,7 @@ All official board firmwares are native C++17 (WiFi/Bluetooth disabled, RAM-only
 
 ### Linux (`x86_64`, 32-bit `i686`, `aarch64`)
 
-Works on Debian 12/13, Ubuntu 22.04+, Arch/CachyOS, Fedora, Bluefin / Fedora Atomic (SELinux Enforcing), and Alpine (`systemd` or `OpenRC`):
+Works on Debian 12/13, Ubuntu 22.04+, Pop!_OS, Arch/CachyOS, Fedora, Bluefin / Fedora Atomic (SELinux Enforcing), Alpine, and Void Linux (`systemd`, `OpenRC`, or `runit`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sylin-org/suzu/main/packaging/linux/install.sh | sh
