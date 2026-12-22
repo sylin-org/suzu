@@ -9,6 +9,7 @@ pub mod protocol;
 pub mod pulse;
 pub mod serial;
 pub mod setup;
+pub mod validate;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};

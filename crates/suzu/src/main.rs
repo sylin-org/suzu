@@ -133,6 +133,15 @@ enum Cmd {
         #[arg(long)]
         devices_dir: Option<PathBuf>,
     },
+    /// Validate a board pack folder (or devices/ root) offline without hardware
+    Validate {
+        /// Path to a `<board-id>/` folder or a parent `devices/` directory
+        #[arg(default_value = "devices")]
+        path: PathBuf,
+        /// Optional `firmware/` source root to check `hi` beacon version agreement
+        #[arg(long)]
+        firmware_src: Option<PathBuf>,
+    },
     /// List live Suzu devices and detected candidate/busy ports
     List,
     /// Emit an info overlay event
@@ -317,6 +326,36 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 println!("  {} ({state})", dir.display());
             }
             Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Validate { path, firmware_src } => {
+            let reports = suzu::device::validate::validate_path(&path, firmware_src.as_deref());
+            let mut failed = 0usize;
+            for r in &reports {
+                let id = r
+                    .board_id
+                    .as_deref()
+                    .unwrap_or_else(|| r.board_dir.to_str().unwrap_or("unknown"));
+                if r.is_ok() {
+                    println!("[OK  ] {:<18} {}", id, r.checks.join(" · "));
+                } else {
+                    failed += 1;
+                    println!("[FAIL] {:<18} ({})", id, r.board_dir.display());
+                    for err in &r.errors {
+                        println!("       - {err}");
+                    }
+                }
+            }
+            println!(
+                "\nValidated {} board pack(s): {} passed, {} failed.",
+                reports.len(),
+                reports.len() - failed,
+                failed
+            );
+            Ok(if failed == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
         }
         Cmd::List => {
             let body = http_request(&cli.host, "GET", "/api/v1/devices", None)?;
