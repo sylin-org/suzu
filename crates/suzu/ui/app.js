@@ -277,6 +277,37 @@
     });
   }
 
+  function activeProgress(snap) {
+    if (!snap) return null;
+    if (snap.activity) return snap.activity;
+    const m = snap.metrics || {};
+    const label = m["progress.label"] || m["progress.id"];
+    if (!label) return null;
+    const rawPct = m["progress.pct"];
+    const parsedPct = rawPct !== undefined ? Number(String(rawPct).replace("%", "")) : NaN;
+    return {
+      id: m["progress.id"] || "progress",
+      state: m["progress.state"] || "running",
+      label,
+      pct: Number.isFinite(parsedPct) ? Math.min(100, Math.max(0, Math.round(parsedPct))) : null,
+      active_count: Number(m["progress.count"]) || 1,
+    };
+  }
+
+  function renderVirtualProgress(prog) {
+    if (!prog) return "";
+    const waiting = String(prog.state).toLowerCase() === "waiting";
+    const pct = prog.pct !== null && prog.pct !== undefined ? Math.min(100, Math.max(0, Number(prog.pct))) : null;
+    const extra = prog.active_count > 1 ? ` +${prog.active_count - 1}` : "";
+    return `<div class="v-prog ${waiting ? "waiting" : "running"}">
+      <div class="v-prog-head">
+        <span>${waiting ? "WAIT" : "WORK"} · ${esc(prog.label)}${esc(extra)}</span>
+        ${pct !== null ? `<strong>${pct}%</strong>` : `<span>…</span>`}
+      </div>
+      ${pct !== null ? `<div class="v-prog-bar"><div style="width:${pct}%"></div></div>` : ""}
+    </div>`;
+  }
+
   function renderVirtualScreen() {
     const vscreen = $("vscreen");
     const vbar = $("v-bar");
@@ -310,7 +341,10 @@
       .filter(([k]) => snap.metrics[k] !== undefined)
       .map(([k, label]) => ({ key: k, label, raw: snap.metrics[k], num: Number(snap.metrics[k]) }));
 
-    if (!items.length) {
+    const prog = activeProgress(snap);
+    const progHtml = renderVirtualProgress(prog);
+
+    if (!items.length && !prog) {
       vbody.innerHTML = `<div class="v-idle">· ✦ ·</div>`;
       return;
     }
@@ -318,23 +352,25 @@
     if (state.previewFace === "slate") {
       vbody.innerHTML = items.map((m) =>
         `<div class="v-row"><span>${m.label}</span><strong>${esc(m.raw)}%</strong></div>`
-      ).join("");
+      ).join("") + progHtml;
     } else if (state.previewFace === "aurora") {
       vbody.innerHTML = `<div class="v-grid">${items.map((m) =>
         `<div class="v-card"><div class="v-card-head"><span>${m.label}</span></div><div class="v-card-val ${pctClass(m.num)}">${esc(m.raw)}%</div></div>`
-      ).join("")}</div>`;
+      ).join("")}</div>` + progHtml;
     } else if (state.previewFace === "spark") {
       vbody.innerHTML = `<div class="v-grid">${items.map((m) => {
         const stroke = m.num >= 90 ? "#f87171" : m.num >= 75 ? "#fbbf24" : "#5eead4";
         return `<div class="v-card"><div class="v-card-head"><span>${m.label}</span><span class="${pctClass(m.num)}">${esc(m.raw)}%</span></div>${sparkSvg(state.history.get(m.key) || [m.num, m.num], stroke)}</div>`;
-      }).join("")}</div>`;
-    } else {
+      }).join("")}</div>` + progHtml;
+    } else if (items.length) {
       const hero = items.reduce((best, cur) => (cur.num > best.num ? cur : best), items[0]);
       const rest = items.filter((m) => m !== hero);
       vbody.innerHTML = `
         <div class="v-focus-hero"><span>${hero.label}</span><strong class="${pctClass(hero.num)}">${esc(hero.raw)}%</strong></div>
         <div class="v-focus-pills">${rest.map((m) => `<div class="v-pill"><span>${m.label}</span><span class="${pctClass(m.num)}">${esc(m.raw)}%</span></div>`).join("")}</div>
-      `;
+      ` + progHtml;
+    } else {
+      vbody.innerHTML = progHtml;
     }
   }
 
@@ -355,6 +391,7 @@
       return;
     }
 
+    const prog = activeProgress(snap);
     if (snap.overlay) {
       const ov = snap.overlay;
       hero.classList.add("has-overlay", `lvl-${ov.level}`);
@@ -366,6 +403,25 @@
       strip.hidden = false;
       strip.className = `overlay-strip lvl-${ov.level}`;
       strip.innerHTML = `<span><b class="row-lvl lvl-${esc(ov.level)}">${esc(ov.level)}</b> · <code>${esc(ov.key)}</code> ${esc(ov.text)}</span><span class="row-age">timed overlay</span>`;
+    } else if (prog) {
+      const waiting = String(prog.state).toLowerCase() === "waiting";
+      const pct = prog.pct !== null && prog.pct !== undefined ? Math.min(100, Math.max(0, Number(prog.pct))) : null;
+      const extra = prog.active_count > 1 ? ` (+${prog.active_count - 1} more)` : "";
+      $("hero-kicker").textContent = waiting ? "Waiting for input" : "Work in progress";
+      $("hero-title").textContent = snap.host_name || "suzuhome";
+      const cpu = snap.metrics["sys.cpu"];
+      $("hero-stat").textContent = pct !== null ? `${pct}%` : (cpu !== undefined ? `${cpu}%` : "BUSY");
+      $("hero-outcome").textContent = waiting ? "WAITING" : "WORKING";
+      const strip = $("overlay-strip");
+      strip.hidden = false;
+      strip.className = `overlay-strip ${waiting ? "lvl-warn" : "lvl-info"} has-prog`;
+      strip.innerHTML = `<div class="prog-strip-inner">
+        <div class="prog-strip-row">
+          <span><b class="row-lvl ${waiting ? "lvl-warn" : "lvl-info"}">${waiting ? "waiting" : "running"}</b> · <code>${esc(prog.id)}</code> ${esc(prog.label)}${esc(extra)}</span>
+          <span class="row-age">${pct !== null ? `${pct}%` : "active"}</span>
+        </div>
+        ${pct !== null ? `<div class="metric-bar"><div class="${waiting ? "warn" : ""}" style="width:${pct}%"></div></div>` : ""}
+      </div>`;
     } else {
       $("hero-kicker").textContent = "Live snapshot";
       $("hero-title").textContent = snap.host_name || "suzuhome";
@@ -376,7 +432,7 @@
     }
 
     const entries = Object.entries(snap.metrics || {})
-      .filter(([k]) => !k.startsWith("cfg.") && k !== "host.name" && !k.startsWith("@"));
+      .filter(([k]) => !k.startsWith("cfg.") && k !== "host.name" && !k.startsWith("@") && !(prog && k.startsWith("progress.")));
 
     if (!entries.length) {
       $("metrics-grid").innerHTML = `<div class="empty">Waiting for host metrics…</div>`;

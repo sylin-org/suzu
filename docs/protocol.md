@@ -61,9 +61,20 @@ log <text…>
 | Line | Effect |
 | --- | --- |
 | `info\|ok\|warn\|error <key> [text…]` | Emit a timed overlay event and append to the 50-event ring. |
-| `set <key> <value…>` | Set a board metric (prefix TTL defaults: `sys.` 10 s, `cfg.` permanent, others 1 h). |
+| `progress <id> [label…]` | Report a running activity (30 s TTL, refreshed on update; auto-expires if producer disappears). |
+| `progress <id> <0..100>% [label…]` | Report a running activity with an explicit completion percentage. |
+| `progress <id> wait [label…]` | Report an activity waiting for human input/approval (outranks routine `running` activities). |
+| `progress <id> done\|fail [text…]` | Clear `<id>` atomically and emit a timed `ok` or `error` completion overlay. |
+| `progress <id> clear` | Clear `<id>` quietly without an overlay. |
+| `set <key> <value…>` | Set a board metric (prefix TTL defaults: `sys.` 10 s, `progress.` 30 s, `cfg.` permanent, others 1 h). |
 | `del <key>` | Delete a board key (idempotent). |
 | `quiet on\|off` | Set global `cfg.quiet` to `1` or `0`. |
+
+**Work-in-progress rules:**
+- Up to 32 concurrent activities are tracked in RAM (never persisted). When several compete for one display slot, `waiting` beats `running`, tie-broken by most recently updated.
+- The winning activity is projected onto `progress.id`, `progress.state`, `progress.label`, optional `progress.pct`, and `progress.count` (when `> 1`) for serial displays, and exposed as `activity` in `GET /api/v1/state` and SSE `state` for `suzu pulse` and `/app/`.
+- Urgent alert overlays (`warn` / `error`, or any active timed overlay) always stay visible above routine progress.
+- `suzu run <key> -- <cmd…>` reports `progress <key> <cmd>`, refreshes every 10 s while running, and emits `done`/`fail` on exit. If `suzu serve` is unreachable, `suzu run` still executes `<cmd…>` transparently and returns its exact exit code.
 
 ## 6. Loopback HTTP API (`127.0.0.1:7899`)
 
@@ -72,7 +83,7 @@ Mutating `POST` endpoints reject cross-origin browser requests (`Origin` must be
 | Method & Path | Purpose |
 | --- | --- |
 | `GET /api/v1/info` | Service metadata: version, host, uptime, `disk_mount`, `overlay_secs`, config path, loaded boards & overlay status. |
-| `GET /api/v1/state` | JSON snapshot: `host_name`, `quiet`, `metrics`, `overlay`. |
+| `GET /api/v1/state` | JSON snapshot: `host_name`, `quiet`, `metrics`, `overlay`, optional `activity`. |
 | `GET /api/v1/log` | Recent 50-event ring buffer (JSON array). |
 | `GET /api/v1/devices` | JSON inventory: live `devices` (with `update_available`) and serial `ports` (`live`, `candidate`, `busy`, `updating`, `ignored`). |
 | `GET /api/v1/events[?client=pulse]` | Server-Sent Events stream emitting `state`, `log`, and `devices` JSON frames. |

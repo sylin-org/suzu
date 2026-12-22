@@ -364,14 +364,34 @@ body.runtime-offline .state-word { color: var(--ink-4); }
 .v-idle { text-align: center; color: var(--a); letter-spacing: .45em; font-size: 13px; padding: 18px 0; }
 .v-ov-badge { font-size: 10px; letter-spacing: .14em; text-transform: uppercase; }
 .v-ov-text { font-size: 14px; color: var(--ink); font-weight: 500; word-break: break-word; }
+.v-prog {
+  margin-top: 4px; padding: 6px 8px; border-radius: 5px;
+  border: 1px solid var(--line); border-left: 2px solid var(--info);
+  background: rgba(255, 255, 255, .03);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.v-prog.waiting { border-left-color: var(--warn); }
+.v-prog-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 8px;
+  font-size: 10.5px; color: var(--ink-2);
+}
+.v-prog-head span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v-prog-bar {
+  height: 3px; border-radius: 2px; background: rgba(255, 255, 255, .1); overflow: hidden;
+}
+.v-prog-bar > div { height: 100%; background: var(--info); }
+.v-prog.waiting .v-prog-bar > div { background: var(--warn); }
 
-/* Overlay banner inside hero */
+/* Overlay / work-in-progress banner inside hero */
 .overlay-strip {
   display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
   padding: 8px 12px; border: 1px solid var(--line-2); border-left: 3px solid var(--a);
   border-radius: 8px; background: rgba(255, 255, 255, .026);
   font-size: 12.5px;
 }
+.overlay-strip.has-prog { display: block; }
+.prog-strip-inner { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.prog-strip-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .overlay-strip.lvl-info { border-left-color: var(--info); }
 .overlay-strip.lvl-ok { border-left-color: var(--ok); }
 .overlay-strip.lvl-warn { border-left-color: var(--warn); }

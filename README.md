@@ -23,11 +23,13 @@ Plug a cheap USB display into a server or workstation — or open a console moni
 3. **Monitor mode:** Connected displays immediately show hostname, CPU, RAM, disk, GPU (Windows PDH, Linux AMD/DRM sysfs, Linux NVIDIA `nvidia-smi`), and any custom metrics — with calm, zero-config threshold nudges (sustained CPU/RAM ≥ 95% or disk ≥ 90%, configurable or disableable via `[alerts]` in `suzu.toml`).
 4. **Idle mode:** When the host powers down or `suzu serve` stops while USB power remains, displays glide into an ambient idle animation while retaining the server name in RAM until power is lost or the board is unplugged. Fresh power-on starts in unnamed idle.
 5. **Hardware controls (RAM-only devices, host-persisted):** Supported boards with physical buttons (`esp32-tdisplay`: `GPIO 0` rotation + `GPIO 35` face; `esp8266-oled`: `FLASH`/`GPIO 0` rotation) report changes back to `suzu serve`, which syncs `/app/` live and saves per-device choices atomically to `suzu.toml` (`%APPDATA%\suzu\suzu.toml` on Windows, `~/.config/suzu/suzu.toml` on Linux/macOS) — zero flash wear on the display itself.
-6. **Timed event overlays:** Any script, cron job, service, or AI agent can emit an alert that overrides monitor mode for a few seconds and returns cleanly:
+6. **Work in progress & timed event overlays:** Any script, build, cron job, or AI agent can report live progress (with optional percentage or `wait` state — auto-expiring after 30 s if the producer disappears) and emit timed completion alerts:
    ```sh
+   suzu progress backup 42% "Uploading snapshots"
+   suzu progress agent wait "Approve deploy?"
+   suzu progress backup done "Finished in 42s"
+   suzu run backup -- restic backup /data    # transparent even if suzu serve is stopped
    suzu warn cpu.load 96
-   suzu ok backup "Finished in 42s"
-   suzu run backup -- restic backup /data
    ```
 7. **Zero-hardware displays:** Run `suzu pulse` (or `suzu pulse <ssh-host>` to watch a remote machine over loopback SSH), or run `suzu launch` to open `http://127.0.0.1:7899/app/` in your default browser.
 
@@ -107,9 +109,10 @@ npx @sylin-org/suzu pulse
 | `suzu list` | List live Suzu devices and candidate/busy ports |
 | `suzu boards [--devices-dir DIR]` | List all supported boards (built-in + local overlay directories) |
 | `suzu setup` / `suzu setup auto` / `suzu setup --probe-only` | Safe silicon-verified onboarding, flashing, and tuning |
+| `suzu progress <id> [pct%\|wait\|done\|fail\|clear] [label…]` | Report ephemeral work in progress (`waiting` beats `running`, 30 s TTL, auto-returns to monitoring) |
 | `suzu info\|ok\|warn\|error <key> [text…]` | Emit a timed overlay event |
 | `suzu set <key> <value…>` / `suzu del <key>` | Set or clear a custom monitor metric |
-| `suzu run <key> -- <command…>` | Wrap a command; emit start + ok/error overlay automatically |
+| `suzu run <key> -- <command…>` | Transparent command wrapper; shows live progress + `done`/`fail` overlay (runs normally if daemon is offline) |
 | `suzu state` / `suzu log` / `suzu quiet on\|off` | Inspect state, recent 50 events, or toggle quiet mode |
 | `suzu mcp` | Lightweight stdio MCP server (`suzu_cmd`) |
 | `suzu -` | Execute newline-delimited commands from stdin |

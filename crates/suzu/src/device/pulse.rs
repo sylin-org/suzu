@@ -39,6 +39,19 @@ struct PulseOverlay {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct PulseActivity {
+    id: String,
+    state: String,
+    label: String,
+    #[serde(default)]
+    pct: Option<u8>,
+    #[serde(default)]
+    remaining_ms: u64,
+    #[serde(default)]
+    active_count: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct PulseState {
     host_name: String,
     #[serde(default)]
@@ -46,6 +59,8 @@ struct PulseState {
     #[serde(default)]
     metrics: BTreeMap<String, String>,
     overlay: Option<PulseOverlay>,
+    #[serde(default)]
+    activity: Option<PulseActivity>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -70,7 +85,7 @@ struct PulseInventory {
 }
 
 enum SseMsg {
-    State(PulseState),
+    State(Box<PulseState>),
     Log(Vec<PulseLogEntry>),
     Devices(PulseInventory),
     Bye,
@@ -85,6 +100,7 @@ struct PulseModel {
     metrics: BTreeMap<String, String>,
     history: BTreeMap<String, VecDeque<u64>>,
     overlay: Option<(PulseOverlay, Instant)>,
+    activity: Option<(PulseActivity, Instant)>,
     log: Vec<PulseLogEntry>,
     devices: Vec<PulseDevice>,
     started: Instant,
@@ -100,6 +116,7 @@ impl PulseModel {
             metrics: BTreeMap::new(),
             history: BTreeMap::new(),
             overlay: None,
+            activity: None,
             log: Vec::new(),
             devices: Vec::new(),
             started: Instant::now(),
@@ -109,6 +126,7 @@ impl PulseModel {
     fn apply(&mut self, msg: SseMsg) {
         match msg {
             SseMsg::State(s) => {
+                let s = *s;
                 self.connected = true;
                 if !s.host_name.is_empty() {
                     self.host_name = Some(s.host_name);
@@ -128,6 +146,17 @@ impl PulseModel {
                         ring.push_back(n.min(100));
                     }
                 }
+                self.activity = s
+                    .activity
+                    .or_else(|| activity_from_raw_metrics(&s.metrics))
+                    .map(|act| {
+                        let ttl_ms = if act.remaining_ms > 0 {
+                            act.remaining_ms.max(500)
+                        } else {
+                            30_000
+                        };
+                        (act, Instant::now() + Duration::from_millis(ttl_ms))
+                    });
                 self.metrics = s.metrics;
                 self.overlay = s.overlay.map(|ov| {
                     let deadline = Instant::now() + Duration::from_millis(ov.remaining_ms.max(500));
@@ -145,17 +174,54 @@ impl PulseModel {
                 self.connected = false;
                 self.metrics.clear();
                 self.overlay = None;
+                self.activity = None;
             }
         }
     }
 
     fn tick(&mut self) {
+        let now = Instant::now();
         if let Some((_, deadline)) = &self.overlay
-            && Instant::now() >= *deadline
+            && now >= *deadline
         {
             self.overlay = None;
         }
+        if let Some((_, deadline)) = &self.activity
+            && now >= *deadline
+        {
+            self.activity = None;
+        }
     }
+}
+
+fn activity_from_raw_metrics(metrics: &BTreeMap<String, String>) -> Option<PulseActivity> {
+    let label = metrics
+        .get("progress.label")
+        .or_else(|| metrics.get("progress.id"))?;
+    let pct = metrics
+        .get("progress.pct")
+        .and_then(|s| s.trim().trim_end_matches('%').parse::<u8>().ok())
+        .map(|p| p.min(100));
+    let state = metrics
+        .get("progress.state")
+        .cloned()
+        .unwrap_or_else(|| "running".into());
+    let id = metrics
+        .get("progress.id")
+        .cloned()
+        .unwrap_or_else(|| "progress".into());
+    let active_count = metrics
+        .get("progress.count")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1);
+    Some(PulseActivity {
+        id,
+        state,
+        label: label.clone(),
+        pct,
+        remaining_ms: 30_000,
+        active_count,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,7 +476,7 @@ async fn dispatch_sse(event: &str, data: &str, tx: &mpsc::Sender<SseMsg>) {
     match event {
         "state" => {
             if let Ok(parsed) = serde_json::from_str::<PulseState>(data) {
-                let _ = tx.send(SseMsg::State(parsed)).await;
+                let _ = tx.send(SseMsg::State(Box::new(parsed))).await;
             }
         }
         "log" => {
@@ -453,11 +519,15 @@ fn render(frame: &mut ratatui::Frame, model: &PulseModel) {
     };
 
     let has_overlay = model.overlay.is_some();
+    let has_activity = model.activity.is_some();
     let show_log = area.height >= 20;
 
     let mut constraints = vec![Constraint::Length(3)];
     if has_overlay {
         constraints.push(Constraint::Length(5));
+    }
+    if has_activity {
+        constraints.push(Constraint::Length(3));
     }
     constraints.push(Constraint::Min(8));
     if show_log {
@@ -528,6 +598,61 @@ fn render(frame: &mut ratatui::Frame, model: &PulseModel) {
                 .border_style(Style::default().fg(color)),
         );
         frame.render_widget(banner, chunks[idx]);
+        idx += 1;
+    }
+
+    // 2b. Work in progress strip (below urgent overlay, above telemetry)
+    if let Some((act, _)) = &model.activity {
+        let is_waiting = act.state.eq_ignore_ascii_case("waiting");
+        let badge_color = if model.quiet {
+            accent
+        } else if is_waiting {
+            Color::Rgb(248, 178, 72)
+        } else {
+            accent
+        };
+        let state_tag = if is_waiting { "WAITING" } else { "RUNNING" };
+        let extra = if act.active_count > 1 {
+            format!(" (+{} more)", act.active_count - 1)
+        } else {
+            String::new()
+        };
+        let title = format!(" {state_tag} · {}{extra} ", act.id);
+        let block = Block::default()
+            .title(Span::styled(
+                title,
+                Style::default()
+                    .fg(badge_color)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(badge_color));
+
+        if let Some(pct) = act.pct {
+            let clamped = pct.min(100);
+            let gauge = Gauge::default()
+                .block(block)
+                .gauge_style(Style::default().fg(badge_color).bg(Color::Rgb(24, 34, 48)))
+                .percent(u16::from(clamped))
+                .label(Span::styled(
+                    format!("{}  ({clamped}%)", act.label),
+                    Style::default().fg(fg).add_modifier(Modifier::BOLD),
+                ));
+            frame.render_widget(gauge, chunks[idx]);
+        } else {
+            let spinner = if model.quiet {
+                "·"
+            } else {
+                const FRAMES: [&str; 4] = ["·  ", "•  ", " • ", "  ·"];
+                FRAMES[((model.started.elapsed().as_millis() / 350) % 4) as usize]
+            };
+            let line = Paragraph::new(Line::from(vec![
+                Span::styled(format!(" {spinner} "), Style::default().fg(badge_color)),
+                Span::styled(act.label.clone(), Style::default().fg(fg)),
+            ]))
+            .block(block);
+            frame.render_widget(line, chunks[idx]);
+        }
         idx += 1;
     }
 
@@ -813,5 +938,80 @@ mod tests {
         assert!(resolve_target(Some("-oProxyCommand=evil"), "127.0.0.1:7899").is_err());
         assert!(resolve_target(Some("stone a"), "127.0.0.1:7899").is_err());
         assert!(resolve_target(Some("192.168.1.10:7899"), "127.0.0.1:7899").is_err());
+    }
+
+    #[test]
+    fn pulse_model_tracks_activity_fallback_expiry_and_disconnect() {
+        let mut model = PulseModel::new(None);
+
+        // Structured activity payload from v0.4 daemon.
+        let state = PulseState {
+            host_name: "workstation".into(),
+            metrics: BTreeMap::new(),
+            overlay: None,
+            activity: Some(PulseActivity {
+                id: "build".into(),
+                state: "running".into(),
+                label: "Compiling".into(),
+                pct: Some(42),
+                remaining_ms: 15_000,
+                active_count: 2,
+            }),
+            quiet: false,
+        };
+        model.apply(SseMsg::State(Box::new(state)));
+        assert!(model.connected);
+        let (act, _) = model.activity.as_ref().expect("activity set");
+        assert_eq!(act.id, "build");
+        assert_eq!(act.pct, Some(42));
+        assert_eq!(act.active_count, 2);
+
+        // Fallback to raw progress.* metrics when structured activity is absent.
+        let mut raw_metrics = BTreeMap::new();
+        raw_metrics.insert("progress.id".into(), "review".into());
+        raw_metrics.insert("progress.state".into(), "waiting".into());
+        raw_metrics.insert("progress.label".into(), "Approve deploy?".into());
+        raw_metrics.insert("progress.count".into(), "3".into());
+        model.apply(SseMsg::State(Box::new(PulseState {
+            host_name: "workstation".into(),
+            metrics: raw_metrics,
+            overlay: None,
+            activity: None,
+            quiet: false,
+        })));
+        let (act, _) = model.activity.as_ref().expect("fallback activity set");
+        assert_eq!(act.id, "review");
+        assert_eq!(act.state, "waiting");
+        assert_eq!(act.label, "Approve deploy?");
+        assert_eq!(act.pct, None);
+        assert_eq!(act.active_count, 3);
+
+        // Expiry in tick() clears stale activity automatically.
+        if let Some((_, deadline)) = model.activity.as_mut() {
+            *deadline = Instant::now() - Duration::from_secs(1);
+        }
+        model.tick();
+        assert!(model.activity.is_none());
+
+        // Disconnecting clears live activity while preserving host_name for Named Idle.
+        model.apply(SseMsg::State(Box::new(PulseState {
+            host_name: "workstation".into(),
+            metrics: BTreeMap::new(),
+            overlay: None,
+            activity: Some(PulseActivity {
+                id: "deploy".into(),
+                state: "running".into(),
+                label: "Uploading".into(),
+                pct: Some(80),
+                remaining_ms: 20_000,
+                active_count: 1,
+            }),
+            quiet: false,
+        })));
+        assert!(model.activity.is_some());
+        model.apply(SseMsg::Disconnected);
+        assert!(!model.connected);
+        assert!(model.activity.is_none());
+        assert_eq!(model.host_name.as_deref(), Some("workstation"));
     }
 }
