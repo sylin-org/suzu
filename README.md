@@ -124,6 +124,7 @@ npx @sylin-org/suzu pulse
 | `suzu doctor [--devices-dir DIR]` | Check daemon health, `PATH`, board overlays, and serial permissions/conflicts |
 | `suzu list` | List live Suzu devices and candidate/busy ports |
 | `suzu boards [--devices-dir DIR]` | List all supported boards (built-in + local overlay directories) |
+| `suzu validate [PATH] [--firmware-src DIR]` | Validate board packs offline (manifest, capabilities, binary magic, overlay load, firmware source version) |
 | `suzu setup` / `suzu setup auto` / `suzu setup --probe-only` | Safe silicon-verified onboarding, flashing, and tuning |
 | `suzu progress <id> [pct%\|wait\|done\|fail\|clear] [label…]` | Report ephemeral work in progress (`waiting` beats `running`, 30 s TTL, auto-returns to monitoring) |
 | `suzu info\|ok\|warn\|error <key> [text…]` | Emit a timed overlay event |
@@ -199,7 +200,7 @@ All publish commands run in **Plan (dry-run) mode by default** and require `--ex
 
 ## Architecture
 
-Suzu is a single-binary **5-context DDD monolith** — see [`DESIGN.md`](DESIGN.md) and [`docs/protocol.md`](docs/protocol.md).
+Suzu is a single-binary **5-context DDD monolith** — see [`DESIGN.md`](DESIGN.md), [`docs/protocol.md`](docs/protocol.md), [`docs/compatibility.md`](docs/compatibility.md), and [`examples/README.md`](examples/README.md).
 
 - **`snapshot`** — Pure in-memory state core (`watch<Arc<Snapshot>>`): hostname, expiring metrics, severity-aware timed overlay, 50-event ring, per-device config.
 - **`sensor`** — Built-in OS metrics capture (CPU, RAM, disk, Windows/Linux GPU).
