@@ -22,7 +22,7 @@ const FLASH_SECTOR_SIZE: u32 = 0x1000;
 const CHIP_DETECT_MAGIC_REG: u32 = 0x4000_1000;
 const ESP8266_OTP_MAC0: u32 = 0x3FF0_0050;
 const ESP8266_OTP_MAC1: u32 = 0x3FF0_0054;
-const ESP8266_OTP_MAC3: u32 = 0x3FF0_0058;
+const ESP8266_OTP_MAC3: u32 = 0x3FF0_005C;
 const ESP32_EFUSE_BLK0_RDATA1: u32 = 0x3FF5_A004;
 const ESP32_EFUSE_BLK0_RDATA2: u32 = 0x3FF5_A008;
 
@@ -211,7 +211,7 @@ pub fn decode_esp32_mac(rdata1: u32, rdata2: u32) -> Option<String> {
     ))
 }
 
-/// Decode ESP8266 factory MAC from OTP registers `0x3FF0_0050..=0x3FF0_0058`.
+/// Decode ESP8266 factory MAC from OTP registers `0x3FF0_0050`, `0x3FF0_0054`, and `0x3FF0_005C`.
 pub fn decode_esp8266_mac(mac0: u32, mac1: u32, mac3: u32) -> Option<String> {
     if mac0 == 0 && mac1 == 0 && mac3 == 0 {
         return None;
