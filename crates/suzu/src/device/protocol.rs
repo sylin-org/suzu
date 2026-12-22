@@ -22,8 +22,20 @@ pub struct DeviceConfigReport {
     pub value: String,
 }
 
+/// Convert UI brightness percentage (`0..=100`) to the firmware `0..=255` scale.
+/// Canonical single conversion: `0 -> 0`, `50 -> 128`, `100 -> 255`.
+pub fn brightness_pct_to_u8(pct: u8) -> u8 {
+    let clamped = u16::from(pct.min(100));
+    ((clamped * 255 + 50) / 100) as u8
+}
+
+/// Convert firmware brightness (`0..=255`) back to UI percentage (`0..=100`).
+pub fn brightness_u8_to_pct(raw: u8) -> u8 {
+    ((u16::from(raw) * 100 + 127) / 255) as u8
+}
+
 /// Parse an upstream device-initiated config report (`cfg rotation 90`, `cfg face spark`,
-/// `cfg brightness 80`). Rejects unknown fields or invalid values cleanly.
+/// `cfg brightness 178`). Rejects unknown fields or invalid values cleanly.
 pub fn parse_device_cfg(line: &str) -> Option<DeviceConfigReport> {
     let mut parts = line.trim().split_ascii_whitespace();
     if parts.next()? != "cfg" {
@@ -46,14 +58,10 @@ pub fn parse_device_cfg(line: &str) -> Option<DeviceConfigReport> {
             key: "cfg.face".into(),
             value: val.into(),
         }),
-        "brightness" => val
-            .parse::<u8>()
-            .ok()
-            .filter(|b| *b <= 100)
-            .map(|b| DeviceConfigReport {
-                key: "cfg.brightness".into(),
-                value: b.to_string(),
-            }),
+        "brightness" => val.parse::<u8>().ok().map(|b| DeviceConfigReport {
+            key: "cfg.brightness".into(),
+            value: b.to_string(),
+        }),
         _ => None,
     }
 }
@@ -277,16 +285,30 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_device_cfg("cfg brightness 75"),
+            parse_device_cfg("cfg brightness 255"),
             Some(DeviceConfigReport {
                 key: "cfg.brightness".into(),
-                value: "75".into(),
+                value: "255".into(),
             })
         );
         assert_eq!(parse_device_cfg("cfg rotation 45"), None);
-        assert_eq!(parse_device_cfg("cfg brightness 150"), None);
+        assert_eq!(parse_device_cfg("cfg brightness 256"), None);
         assert_eq!(parse_device_cfg("cfg unknown foo"), None);
         assert_eq!(parse_device_cfg("cfg face bad/name"), None);
+    }
+
+    #[test]
+    fn brightness_percentage_and_u8_conversion_is_consistent() {
+        assert_eq!(brightness_pct_to_u8(0), 0);
+        assert_eq!(brightness_pct_to_u8(50), 128);
+        assert_eq!(brightness_pct_to_u8(100), 255);
+        assert_eq!(brightness_pct_to_u8(150), 255);
+        assert_eq!(brightness_u8_to_pct(0), 0);
+        assert_eq!(brightness_u8_to_pct(128), 50);
+        assert_eq!(brightness_u8_to_pct(255), 100);
+        for pct in 0..=100 {
+            assert_eq!(brightness_u8_to_pct(brightness_pct_to_u8(pct)), pct);
+        }
     }
 
     #[test]

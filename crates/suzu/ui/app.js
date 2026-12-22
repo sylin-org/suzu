@@ -594,10 +594,15 @@
     </button>`;
   }
 
+  function brightnessRawToPct(rawVal, fallbackPct = 100) {
+    const n = Number(rawVal);
+    if (!Number.isFinite(n)) return fallbackPct;
+    return Math.min(100, Math.max(0, Math.round((n * 100) / 255)));
+  }
+
   function renderLiveDevicePane(pane, d) {
     const rot = String(deviceCfg(d.id, "rotation", "0"));
-    const brightRaw = Number(deviceCfg(d.id, "brightness", "100"));
-    const bright = Number.isFinite(brightRaw) ? Math.min(100, Math.max(0, brightRaw)) : 100;
+    const bright = brightnessRawToPct(deviceCfg(d.id, "brightness", "255"), 100);
     const quietOn = deviceCfg(d.id, "quiet", "0") === "1";
     const faces = (d.capabilities?.faces && d.capabilities.faces.length) ? d.capabilities.faces : ["default"];
     const activeFace = String(deviceCfg(d.id, "face", faces[0]));
@@ -672,7 +677,7 @@
 
     $("act-identify").addEventListener("click", async () => {
       try {
-        const res = await fetch(`/api/v1/devices/${encodeURIComponent(d.id)}/identify`, { method: "POST" });
+        const res = await fetch(`/api/v1/devices/${encodeURIComponent(d.id)}/id`, { method: "POST" });
         const text = (await res.text()).trim();
         setDeviceFeedback(d.id, res.ok ? "Identify pulse sent (3s)" : (text || "Identify failed"), res.ok ? "ok" : "err", false);
       } catch (err) {
@@ -826,7 +831,17 @@
         body: JSON.stringify(patch),
       });
       const text = (await res.text()).trim();
-      setDeviceFeedback(id, res.ok ? okMsg : (text || "Config update failed"), res.ok ? "ok" : "err", false);
+      let parsed = null;
+      try { parsed = text ? JSON.parse(text) : null; } catch {}
+      if (res.ok) {
+        const msg = (parsed && parsed.saved === false)
+          ? `${okMsg} (RAM only — no suzu.toml path)`
+          : okMsg;
+        setDeviceFeedback(id, msg, "ok", false);
+      } else {
+        const errMsg = (parsed && parsed.error) ? parsed.error : (text || "Config update failed");
+        setDeviceFeedback(id, errMsg, "err", false);
+      }
     } catch (err) {
       setDeviceFeedback(id, `err ${err.message}`, "err", false);
     }
@@ -1143,7 +1158,7 @@
     const brightEl = $("act-bright");
     const brightOut = $("act-bright-val");
     if (brightEl && document.activeElement !== brightEl) {
-      const b = Math.min(100, Math.max(0, Number(deviceCfg(id, "brightness", "100")) || 0));
+      const b = brightnessRawToPct(deviceCfg(id, "brightness", "255"), 100);
       brightEl.value = String(b);
       if (brightOut) brightOut.textContent = `${b}%`;
     }
