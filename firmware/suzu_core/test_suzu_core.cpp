@@ -456,6 +456,7 @@ int main(int argc, char** argv) {
         transcripts.push_back(resolve_transcript_path("tests/transcripts/02_snap_repair.txt"));
         transcripts.push_back(resolve_transcript_path("tests/transcripts/03_overlays.txt"));
         transcripts.push_back(resolve_transcript_path("tests/transcripts/04_bounds_and_malformed.txt"));
+        transcripts.push_back(resolve_transcript_path("tests/transcripts/05_oversubscribed_priority.txt"));
     }
 
     for (const std::string& path : transcripts) {

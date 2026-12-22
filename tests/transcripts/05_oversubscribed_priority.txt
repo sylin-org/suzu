@@ -1,0 +1,47 @@
+# 05_oversubscribed_priority.txt — Replay of a Rust composer-budgeted 16-entry snapshot
+# (produced when >20 keys compete for suzu_core's 16-entry table) and a priority delta eviction.
+
+expect dirty true
+tick 0 -> hi
+
+# 16-entry budgeted snapshot: 3 cfg.* + host.name + 4 core sys.* + progress.label + 7 optional keys
+rx 100 snap
+rx 100 put app.metric_00 val-0
+rx 100 put app.metric_01 val-1
+rx 100 put app.metric_02 val-2
+rx 100 put app.metric_03 val-3
+rx 100 put app.metric_04 val-4
+rx 100 put app.metric_05 val-5
+rx 100 put app.metric_06 val-6
+rx 100 put cfg.brightness 255
+rx 100 put cfg.quiet 0
+rx 100 put cfg.rotation 90
+rx 100 put host.name stone-obsidian-summit
+rx 100 put progress.label build-release
+rx 100 put sys.cpu 42
+rx 100 put sys.disk 28
+rx 100 put sys.gpu 15
+rx 100 put sys.mem 61
+rx 100 end
+
+expect state Monitor
+expect host stone-obsidian-summit
+expect count 16
+expect metric cfg.brightness 255
+expect metric cfg.rotation 90
+expect metric cfg.quiet 0
+expect metric sys.cpu 42
+expect metric sys.mem 61
+expect metric sys.disk 28
+expect metric sys.gpu 15
+expect metric progress.label build-release
+
+# Priority delta when table is full: composer emits del for lowest-priority key BEFORE put
+rx 500 del app.metric_06
+rx 500 put cfg.face spark
+
+expect count 16
+expect missing app.metric_06
+expect metric cfg.face spark
+expect metric sys.cpu 42
+expect metric sys.mem 61

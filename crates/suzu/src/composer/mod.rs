@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+use crate::device::manifest::Capabilities;
 use crate::device::protocol::DeviceFrame;
 use crate::device::{ActiveDevice, DeviceManager};
 use crate::snapshot::{Snapshot, SnapshotStore};
@@ -57,18 +58,74 @@ fn spawn_device_composer(
     });
 }
 
-/// Filter and project a `Snapshot` for one specific device's `want` prefixes
-/// and `@<chip-id>/` scope overrides.
+/// Filter, budget, and project a `Snapshot` for one specific device's capabilities:
+/// - resolves `@<chip-id>/` scope overrides and `want` prefixes;
+/// - drops keys exceeding `max_key` or that cannot fit within `max_line`;
+/// - truncates values on a UTF-8 boundary to `min(max_val, line value budget)`;
+/// - reserves slots for essential config (`cfg.*`), `host.name`, core telemetry
+///   (`sys.cpu`, `sys.mem`, `sys.disk`, `sys.gpu`), and `progress.*` before optional
+///   keys so the device's `max_entries` table (e.g. 16 in `suzu_core`) is never
+///   oversubscribed. Used identically for both full snapshots and deltas.
 pub fn project_snapshot(
     snapshot: &Snapshot,
     chip_id: &str,
-    want: &[String],
+    caps: &Capabilities,
 ) -> BTreeMap<String, String> {
-    snapshot
+    let max_entries = caps.max_entries.max(1);
+    let max_key = caps.max_key.max(1);
+    let max_val = caps.max_val.max(1);
+    let max_line = caps.max_line.max(32);
+
+    let mut candidates: Vec<(u8, String, String)> = snapshot
         .resolved_for_device(chip_id)
         .into_iter()
-        .filter(|(k, _)| matches_want(k, want))
-        .collect()
+        .filter(|(k, _)| matches_want(k, &caps.want))
+        .filter_map(|(k, v)| {
+            if k.len() > max_key {
+                return None;
+            }
+            // Wire format: `put <key> <val>\n` -> prefix `put ` (4) + key + ` ` (1) + `\n` (1).
+            let overhead = 4 + k.len() + 2;
+            if overhead > max_line {
+                return None;
+            }
+            let val_budget = max_val.min(max_line - overhead);
+            let fitted_val = truncate_utf8_bytes(&v, val_budget).to_string();
+            let tier = key_priority_tier(&k);
+            Some((tier, k, fitted_val))
+        })
+        .collect();
+
+    // Deterministic priority order: lowest tier first, then alphabetical by key.
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.truncate(max_entries);
+
+    candidates.into_iter().map(|(_, k, v)| (k, v)).collect()
+}
+
+fn key_priority_tier(key: &str) -> u8 {
+    if key.starts_with("cfg.") {
+        0
+    } else if key == "host.name" {
+        1
+    } else if matches!(key, "sys.cpu" | "sys.mem" | "sys.disk" | "sys.gpu") {
+        2
+    } else if key.starts_with("progress.") {
+        3
+    } else {
+        4
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn matches_want(key: &str, want: &[String]) -> bool {
@@ -88,7 +145,7 @@ pub async fn drive_device(
 
     // Initial full snapshot on attach.
     let initial = snap_rx.borrow_and_update().clone();
-    let mut last_sent = project_snapshot(&initial, &handle.id, &handle.capabilities.want);
+    let mut last_sent = project_snapshot(&initial, &handle.id, &handle.capabilities);
     if handle
         .tx
         .send(DeviceFrame::Snap(last_sent.clone()))
@@ -159,7 +216,7 @@ pub async fn drive_device(
                 let now = Instant::now();
                 let snap = snap_rx.borrow().clone();
                 if now >= next_repair_at {
-                    let projected = project_snapshot(&snap, &handle.id, &handle.capabilities.want);
+                    let projected = project_snapshot(&snap, &handle.id, &handle.capabilities);
                     if handle.tx.send(DeviceFrame::Snap(projected.clone())).await.is_err() {
                         return;
                     }
@@ -191,7 +248,7 @@ async fn flush_diff(
     snap: &Snapshot,
     last_sent: &mut BTreeMap<String, String>,
 ) -> bool {
-    let projected = project_snapshot(snap, &handle.id, &handle.capabilities.want);
+    let projected = project_snapshot(snap, &handle.id, &handle.capabilities);
 
     for key in last_sent.keys() {
         if !projected.contains_key(key)
@@ -250,7 +307,7 @@ mod tests {
                 want: vec!["sys.cpu".into(), "cfg.".into()],
                 hz: 2,
                 max_line: 128,
-                faces: vec!["lake".into()],
+                ..Capabilities::default()
             },
             tx,
         };
@@ -308,5 +365,150 @@ mod tests {
             .unwrap();
         assert_eq!(bye, DeviceFrame::Bye);
         task.await.unwrap();
+    }
+
+    #[test]
+    fn oversubscribed_snapshot_preserves_essential_config_host_and_metrics() {
+        let store = SnapshotStore::new(
+            "stone-obsidian-summit".into(),
+            BTreeMap::new(),
+            Duration::from_secs(6),
+            &BTreeMap::new(),
+        );
+        // Flood with 18 optional keys that sort alphabetically BEFORE host.name and sys.*
+        for i in 0..18 {
+            store
+                .set(&format!("app.metric_{i:02}"), &format!("val-{i}"))
+                .unwrap();
+        }
+        // Add an overlong key (>32B) and an overlong value (>64B)
+        store
+            .set(
+                "app.this_key_is_way_longer_than_thirty_two_bytes",
+                "dropped",
+            )
+            .unwrap();
+        store.set("progress.label", &"x".repeat(90)).unwrap();
+        // Essential settings + core host telemetry
+        store.set("cfg.rotation", "90").unwrap();
+        store.set("cfg.brightness", "255").unwrap();
+        store.set("cfg.quiet", "0").unwrap();
+        store.set("sys.cpu", "42").unwrap();
+        store.set("sys.mem", "61").unwrap();
+        store.set("sys.disk", "28").unwrap();
+        store.set("sys.gpu", "15").unwrap();
+
+        let caps = Capabilities {
+            want: vec!["".into()],
+            hz: 5,
+            max_line: 128,
+            max_entries: 16,
+            max_key: 32,
+            max_val: 64,
+            faces: vec!["slate".into()],
+        };
+
+        let snap = store.current();
+        let projected = project_snapshot(&snap, "esp8266-a1", &caps);
+        assert_eq!(projected.len(), 16);
+
+        // Every essential reading must survive oversubscription.
+        assert_eq!(
+            projected.get("cfg.rotation").map(String::as_str),
+            Some("90")
+        );
+        assert_eq!(
+            projected.get("cfg.brightness").map(String::as_str),
+            Some("255")
+        );
+        assert_eq!(projected.get("cfg.quiet").map(String::as_str), Some("0"));
+        assert_eq!(
+            projected.get("host.name").map(String::as_str),
+            Some("stone-obsidian-summit")
+        );
+        assert_eq!(projected.get("sys.cpu").map(String::as_str), Some("42"));
+        assert_eq!(projected.get("sys.mem").map(String::as_str), Some("61"));
+        assert_eq!(projected.get("sys.disk").map(String::as_str), Some("28"));
+        assert_eq!(projected.get("sys.gpu").map(String::as_str), Some("15"));
+
+        // Overlong key must be excluded; overlong value must be truncated to <= 64B.
+        assert!(!projected.contains_key("app.this_key_is_way_longer_than_thirty_two_bytes"));
+        assert_eq!(projected.get("progress.label").unwrap().len(), 64);
+
+        // Encoded wire lines must all fit within max_line and preserve key/val budgets.
+        let lines = crate::device::protocol::encode_frame(&DeviceFrame::Snap(projected), 128);
+        assert_eq!(lines.first().map(String::as_str), Some("snap\n"));
+        assert_eq!(lines.last().map(String::as_str), Some("end\n"));
+        for line in &lines {
+            assert!(line.len() <= 128, "line exceeded 128B: {line:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn deltas_evict_low_priority_key_before_inserting_essential_key() {
+        let store = SnapshotStore::new(
+            "nas-01".into(),
+            BTreeMap::new(),
+            Duration::from_secs(6),
+            &BTreeMap::new(),
+        );
+        store.set("app.a", "1").unwrap();
+        store.set("app.b", "2").unwrap();
+        store.set("sys.cpu", "10").unwrap();
+
+        let (tx, mut rx) = mpsc::channel(32);
+        let handle = ActiveDevice {
+            id: "tiny-1".into(),
+            capabilities: Capabilities {
+                want: vec!["".into()],
+                hz: 50,
+                max_line: 128,
+                max_entries: 4, // host.name + sys.cpu + app.a + app.b = 4 slots full
+                max_key: 32,
+                max_val: 64,
+                faces: vec!["default".into()],
+            },
+            tx,
+        };
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let task = tokio::spawn(drive_device(
+            handle,
+            store.clone(),
+            Duration::from_secs(60),
+            shut_rx,
+        ));
+
+        let DeviceFrame::Snap(initial) = rx.recv().await.unwrap() else {
+            panic!("expected initial Snap");
+        };
+        assert_eq!(initial.len(), 4);
+        assert!(initial.contains_key("app.b"));
+
+        // Adding cfg.quiet=1 (tier 0) must evict app.b (Del) BEFORE Put cfg.quiet.
+        store.set("cfg.quiet", "1").unwrap();
+        let first_delta = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second_delta = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first_delta,
+            DeviceFrame::Del {
+                key: "app.b".into()
+            }
+        );
+        assert_eq!(
+            second_delta,
+            DeviceFrame::Put {
+                key: "cfg.quiet".into(),
+                value: "1".into()
+            }
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = task.await;
     }
 }
