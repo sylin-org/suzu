@@ -48,7 +48,7 @@ where
                 "result": {
                     "tools": [{
                         "name": "suzu_cmd",
-                        "description": "Send one or more newline-delimited Suzu commands (info|ok|warn|error <key> [text], progress <id> [<0..100>%|wait|done|fail|clear] [label], set <key> <value>, del <key>, quiet on|off).",
+                        "description": "Send one or more newline-delimited Suzu commands (info|ok|warn|error <key> [text], progress <id> [<0..100>%|wait|done|fail|clear] [label], badge <lock|alert|bell|sync|eye|bolt|heart|wrench> [off|ttl=<secs>], badge clear, set <key> <value>, del <key>, quiet on|off).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

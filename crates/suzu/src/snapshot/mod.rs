@@ -17,6 +17,43 @@ pub const MAX_VALUE_BYTES: usize = 256;
 pub const MAX_EVENT_RING: usize = 50;
 pub const MAX_ACTIVITIES: usize = 32;
 pub const DEFAULT_ACTIVITY_TTL_SECS: u64 = 30;
+pub const MAX_BADGES: usize = 8;
+pub const DEFAULT_BADGE_TTL_SECS: u64 = 600;
+
+/// Canonical curated badge vocabulary.
+pub const BADGE_NAMES: &[&str] = &[
+    "lock", "alert", "bell", "sync", "eye", "bolt", "heart", "wrench",
+];
+
+/// Resolve a badge name or friendly alias to its canonical wire name.
+pub fn canonical_badge_name(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "lock" | "padlock" => Some("lock"),
+        "alert" | "exclamation" | "warn" | "warning" => Some("alert"),
+        "bell" => Some("bell"),
+        "sync" | "reload" | "refresh" => Some("sync"),
+        "eye" | "watch" => Some("eye"),
+        "bolt" | "zap" | "lightning" => Some("bolt"),
+        "heart" | "health" => Some("heart"),
+        "wrench" | "tool" | "tools" => Some("wrench"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeEntry {
+    pub name: &'static str,
+    pub updated_at: Instant,
+    pub updated_unix_ms: u64,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeView {
+    pub name: String,
+    pub updated_unix_ms: u64,
+    pub remaining_ms: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -128,6 +165,8 @@ pub struct SnapshotView {
     pub overlay: Option<OverlayView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<ActivityView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub badges: Vec<BadgeView>,
 }
 
 /// Immutable domain snapshot shared across all consumers via `watch`.
@@ -137,6 +176,7 @@ pub struct Snapshot {
     pub metrics: BTreeMap<String, String>,
     pub overlay: Option<OverlayEvent>,
     pub activity: Option<(Activity, usize)>,
+    pub badges: Vec<BadgeEntry>,
     pub recent_events: VecDeque<LogEntry>,
 }
 
@@ -167,6 +207,19 @@ impl Snapshot {
                     active_count: *count,
                 })
         });
+        let badges = self
+            .badges
+            .iter()
+            .filter_map(|b| {
+                b.expires_at
+                    .checked_duration_since(now)
+                    .map(|rem| BadgeView {
+                        name: b.name.to_string(),
+                        updated_unix_ms: b.updated_unix_ms,
+                        remaining_ms: rem.as_millis() as u64,
+                    })
+            })
+            .collect();
         let quiet = self.metrics.get("cfg.quiet").is_some_and(|v| v == "1");
         SnapshotView {
             host_name: self.host_name.clone(),
@@ -174,6 +227,7 @@ impl Snapshot {
             metrics: self.metrics.clone(),
             overlay,
             activity,
+            badges,
         }
     }
 
@@ -209,6 +263,7 @@ struct Inner {
     host_name: String,
     entries: BTreeMap<String, Entry>,
     activities: BTreeMap<String, Activity>,
+    badges: Vec<BadgeEntry>,
     overlay: Option<OverlayEvent>,
     recent_events: VecDeque<LogEntry>,
     next_seq: u64,
@@ -223,6 +278,13 @@ impl Inner {
             .get("progress.")
             .copied()
             .unwrap_or(DEFAULT_ACTIVITY_TTL_SECS);
+        Duration::from_secs(secs.clamp(1, 86_400))
+    }
+
+    fn badge_ttl(&self, override_secs: Option<u64>) -> Duration {
+        let secs = override_secs
+            .or_else(|| self.ttl_rules.get("badge.").copied())
+            .unwrap_or(DEFAULT_BADGE_TTL_SECS);
         Duration::from_secs(secs.clamp(1, 86_400))
     }
 
@@ -289,6 +351,16 @@ impl Inner {
                     .or_insert_with(|| count.to_string());
             }
         }
+        let badges: Vec<BadgeEntry> = self
+            .badges
+            .iter()
+            .filter(|b| b.expires_at > now)
+            .cloned()
+            .collect();
+        if !badges.is_empty() {
+            let csv = badges.iter().map(|b| b.name).collect::<Vec<_>>().join(",");
+            metrics.insert("badge.active".into(), csv);
+        }
         let overlay = self
             .overlay
             .as_ref()
@@ -299,6 +371,7 @@ impl Inner {
             metrics,
             overlay,
             activity,
+            badges,
             recent_events: self.recent_events.clone(),
         })
     }
@@ -340,6 +413,7 @@ impl SnapshotStore {
             host_name,
             entries,
             activities: BTreeMap::new(),
+            badges: Vec::new(),
             overlay: None,
             recent_events: VecDeque::with_capacity(MAX_EVENT_RING),
             next_seq: 1,
@@ -609,6 +683,84 @@ impl SnapshotStore {
         Ok(seq)
     }
 
+    /// Set or silently refresh a curated status badge in stable insertion order.
+    pub fn set_badge(
+        &self,
+        raw_name: &str,
+        ttl_secs: Option<u64>,
+    ) -> Result<&'static str, &'static str> {
+        self.set_badge_at(raw_name, ttl_secs, Instant::now(), unix_now_ms())
+    }
+
+    pub fn set_badge_at(
+        &self,
+        raw_name: &str,
+        ttl_secs: Option<u64>,
+        now: Instant,
+        updated_unix_ms: u64,
+    ) -> Result<&'static str, &'static str> {
+        let name = canonical_badge_name(raw_name)
+            .ok_or("unknown badge (expected: lock, alert, bell, sync, eye, bolt, heart, wrench)")?;
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        guard.badges.retain(|b| b.expires_at > now);
+        let expires_at = now + guard.badge_ttl(ttl_secs);
+        if let Some(existing) = guard.badges.iter_mut().find(|b| b.name == name) {
+            existing.updated_at = now;
+            existing.updated_unix_ms = updated_unix_ms;
+            existing.expires_at = expires_at;
+        } else {
+            if guard.badges.len() >= MAX_BADGES {
+                return Err("too many active badges");
+            }
+            guard.badges.push(BadgeEntry {
+                name,
+                updated_at: now,
+                updated_unix_ms,
+                expires_at,
+            });
+        }
+        let snap = guard.build_snapshot(now);
+        let _ = self.tx.send_replace(snap);
+        Ok(name)
+    }
+
+    /// Remove a single badge immediately.
+    pub fn remove_badge(&self, raw_name: &str) -> Result<bool, &'static str> {
+        self.remove_badge_at(raw_name, Instant::now())
+    }
+
+    pub fn remove_badge_at(&self, raw_name: &str, now: Instant) -> Result<bool, &'static str> {
+        let name = canonical_badge_name(raw_name)
+            .ok_or("unknown badge (expected: lock, alert, bell, sync, eye, bolt, heart, wrench)")?;
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        let before = guard.badges.len();
+        guard
+            .badges
+            .retain(|b| b.name != name && b.expires_at > now);
+        let removed = guard.badges.len() != before;
+        if removed {
+            let snap = guard.build_snapshot(now);
+            let _ = self.tx.send_replace(snap);
+        }
+        Ok(removed)
+    }
+
+    /// Remove all active badges immediately.
+    pub fn clear_badges(&self) -> usize {
+        self.clear_badges_at(Instant::now())
+    }
+
+    pub fn clear_badges_at(&self, now: Instant) -> usize {
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        let count = guard.badges.len();
+        if count > 0 {
+            guard.badges.clear();
+            let snap = guard.build_snapshot(now);
+            let _ = self.tx.send_replace(snap);
+        }
+        count
+    }
+
     pub fn sweep(&self) -> usize {
         self.sweep_at(Instant::now())
     }
@@ -625,6 +777,10 @@ impl SnapshotStore {
         guard.activities.retain(|_, act| act.expires_at > now);
         let expired_acts = before_acts - guard.activities.len();
 
+        let before_badges = guard.badges.len();
+        guard.badges.retain(|b| b.expires_at > now);
+        let expired_badges = before_badges - guard.badges.len();
+
         let expired_overlay = guard
             .overlay
             .as_ref()
@@ -632,11 +788,11 @@ impl SnapshotStore {
         if expired_overlay {
             guard.overlay = None;
         }
-        if expired_keys > 0 || expired_acts > 0 || expired_overlay {
+        if expired_keys > 0 || expired_acts > 0 || expired_badges > 0 || expired_overlay {
             let snap = guard.build_snapshot(now);
             let _ = self.tx.send_replace(snap);
         }
-        expired_keys + expired_acts + usize::from(expired_overlay)
+        expired_keys + expired_acts + expired_badges + usize::from(expired_overlay)
     }
 }
 
@@ -889,5 +1045,61 @@ mod tests {
         assert!(final_snap.activity.is_none());
         assert!(!final_snap.metrics.contains_key("progress.label"));
         assert!(!final_snap.metrics.contains_key("progress.pct"));
+    }
+
+    #[test]
+    fn badges_preserve_order_refresh_and_expire_cleanly() {
+        let store = SnapshotStore::new(
+            "rack-01".into(),
+            BTreeMap::new(),
+            Duration::from_secs(6),
+            &BTreeMap::new(),
+        );
+        let t0 = Instant::now();
+        assert_eq!(
+            store.set_badge_at("padlock", Some(60), t0, 1000),
+            Ok("lock")
+        );
+        assert_eq!(
+            store.set_badge_at("heart", Some(300), t0 + Duration::from_secs(1), 2000),
+            Ok("heart")
+        );
+        assert_eq!(
+            store
+                .current()
+                .metrics
+                .get("badge.active")
+                .map(String::as_str),
+            Some("lock,heart")
+        );
+
+        // Silent refresh extends TTL without shuffling insertion order.
+        assert_eq!(
+            store.set_badge_at("lock", Some(120), t0 + Duration::from_secs(10), 11000),
+            Ok("lock")
+        );
+        assert_eq!(
+            store
+                .current()
+                .metrics
+                .get("badge.active")
+                .map(String::as_str),
+            Some("lock,heart")
+        );
+
+        // `lock` expires at t0+130s, leaving `heart` alive until t0+301s.
+        assert_eq!(store.sweep_at(t0 + Duration::from_secs(135)), 1);
+        assert_eq!(
+            store
+                .current()
+                .metrics
+                .get("badge.active")
+                .map(String::as_str),
+            Some("heart")
+        );
+
+        assert_eq!(store.sweep_at(t0 + Duration::from_secs(305)), 1);
+        assert!(!store.current().metrics.contains_key("badge.active"));
+        assert!(store.current().badges.is_empty());
     }
 }

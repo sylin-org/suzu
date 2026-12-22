@@ -374,12 +374,112 @@ inline constexpr Star STARS[] = {
     {218, 136, 110, 2},{244, 163, 192, 1},
 };
 
-inline size_t header_view_chars(int16_t width, bool has_right_badge) {
+inline constexpr int16_t BADGE_ICON_SIZE = 16;
+inline constexpr int16_t BADGE_ICON_GAP = 2;
+inline constexpr int16_t BADGE_ICON_PITCH = BADGE_ICON_SIZE + BADGE_ICON_GAP; // 18 px
+inline constexpr uint32_t BADGE_HOLD_MS = 3000u;
+inline constexpr uint32_t BADGE_STEP_MS = 35u;
+
+inline uint8_t header_badge_max_vis(int16_t width, bool has_right_pill) {
+    if (width >= 200) {
+        return has_right_pill ? 3u : 4u;
+    }
+    return has_right_pill ? 1u : 2u;
+}
+
+inline int16_t header_badge_reserved_px(int16_t width, uint8_t badge_count, bool has_right_pill) {
+    if (badge_count == 0u) {
+        return 0;
+    }
+    const uint8_t max_vis = header_badge_max_vis(width, has_right_pill);
+    const uint8_t vis = badge_count > max_vis ? max_vis : badge_count;
+    // 1 px divider + 4 px left/right breathing room + icons
+    return static_cast<int16_t>(vis * BADGE_ICON_SIZE + (vis - 1u) * BADGE_ICON_GAP + 8);
+}
+
+inline size_t header_view_chars(int16_t width, bool has_right_badge, uint8_t badge_count = 0u) {
     const int16_t pad = 16;
-    const int16_t badge_w = has_right_badge ? (5 * suzu::fonts::pf12::CHAR_W + 8) : 0;
-    const int16_t avail = static_cast<int16_t>(width - pad - badge_w);
+    const int16_t right_pill_w = has_right_badge ? (5 * suzu::fonts::pf12::CHAR_W + 8) : 0;
+    const int16_t icons_w = header_badge_reserved_px(width, badge_count, has_right_badge);
+    const int16_t avail = static_cast<int16_t>(width - pad - right_pill_w - icons_w);
     const int16_t chars = avail / suzu::fonts::pf15::CHAR_W;
     return chars > 4 ? static_cast<size_t>(chars) : 4u;
+}
+
+inline void draw_badge_16x16_clipped(GFXcanvas16& canvas,
+                                     int16_t x0,
+                                     int16_t y0,
+                                     suzu::BadgeId id,
+                                     int16_t clip_x0,
+                                     int16_t clip_x1) {
+    uint16_t* buf = canvas.getBuffer();
+    if (buf == nullptr) {
+        return;
+    }
+    const int16_t cw = canvas.width();
+    const int16_t ch = canvas.height();
+    const uint16_t fg = suzu::BADGE_RGB565[static_cast<uint8_t>(id)];
+    for (int16_t gy = 0; gy < BADGE_ICON_SIZE; ++gy) {
+        const int16_t py = static_cast<int16_t>(y0 + gy);
+        if (py < 0 || py >= ch) {
+            continue;
+        }
+        for (int16_t gx = 0; gx < BADGE_ICON_SIZE; ++gx) {
+            const int16_t px = static_cast<int16_t>(x0 + gx);
+            if (px < clip_x0 || px >= clip_x1 || px < 0 || px >= cw) {
+                continue;
+            }
+            const uint8_t alpha = suzu::badge_16x16_alpha(id, gx, gy);
+            if (alpha == 0u) {
+                continue;
+            }
+            const size_t idx = static_cast<size_t>(py) * static_cast<size_t>(cw) + static_cast<size_t>(px);
+            buf[idx] = (alpha == 255u) ? fg : blend565(buf[idx], fg, alpha);
+        }
+    }
+}
+
+inline void render_header_badges(GFXcanvas16& canvas,
+                                 const suzu::BadgeList& badges,
+                                 int16_t right_edge_x,
+                                 uint8_t max_vis,
+                                 uint32_t now_ms,
+                                 bool quiet) {
+    if (badges.count == 0u || max_vis == 0u) {
+        return;
+    }
+    const uint8_t vis = badges.count > max_vis ? max_vis : badges.count;
+    const int16_t win_w = static_cast<int16_t>(vis * BADGE_ICON_SIZE + (vis - 1u) * BADGE_ICON_GAP);
+    const int16_t win_x1 = right_edge_x;
+    const int16_t win_x0 = static_cast<int16_t>(win_x1 - win_w);
+    const int16_t div_x = static_cast<int16_t>(win_x0 - 4);
+    if (div_x > 16) {
+        canvas.drawFastVLine(div_x, 4, 15, COL_BORDER);
+    }
+
+    uint8_t base_slot = 0u;
+    int16_t slide_px = 0;
+    const bool scrolling = (badges.count > max_vis) && !quiet;
+    if (scrolling) {
+        const uint32_t cycle = BADGE_HOLD_MS + BADGE_ICON_PITCH * BADGE_STEP_MS;
+        const uint32_t step_idx = now_ms / cycle;
+        const uint32_t rem = now_ms % cycle;
+        base_slot = static_cast<uint8_t>(step_idx % badges.count);
+        if (rem >= BADGE_HOLD_MS) {
+            slide_px = static_cast<int16_t>((rem - BADGE_HOLD_MS) / BADGE_STEP_MS);
+            if (slide_px >= BADGE_ICON_PITCH) {
+                slide_px = BADGE_ICON_PITCH - 1;
+            }
+        }
+    }
+
+    const uint8_t draw_count = scrolling ? static_cast<uint8_t>(vis + 1u) : vis;
+    for (uint8_t i = 0; i < draw_count; ++i) {
+        const suzu::BadgeId bid =
+            badges.ids[static_cast<uint8_t>((base_slot + i) % badges.count)];
+        const int16_t ix = static_cast<int16_t>(win_x0 + i * BADGE_ICON_PITCH - slide_px);
+        draw_badge_16x16_clipped(canvas, ix, 3, bid, win_x0, win_x1);
+    }
 }
 
 inline void render_header(GFXcanvas16& canvas,
@@ -456,6 +556,11 @@ inline void render_header(GFXcanvas16& canvas,
         canvas.drawFastHLine(static_cast<int16_t>(margin_x + teal_w), 23, gold_w, COL_GOLD);
     }
 
+    const suzu::BadgeList active_badges =
+        (core.state() == suzu::State::Monitor && !core.overlay().active)
+            ? suzu::read_badges(core)
+            : suzu::BadgeList{};
+
     const bool has_badge = (badge[0] != '\0');
     const char* raw_name = core.has_host_name()
                                ? core.host_name()
@@ -464,7 +569,7 @@ inline void render_header(GFXcanvas16& canvas,
     const bool show_prog_label = prog.active && (((now_ms / 3500u) % 2u) == 1u);
     const char* display_text = show_prog_label ? prog.label : raw_name;
     const size_t text_len = std::strlen(display_text);
-    const size_t view_chars = header_view_chars(w, has_badge);
+    const size_t view_chars = header_view_chars(w, has_badge, active_badges.count);
     const size_t scroll = suzu::bounce_scroll_offset(
         text_len, view_chars, now_ms, 220, quiet);
 
@@ -472,11 +577,16 @@ inline void render_header(GFXcanvas16& canvas,
     draw_text(canvas, PF15, margin_x, 4, display_text + scroll, text_col, true,
               static_cast<int16_t>(view_chars));
 
+    int16_t right_edge = static_cast<int16_t>(w - margin_x);
     if (has_badge) {
         const int16_t bw = static_cast<int16_t>(std::strlen(badge) * suzu::fonts::pf12::CHAR_W);
-        draw_text(canvas, PF12,
-                  static_cast<int16_t>(w - margin_x - bw), 6,
-                  badge, badge_col, false, 6);
+        const int16_t bx = static_cast<int16_t>(right_edge - bw);
+        draw_text(canvas, PF12, bx, 6, badge, badge_col, false, 6);
+        right_edge = static_cast<int16_t>(bx - 6);
+    }
+    if (active_badges.count > 0u) {
+        const uint8_t max_vis = header_badge_max_vis(w, has_badge);
+        render_header_badges(canvas, active_badges, right_edge, max_vis, now_ms, quiet);
     }
 }
 

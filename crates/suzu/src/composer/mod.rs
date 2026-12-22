@@ -113,7 +113,7 @@ fn key_priority_tier(key: &str) -> u8 {
         "sys.cpu" | "sys.mem" | "sys.disk" | "sys.gpu" | "sys.hot"
     ) {
         2
-    } else if key.starts_with("progress.") {
+    } else if key.starts_with("progress.") || key.starts_with("badge.") {
         3
     } else {
         4

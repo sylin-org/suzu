@@ -174,6 +174,16 @@ enum Cmd {
         #[arg(trailing_var_arg = true)]
         args: Vec<String>,
     },
+    /// Show, refresh, list, or clear curated status badges (`lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`)
+    Badge {
+        /// Badge name (or `clear` to remove all; omit to list active badges)
+        name: Option<String>,
+        /// Optional action (`off`)
+        action: Option<String>,
+        /// Custom expiry lifetime in seconds (default 600s)
+        #[arg(long)]
+        ttl: Option<u64>,
+    },
     /// Toggle night/quiet mode (on|off)
     Quiet { mode: String },
     /// Show current snapshot state
@@ -411,6 +421,43 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Del { key } => send_cmd_line(&cli.host, &format!("del {key}")),
         Cmd::Progress { id, args } => send_cmd_line(&cli.host, &join_evt("progress", &id, &args)),
+        Cmd::Badge { name, action, ttl } => match name {
+            None => {
+                let body = http_request(&cli.host, "GET", "/api/v1/state", None)?;
+                let view: suzu::snapshot::SnapshotView = serde_json::from_str(&body)?;
+                if view.badges.is_empty() {
+                    println!(
+                        "No active badges. Available: {}",
+                        suzu::snapshot::BADGE_NAMES.join(", ")
+                    );
+                } else {
+                    for b in view.badges {
+                        let secs = b.remaining_ms.div_ceil(1000);
+                        let rem = if secs >= 60 {
+                            format!("{}m{:02}s", secs / 60, secs % 60)
+                        } else {
+                            format!("{secs}s")
+                        };
+                        println!("{:<10} expires in {rem}", b.name);
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Some(n) if n.eq_ignore_ascii_case("clear") => send_cmd_line(&cli.host, "badge clear"),
+            Some(n) => match action.as_deref() {
+                Some(a) if a.eq_ignore_ascii_case("off") => {
+                    send_cmd_line(&cli.host, &format!("badge {n} off"))
+                }
+                Some(other) => bail!("unknown badge action '{other}' (expected `off`)"),
+                None => {
+                    let line = match ttl {
+                        Some(secs) => format!("badge {n} ttl={secs}"),
+                        None => format!("badge {n}"),
+                    };
+                    send_cmd_line(&cli.host, &line)
+                }
+            },
+        },
         Cmd::Quiet { mode } => send_cmd_line(&cli.host, &format!("quiet {mode}")),
         Cmd::State => {
             let body = http_request(&cli.host, "GET", "/api/v1/state", None)?;
@@ -435,6 +482,14 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                     pct,
                     extra
                 );
+            }
+            if !view.badges.is_empty() {
+                let list: Vec<String> = view
+                    .badges
+                    .iter()
+                    .map(|b| format!("{} ({}s)", b.name, b.remaining_ms.div_ceil(1000)))
+                    .collect();
+                println!("badges: {}", list.join(", "));
             }
             for (k, v) in view.metrics {
                 println!("{k} = {v}");

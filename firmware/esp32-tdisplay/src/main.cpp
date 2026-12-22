@@ -239,7 +239,16 @@ uint32_t render_cadence_ms(const suzu::Core& c) {
         return (!prog.has_pct) ? 60u : 125u;
     }
     const int16_t cur_w = canvas ? canvas->width() : suzu::tdisplay::SCREEN_W;
-    const size_t view_chars = suzu::tdisplay::ui::header_view_chars(cur_w, c.quiet());
+    const suzu::BadgeList badges =
+        (st == suzu::State::Monitor && !c.overlay().active)
+            ? suzu::read_badges(c)
+            : suzu::BadgeList{};
+    const bool has_pill = c.quiet() || prog.active;
+    if (badges.count > suzu::tdisplay::ui::header_badge_max_vis(cur_w, has_pill)) {
+        return 35u;
+    }
+    const size_t view_chars =
+        suzu::tdisplay::ui::header_view_chars(cur_w, c.quiet(), badges.count);
     if (c.has_host_name() && std::strlen(c.host_name()) > view_chars) {
         return 60u;
     }
@@ -366,7 +375,7 @@ void loop() {
     }
 
     if (core.tick(now)) {
-        Serial.printf("hi %s esp32-tdisplay 0.1.6 faces=aurora,spark,focus\n", chip_id);
+        Serial.printf("hi %s esp32-tdisplay 0.1.7 faces=aurora,spark,focus\n", chip_id);
     }
 
     sample_history(now);

@@ -1,3 +1,4 @@
+#define SUZU_BADGES_16X16
 #include "suzu_core.hpp"
 
 #include <cstdint>
@@ -480,6 +481,43 @@ void test_read_progress_structured_and_legacy() {
     CHECK(std::strcmp(pv.label, "backup") == 0, "legacy subkey label");
 }
 
+void test_badges_parse_and_bitmaps() {
+    suzu::Core core;
+    suzu::BadgeList empty = suzu::read_badges(core);
+    CHECK(empty.count == 0, "no badges initially");
+
+    CHECK(core.feed_line("put badge.active lock,ALERT,bell,lock,unknown,wrench", 10), "put badges");
+    suzu::BadgeList bl = suzu::read_badges(core);
+    CHECK(bl.count == 4, "deduped valid badges count 4");
+    CHECK(bl.ids[0] == suzu::BadgeId::Lock, "badge 0 lock");
+    CHECK(bl.ids[1] == suzu::BadgeId::Alert, "badge 1 alert");
+    CHECK(bl.ids[2] == suzu::BadgeId::Bell, "badge 2 bell");
+    CHECK(bl.ids[3] == suzu::BadgeId::Wrench, "badge 3 wrench");
+
+    // Verify all 8 badges have non-empty 12x12, 16x16, and 5x5 bitmaps.
+    for (size_t i = 0; i < suzu::BADGE_COUNT; ++i) {
+        const auto id = static_cast<suzu::BadgeId>(i);
+        bool any12 = false;
+        for (int y = 0; y < 12; ++y) {
+            for (int x = 0; x < 12; ++x) {
+                if (suzu::badge_12x12_px(id, x, y)) any12 = true;
+            }
+        }
+        bool any16 = false;
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 16; ++x) {
+                if (suzu::badge_16x16_alpha(id, x, y) > 0u) any16 = true;
+            }
+        }
+        CHECK(any12, "badge 12x12 bitmap non-empty");
+        CHECK(any16, "badge 16x16 alpha mask non-empty");
+        CHECK(suzu::BADGE_5X5[i] != 0u, "badge 5x5 bitmap non-empty");
+    }
+
+    CHECK(core.feed_line("del badge.active", 20), "del badges");
+    CHECK(suzu::read_badges(core).count == 0, "badges cleared after del");
+}
+
 std::string resolve_transcript_path(const std::string& rel) {
     std::ifstream f1(rel);
     if (f1.good()) {
@@ -520,6 +558,7 @@ int main(int argc, char** argv) {
     test_millis_rollover_and_bounce_edge_cases();
     test_hot_metric_and_blink_timing();
     test_read_progress_structured_and_legacy();
+    test_badges_parse_and_bitmaps();
 
     if (g_failures > 0) {
         std::cerr << g_failures << " check(s) failed.\n";

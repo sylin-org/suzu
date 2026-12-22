@@ -420,7 +420,10 @@ mod tests {
         );
         assert_eq!(caps.hz, 8);
         assert_eq!(caps.max_line, 256);
-        assert_eq!(caps.want, vec!["host.", "sys.", "progress.", "cfg."]);
+        assert_eq!(
+            caps.want,
+            vec!["host.", "sys.", "progress.", "badge.", "cfg."]
+        );
         assert_eq!(caps.faces, vec!["slate", "minimal"]);
     }
 
