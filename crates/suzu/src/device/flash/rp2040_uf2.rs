@@ -4,6 +4,7 @@
 //! `Board-ID` matching or starting with `spec.uf2_board_id` (e.g. `RPI-RP2`)
 //! before a single byte of firmware is copied.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -324,22 +325,107 @@ fn is_volume_disconnected_error(err: &std::io::Error) -> bool {
     }
 }
 
+/// Select a single unambiguous already-mounted UF2 volume matching `expected_board_id`.
+/// Returns `Ok(None)` when none are mounted, `Ok(Some(v))` when exactly one matches,
+/// and an error (refusing to write) if multiple matching UF2 volumes are mounted.
+pub fn select_single_existing_uf2_volume(
+    volumes: &[Uf2VolumeInfo],
+    expected_board_id: &str,
+) -> Result<Option<Uf2VolumeInfo>> {
+    match volumes {
+        [] => Ok(None),
+        [only] => Ok(Some(only.clone())),
+        many => {
+            let paths: Vec<String> = many.iter().map(|v| v.root.display().to_string()).collect();
+            bail!(
+                "multiple UF2 volumes matching '{expected_board_id}' are mounted ({}) — refusing to write; pass `--port <DRIVE>` to select the intended volume",
+                paths.join(", ")
+            );
+        }
+    }
+}
+
+/// Select a single newly mounted UF2 volume (excluding `pre_existing` mounts observed
+/// before triggering the target board's bootloader). Refuses to write if multiple new
+/// matching volumes appear simultaneously.
+pub fn select_new_uf2_volume(
+    volumes: &[Uf2VolumeInfo],
+    pre_existing: &HashSet<PathBuf>,
+    expected_board_id: &str,
+) -> Result<Option<Uf2VolumeInfo>> {
+    let newly_mounted: Vec<&Uf2VolumeInfo> = volumes
+        .iter()
+        .filter(|v| !pre_existing.contains(&v.root))
+        .collect();
+    match newly_mounted.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some((*only).clone())),
+        many => {
+            let paths: Vec<String> = many.iter().map(|v| v.root.display().to_string()).collect();
+            bail!(
+                "multiple new UF2 volumes matching '{expected_board_id}' mounted simultaneously ({}) — refusing to write; unplug extra boards or pass `--port <DRIVE>` explicitly",
+                paths.join(", ")
+            );
+        }
+    }
+}
+
 /// Poll `find_uf2_volumes` every 250 ms until `expected_board_id` mounts or `timeout` expires.
+/// Fails cleanly if multiple matching UF2 volumes are mounted ambiguously.
 pub fn wait_for_uf2_volume(expected_board_id: &str, timeout: Duration) -> Result<Uf2VolumeInfo> {
+    wait_for_new_uf2_volume(expected_board_id, &HashSet::new(), timeout)
+}
+
+/// Poll `find_uf2_volumes` every 250 ms until a single *new* UF2 volume (not in `pre_existing`)
+/// matching `expected_board_id` mounts, or fail cleanly on ambiguity or timeout.
+pub fn wait_for_new_uf2_volume(
+    expected_board_id: &str,
+    pre_existing: &HashSet<PathBuf>,
+    timeout: Duration,
+) -> Result<Uf2VolumeInfo> {
+    wait_for_new_uf2_volume_with(
+        expected_board_id,
+        pre_existing,
+        timeout,
+        UF2_POLL_INTERVAL,
+        || find_uf2_volumes(expected_board_id),
+    )
+}
+
+fn wait_for_new_uf2_volume_with(
+    expected_board_id: &str,
+    pre_existing: &HashSet<PathBuf>,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut scan: impl FnMut() -> Vec<Uf2VolumeInfo>,
+) -> Result<Uf2VolumeInfo> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(vol) = find_uf2_volumes(expected_board_id).into_iter().next() {
+        let current = scan();
+        if let Some(vol) = select_new_uf2_volume(&current, pre_existing, expected_board_id)? {
             return Ok(vol);
         }
         let now = Instant::now();
         if now >= deadline {
+            if !pre_existing.is_empty() {
+                let existing: Vec<String> = pre_existing
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                bail!(
+                    "timed out after {}s waiting for a new UF2 volume '{}' (ignored pre-existing mount(s): {}; pass `--port <DRIVE>` to target a specific volume)",
+                    timeout.as_secs(),
+                    expected_board_id,
+                    existing.join(", ")
+                );
+            }
             bail!(
                 "timed out after {}s waiting for UF2 volume '{}' to mount (hold BOOTSEL while plugging in the board and retry)",
                 timeout.as_secs(),
                 expected_board_id
             );
         }
-        let sleep_for = UF2_POLL_INTERVAL.min(deadline - now);
+        let sleep_for = poll_interval.min(deadline - now);
         std::thread::sleep(sleep_for);
     }
 }
@@ -520,5 +606,77 @@ Board-ID: RPI-RP2\r\n";
         );
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].root, rp2_dir.path());
+    }
+
+    #[test]
+    fn ambiguous_or_preexisting_uf2_volumes_never_flash_wrong_board() {
+        let pre_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let extra_dir = tempfile::tempdir().unwrap();
+
+        let pre_vol = Uf2VolumeInfo {
+            root: pre_dir.path().to_path_buf(),
+            model: Some("Raspberry Pi RP2".into()),
+            board_id: Some("RPI-RP2".into()),
+        };
+        let target_vol = Uf2VolumeInfo {
+            root: target_dir.path().to_path_buf(),
+            model: Some("Raspberry Pi RP2".into()),
+            board_id: Some("RPI-RP2".into()),
+        };
+        let extra_vol = Uf2VolumeInfo {
+            root: extra_dir.path().to_path_buf(),
+            model: Some("Raspberry Pi RP2".into()),
+            board_id: Some("RPI-RP2".into()),
+        };
+
+        // 1. Multiple already-mounted matching drives -> refuse with clear guidance
+        let err =
+            select_single_existing_uf2_volume(&[pre_vol.clone(), target_vol.clone()], "RPI-RP2")
+                .unwrap_err();
+        assert!(err.to_string().contains("multiple UF2 volumes"));
+        assert!(err.to_string().contains("--port"));
+
+        // 2. Pre-existing mount is ignored while waiting for a newly rebooted board
+        let pre_existing: HashSet<PathBuf> = [pre_vol.root.clone()].into_iter().collect();
+        let mut ticks = 0usize;
+        let selected = wait_for_new_uf2_volume_with(
+            "RPI-RP2",
+            &pre_existing,
+            Duration::from_millis(200),
+            Duration::from_millis(5),
+            || {
+                ticks += 1;
+                if ticks < 3 {
+                    vec![pre_vol.clone()]
+                } else {
+                    vec![pre_vol.clone(), target_vol.clone()]
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.root, target_vol.root);
+
+        // 3. If only pre-existing mount exists until timeout -> refuse to touch it
+        let err_timeout = wait_for_new_uf2_volume_with(
+            "RPI-RP2",
+            &pre_existing,
+            Duration::from_millis(15),
+            Duration::from_millis(5),
+            || vec![pre_vol.clone()],
+        )
+        .unwrap_err();
+        assert!(
+            err_timeout
+                .to_string()
+                .contains("ignored pre-existing mount")
+        );
+        assert!(err_timeout.to_string().contains("--port"));
+
+        // 4. Two new matching mounts appearing together -> refuse ambiguously
+        let err_multi =
+            select_new_uf2_volume(&[pre_vol, target_vol, extra_vol], &pre_existing, "RPI-RP2")
+                .unwrap_err();
+        assert!(err_multi.to_string().contains("multiple new UF2 volumes"));
     }
 }
