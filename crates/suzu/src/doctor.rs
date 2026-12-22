@@ -342,9 +342,38 @@ fn check_os_serial(report: &mut Report) {
 
     #[cfg(windows)]
     {
-        let std_install = std::env::var_os("LOCALAPPDATA")
+        let svc_out = std::process::Command::new("sc.exe")
+            .args(["query", "Suzu"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        if let Some(text) = svc_out
+            && let Some(state) = crate::install::parse_sc_query_state(&text)
+        {
+            if state == "RUNNING" {
+                report.ok("win-svc", "Windows Service `Suzu` is RUNNING");
+            } else {
+                report.warn(
+                    "win-svc",
+                    format!("Windows Service `Suzu` is installed (state: {state})"),
+                    "start it in an Administrator PowerShell: Start-Service Suzu",
+                );
+            }
+        }
+
+        let prog_install =
+            std::env::var_os("ProgramFiles").map(|d| PathBuf::from(d).join("Suzu\\suzu.exe"));
+        let user_install = std::env::var_os("LOCALAPPDATA")
             .map(|d| PathBuf::from(d).join("Programs\\Suzu\\suzu.exe"));
-        if let Some(path) = std_install
+        if let Some(path) = prog_install
+            && path.is_file()
+        {
+            report.ok(
+                "install",
+                format!("system install present at {}", path.display()),
+            );
+        } else if let Some(path) = user_install
             && path.is_file()
         {
             report.ok(
@@ -354,7 +383,7 @@ fn check_os_serial(report: &mut Report) {
         } else {
             report.ok(
                 "install",
-                "running portable binary (run `suzu install` for Start Menu shortcut & User PATH)",
+                "running portable binary (run `suzu install --service` for a boot-time Windows Service)",
             );
         }
     }

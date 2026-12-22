@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 mod doctor;
 mod install;
+#[cfg(windows)]
+mod win_service;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -53,6 +55,9 @@ enum Cmd {
         /// Extra directory of drop-in device folders (`<id>/board.toml` + firmware) overlaid on built-ins
         #[arg(long)]
         devices_dir: Option<PathBuf>,
+        /// Run under the Windows Service Control Manager (used by `suzu install --service`)
+        #[arg(long)]
+        service: bool,
     },
     /// Open the full-screen responsive console display (`suzu pulse`, `suzu pulse this`, or `suzu pulse <ssh-host>`)
     Pulse {
@@ -84,7 +89,10 @@ enum Cmd {
         /// Skip installing or enabling the background service
         #[arg(long)]
         no_service: bool,
-        /// Register a Windows sign-in task so `suzu serve` starts automatically
+        /// Install the native Windows background service (`Suzu`) so Suzu starts at boot
+        #[arg(long)]
+        service: bool,
+        /// Alias for `--service` on Windows (registers boot-time background service)
         #[arg(long)]
         auto_start: bool,
     },
@@ -210,7 +218,35 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             no_auto_update,
             firmware_dir,
             devices_dir,
+            service,
         } => {
+            if service {
+                #[cfg(windows)]
+                {
+                    win_service::run_dispatcher(move |shutdown_rx, on_ready| {
+                        let rt = tokio::runtime::Builder::new_multi_thread()
+                            .enable_all()
+                            .build()?;
+                        rt.block_on(run_serve(
+                            config,
+                            no_ui,
+                            no_auto_update,
+                            firmware_dir,
+                            devices_dir,
+                            Some(shutdown_rx),
+                            Some(on_ready),
+                        ))
+                    })?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                #[cfg(not(windows))]
+                {
+                    bail!(
+                        "`suzu serve --service` is only for the Windows Service Control Manager \
+                         (on Unix, systemd/OpenRC/runit/rc.d/launchd invoke `suzu serve` directly)"
+                    );
+                }
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -220,6 +256,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 no_auto_update,
                 firmware_dir,
                 devices_dir,
+                None,
+                None,
             ))?;
             Ok(ExitCode::SUCCESS)
         }
@@ -240,6 +278,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             uninstall,
             user,
             no_service,
+            service,
             auto_start,
         } => install::run(install::InstallOptions {
             yes,
@@ -247,6 +286,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             uninstall,
             user,
             no_service,
+            service,
             auto_start,
         }),
         Cmd::Setup {
@@ -443,6 +483,8 @@ async fn run_serve(
     no_auto_update: bool,
     firmware_dir: Option<PathBuf>,
     devices_dir: Option<PathBuf>,
+    external_shutdown: Option<watch::Receiver<bool>>,
+    on_ready: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<()> {
     let (cfg, resolved_path) = Config::load(config_path.as_deref())?;
     let addr = cfg.listen_addr()?;
@@ -451,6 +493,9 @@ async fn run_serve(
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {addr} (is another suzu serve running?)"))?;
+    if let Some(notify_ready) = on_ready {
+        notify_ready();
+    }
 
     let host_name = cfg.resolved_host_name();
     let ignored_ports = cfg.ignored_ports.clone();
@@ -580,7 +625,23 @@ async fn run_serve(
     let mut http_shut = shutdown_rx.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            match external_shutdown {
+                Some(mut ext) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = async {
+                            while !*ext.borrow() {
+                                if ext.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => {}
+                    }
+                }
+                None => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
             let _ = shutdown_tx.send(true);
             let _ = http_shut.changed().await;
         })
@@ -990,6 +1051,7 @@ mod tests {
                 uninstall: false,
                 user: None,
                 no_service: false,
+                service: false,
                 auto_start: false,
             }
         ));
@@ -1002,6 +1064,7 @@ mod tests {
             "--user",
             "leo",
             "--no-service",
+            "--service",
             "--auto-start",
         ])
         .unwrap();
@@ -1013,9 +1076,13 @@ mod tests {
                 uninstall: false,
                 user: Some(ref u),
                 no_service: true,
+                service: true,
                 auto_start: true,
             } if u == "leo"
         ));
+
+        let cli = Cli::try_parse_from(["suzu", "serve", "--service"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Serve { service: true, .. }));
 
         let cli = Cli::try_parse_from(["suzu", "install", "--uninstall", "-y"]).unwrap();
         assert!(matches!(
