@@ -51,6 +51,9 @@ pub struct Config {
     pub host_name: Option<String>,
     pub overlay_secs: u64,
     pub sample_ms: u64,
+    /// Optional explicit filesystem mount point to monitor for `sys.disk`
+    /// (defaults to the OS root/system drive: `/` on Unix, `C:\` on Windows).
+    pub disk_mount: Option<String>,
     #[serde(default = "default_true")]
     pub auto_update: bool,
     pub devices_dir: Option<PathBuf>,
@@ -70,6 +73,7 @@ impl Default for Config {
             host_name: None,
             overlay_secs: 6,
             sample_ms: 1000,
+            disk_mount: None,
             auto_update: true,
             devices_dir: None,
             ignored_ports: Vec::new(),
@@ -159,6 +163,17 @@ impl Config {
         Duration::from_millis(self.sample_ms.clamp(250, 60_000))
     }
 
+    /// Resolved filesystem mount point monitored for `sys.disk`.
+    pub fn resolved_disk_mount(&self) -> String {
+        if let Some(m) = self.disk_mount.as_deref() {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        default_root_mount()
+    }
+
     pub fn ttl_for_key(&self, key: &str) -> Option<Duration> {
         let bare = key
             .strip_prefix('@')
@@ -192,6 +207,26 @@ impl Config {
         std::fs::rename(&tmp, path)
             .with_context(|| format!("renaming temp config to {}", path.display()))?;
         Ok(())
+    }
+}
+
+fn default_root_mount() -> String {
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("SystemDrive")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "C:".into());
+        if drive.ends_with('\\') {
+            drive
+        } else {
+            format!("{drive}\\")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        "/".into()
     }
 }
 

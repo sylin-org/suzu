@@ -285,10 +285,22 @@ fn check_os_serial(report: &mut Report) {
             );
         }
 
-        // 2. Check udev rule
+        // 2. Check udev rule (standard 60-suzu.rules or declarative NixOS 99-local.rules)
         let udev_rule = Path::new("/etc/udev/rules.d/60-suzu.rules");
+        let nixos_udev = Path::new("/etc/udev/rules.d/99-local.rules");
         if udev_rule.exists() {
             report.ok("udev", format!("{} present", udev_rule.display()));
+        } else if Path::new("/etc/NIXOS").exists()
+            && std::fs::read_to_string(nixos_udev)
+                .is_ok_and(|s| s.contains("suzu-hw") || s.contains("1a86"))
+        {
+            report.ok(
+                "udev",
+                format!(
+                    "declarative NixOS rules present in {}",
+                    nixos_udev.display()
+                ),
+            );
         } else {
             report.warn(
                 "udev",

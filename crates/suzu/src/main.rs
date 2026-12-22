@@ -428,6 +428,7 @@ async fn run_serve(
     let sensor_task = tokio::spawn(sensor::system::run(
         store.clone(),
         cfg.sample_interval(),
+        cfg.resolved_disk_mount(),
         cfg.alerts.clone(),
         shutdown_rx.clone(),
     ));

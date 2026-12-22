@@ -35,13 +35,20 @@ log <text…>
 ## 3. Fitting, Scoping & Config Keys
 
 - The composer strips `@<chip-id>/` scopes when delivering to the matching device, with scoped keys overriding unscoped keys of the same name.
-- Every outgoing line is guaranteed to fit within the device's `max` byte budget (including `\n`), truncating values on a UTF-8 character boundary (or skipping the key if even an empty value does not fit).
+- Every outgoing snapshot and delta applies the same display-limit budget: `max_entries` (default `16`, matching `suzu_core`'s `SUZU_MAX_ENTRIES`), `max_key` (`32` bytes), `max_val` (`64` bytes), and `max_line` (e.g. `128` bytes, truncating values on a UTF-8 boundary). When oversubscribed, slots are reserved in priority order (`cfg.*` → `host.name` → `sys.cpu`/`sys.mem`/`sys.disk`/`sys.gpu` → `progress.*` → optional keys) so essential readings are never dropped.
 - Full snapshots (`snap` … `put` … `end`) are sent on connect and every **10 s** as keepalive and repair.
 - Standard configuration keys (`cfg.*`, never expire):
   - `cfg.rotation` — `0`, `90`, `180`, or `270` (or `0`–`3`)
-  - `cfg.brightness` — `0`–`255` (`0` turns OLED off; `cfg.quiet=1` caps brightness to ~20%)
+  - `cfg.brightness` — `0`–`255` (`0` turns OLED off; `cfg.quiet=1` caps brightness to ~20%). The HTTP `/config` endpoint converts UI percentages `0..=100` to `0..=255` via `round(pct * 255 / 100)` (`0 -> 0`, `50 -> 128`, `100 -> 255`), or accepts raw `brightness_raw` (`0..=255`).
   - `cfg.face` — active face id (e.g. `slate`, `aurora`, `spark`, `focus`, `lake`)
   - `cfg.quiet` — `0` or `1` (dims display and pauses non-essential animations)
+- **Built-in face metric map:**
+  - `esp8266-oled` (`slate`): `host.name`, `sys.cpu`, `sys.mem`, `sys.disk`, `sys.gpu` (adaptive 3↔4 rows), `progress.*`, `cfg.*`
+  - `esp32-tdisplay` (`aurora`, `spark`, `focus`): `host.name`, `sys.cpu`, `sys.mem`, `sys.disk`, `sys.gpu`, `progress.*`, `cfg.*`
+  - `rp2040-matrix` (`lake`): `sys.cpu`, `sys.mem`, `sys.disk`, `cfg.*`
+  - `suzu pulse` & `/app/`: all metrics, `host.name`, `cfg.*`, overlays, and 50-event log
+- **Overlay timing:** Both the host default (`overlay_secs = 6` in `suzu.toml`) and `suzu_core` (`OVERLAY_MS = 6000`) use **6 seconds**. Changing `overlay_secs` in `suzu.toml` adjusts the host snapshot/SSE/`/app/`/`suzu pulse` overlay lifetime; serial firmwares expire overlays locally after `6 s`.
+- **Disk monitoring (`sys.disk`):** Monitors the OS root/system mount (`/` on Unix, `C:\` on Windows) by default, configurable via `disk_mount = "/data"` in `suzu.toml` and reported explicitly in `GET /api/v1/info`.
 
 ## 4. Device States (Pure RAM)
 
@@ -64,13 +71,13 @@ Mutating `POST` endpoints reject cross-origin browser requests (`Origin` must be
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /api/v1/info` | Service metadata: version, host, uptime, config path, loaded boards & overlay status. |
+| `GET /api/v1/info` | Service metadata: version, host, uptime, `disk_mount`, `overlay_secs`, config path, loaded boards & overlay status. |
 | `GET /api/v1/state` | JSON snapshot: `host_name`, `quiet`, `metrics`, `overlay`. |
 | `GET /api/v1/log` | Recent 50-event ring buffer (JSON array). |
 | `GET /api/v1/devices` | JSON inventory: live `devices` (with `update_available`) and serial `ports` (`live`, `candidate`, `busy`, `updating`, `ignored`). |
 | `GET /api/v1/events[?client=pulse]` | Server-Sent Events stream emitting `state`, `log`, and `devices` JSON frames. |
 | `POST /api/v1/cmd` | Execute one or more newline-delimited inbound commands (plain text body). |
-| `POST /api/v1/devices/{id}/id` | Send `id` to a live device for 3 s visual identification. |
-| `POST /api/v1/devices/{id}/config` | Update per-device `brightness`, `rotation`, `face`, or `quiet` live and persist to `suzu.toml`. |
+| `POST /api/v1/devices/{id}/id` | Send `id` to a live device for 3 s visual identification (also aliased at `/identify`). |
+| `POST /api/v1/devices/{id}/config` | Update per-device `brightness` (`0..=100` → `0..=255`), `brightness_raw` (`0..=255`), `rotation`, `face`, or `quiet`. Returns JSON `{ applied, saved, config_path?, error? }` (`500` if applied in RAM only because saving `suzu.toml` failed). |
 | `POST /api/v1/devices/{target}/flash` | Silicon-verify and flash a serial port or live `chip-id` (optional JSON body `{"board":"..."}`). |
 | `GET /app/*` | Optional zero-build static web app (disabled when started with `suzu serve --no-ui`). |

@@ -25,12 +25,13 @@ pub struct SystemSample {
 pub struct SystemProbe {
     sys: System,
     disks: Disks,
+    disk_mount: String,
     last_disk_refresh: Option<Instant>,
     cached_disk: Option<u8>,
 }
 
 impl SystemProbe {
-    pub fn new_primed() -> Self {
+    pub fn new_primed(disk_mount: String) -> Self {
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         sys.refresh_memory();
@@ -38,6 +39,7 @@ impl SystemProbe {
         Self {
             sys,
             disks,
+            disk_mount,
             last_disk_refresh: None,
             cached_disk: None,
         }
@@ -62,16 +64,20 @@ impl SystemProbe {
             .is_none_or(|t| now.saturating_duration_since(t) >= DISK_REFRESH_INTERVAL);
         if disk_due {
             self.disks.refresh_list();
-            self.cached_disk = self
+            let mounts: Vec<(String, u64, u64)> = self
                 .disks
                 .list()
                 .iter()
                 .filter(|d| d.total_space() > 0)
-                .max_by_key(|d| d.total_space())
                 .map(|d| {
-                    let used = d.total_space().saturating_sub(d.available_space());
-                    ((used.saturating_mul(100)) / d.total_space()).min(100) as u8
-                });
+                    (
+                        d.mount_point().to_string_lossy().into_owned(),
+                        d.total_space(),
+                        d.available_space(),
+                    )
+                })
+                .collect();
+            self.cached_disk = select_disk_usage(&mounts, &self.disk_mount);
             self.last_disk_refresh = Some(now);
         }
         let disk = self.cached_disk;
@@ -87,13 +93,46 @@ impl SystemProbe {
     }
 }
 
+/// Compute disk usage percentage for the explicitly selected filesystem mount point
+/// (falling back to the largest mounted filesystem only if the target mount is absent).
+pub(crate) fn select_disk_usage(mounts: &[(String, u64, u64)], target_mount: &str) -> Option<u8> {
+    let norm_target = normalize_mount(target_mount);
+    let chosen = mounts
+        .iter()
+        .find(|(m, total, _)| *total > 0 && normalize_mount(m) == norm_target)
+        .or_else(|| {
+            mounts
+                .iter()
+                .filter(|(_, total, _)| *total > 0)
+                .max_by_key(|(_, total, _)| *total)
+        })?;
+    let used = chosen.1.saturating_sub(chosen.2);
+    Some(((used.saturating_mul(100)) / chosen.1).min(100) as u8)
+}
+
+fn normalize_mount(m: &str) -> String {
+    let trimmed = m.trim();
+    if trimmed == "/" {
+        return "/".into();
+    }
+    let without_trailing = trimmed.trim_end_matches(['/', '\\']);
+    if without_trailing.len() == 2 && without_trailing.ends_with(':') {
+        format!("{}\\", without_trailing.to_ascii_uppercase())
+    } else if cfg!(windows) {
+        without_trailing.to_ascii_uppercase()
+    } else {
+        without_trailing.to_string()
+    }
+}
+
 pub async fn run(
     store: SnapshotStore,
     interval: Duration,
+    disk_mount: String,
     alerts: AlertsConfig,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut probe = SystemProbe::new_primed();
+    let mut probe = SystemProbe::new_primed(disk_mount);
     let mut monitor = ThresholdMonitor::new(alerts);
     // Wait one short prime window before publishing the first real CPU delta.
     tokio::select! {
@@ -336,7 +375,7 @@ fn parse_gpu_percent(raw: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_gpu_percent;
+    use super::{parse_gpu_percent, select_disk_usage};
 
     #[test]
     fn parses_single_multi_and_invalid_gpu_outputs() {
@@ -346,5 +385,19 @@ mod tests {
         assert_eq!(parse_gpu_percent("104.2%\n"), Some(100));
         assert_eq!(parse_gpu_percent("[N/A]\n"), None);
         assert_eq!(parse_gpu_percent(""), None);
+    }
+
+    #[test]
+    fn disk_selection_prefers_explicit_or_root_mount_over_larger_data_drive() {
+        let mounts = vec![
+            ("/".into(), 100_000, 10_000),               // 90% full root SSD
+            ("/mnt/media".into(), 4_000_000, 3_600_000), // 10% full huge media drive
+        ];
+        // Explicitly monitoring `/` picks 90%, NOT the 4 TB media drive!
+        assert_eq!(select_disk_usage(&mounts, "/"), Some(90));
+        // Explicitly monitoring `/mnt/media` (with or without trailing slash) picks 10%.
+        assert_eq!(select_disk_usage(&mounts, "/mnt/media/"), Some(10));
+        // Missing explicit mount falls back cleanly to largest non-empty mount.
+        assert_eq!(select_disk_usage(&mounts, "/missing"), Some(10));
     }
 }
