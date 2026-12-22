@@ -1,6 +1,6 @@
 # Compatibility and upgrades
 
-This guide describes Suzu **0.4.1** and the compatibility goals for 1.0. Check the installed version with `suzu --version`. See the [roadmap](../ROADMAP.md) for outstanding work.
+This guide describes Suzu **0.4.2** and the compatibility goals for 1.0. Check the installed version with `suzu --version`. See the [roadmap](../ROADMAP.md) for outstanding work.
 
 ## Upgrading from 0.3.x
 
