@@ -64,7 +64,7 @@ impl SystemProbe {
             .is_none_or(|t| now.saturating_duration_since(t) >= DISK_REFRESH_INTERVAL);
         if disk_due {
             self.disks.refresh_list();
-            let mounts: Vec<(String, u64, u64)> = self
+            let mounts: Vec<(String, String, u64, u64)> = self
                 .disks
                 .list()
                 .iter()
@@ -72,6 +72,7 @@ impl SystemProbe {
                 .map(|d| {
                     (
                         d.mount_point().to_string_lossy().into_owned(),
+                        d.file_system().to_string_lossy().into_owned(),
                         d.total_space(),
                         d.available_space(),
                     )
@@ -93,21 +94,57 @@ impl SystemProbe {
     }
 }
 
-/// Compute disk usage percentage for the explicitly selected filesystem mount point
-/// (falling back to the largest mounted filesystem only if the target mount is absent).
-pub(crate) fn select_disk_usage(mounts: &[(String, u64, u64)], target_mount: &str) -> Option<u8> {
+fn is_readonly_image_fs(fs: &str) -> bool {
+    matches!(
+        fs.trim().to_ascii_lowercase().as_str(),
+        "overlay" | "overlayfs" | "composefs" | "squashfs" | "erofs" | "iso9660"
+    )
+}
+
+/// Compute disk usage percentage for the explicitly selected filesystem mount point.
+/// On immutable Linux systems where `/` is a read-only image mount (`composefs`/`overlay`/
+/// `squashfs` with 0 available space), falls back to `/var` → `/sysroot` → `/home` → largest
+/// real filesystem so `sys.disk` never falsely reports 100%.
+pub(crate) fn select_disk_usage(
+    mounts: &[(String, String, u64, u64)],
+    target_mount: &str,
+) -> Option<u8> {
     let norm_target = normalize_mount(target_mount);
-    let chosen = mounts
+    let exact = mounts
         .iter()
-        .find(|(m, total, _)| *total > 0 && normalize_mount(m) == norm_target)
-        .or_else(|| {
-            mounts
+        .find(|(m, _, total, _)| *total > 0 && normalize_mount(m) == norm_target);
+
+    let chosen = match exact {
+        Some(entry) if norm_target == "/" && is_readonly_image_fs(&entry.1) && entry.3 == 0 => {
+            ["/var", "/sysroot", "/home"]
                 .iter()
-                .filter(|(_, total, _)| *total > 0)
-                .max_by_key(|(_, total, _)| *total)
-        })?;
-    let used = chosen.1.saturating_sub(chosen.2);
-    Some(((used.saturating_mul(100)) / chosen.1).min(100) as u8)
+                .find_map(|cand| {
+                    mounts.iter().find(|(m, fs, total, _)| {
+                        *total > 0 && !is_readonly_image_fs(fs) && normalize_mount(m) == *cand
+                    })
+                })
+                .or_else(|| {
+                    mounts
+                        .iter()
+                        .filter(|(_, fs, total, _)| *total > 0 && !is_readonly_image_fs(fs))
+                        .max_by_key(|(_, _, total, _)| *total)
+                })
+                .unwrap_or(entry)
+        }
+        Some(entry) => entry,
+        None => mounts
+            .iter()
+            .filter(|(_, fs, total, _)| *total > 0 && !is_readonly_image_fs(fs))
+            .max_by_key(|(_, _, total, _)| *total)
+            .or_else(|| {
+                mounts
+                    .iter()
+                    .filter(|(_, _, total, _)| *total > 0)
+                    .max_by_key(|(_, _, total, _)| *total)
+            })?,
+    };
+    let used = chosen.2.saturating_sub(chosen.3);
+    Some(((used.saturating_mul(100)) / chosen.2).min(100) as u8)
 }
 
 fn normalize_mount(m: &str) -> String {
@@ -395,8 +432,8 @@ mod tests {
     #[test]
     fn disk_selection_prefers_explicit_or_root_mount_over_larger_data_drive() {
         let mounts = vec![
-            ("/".into(), 100_000, 10_000),               // 90% full root SSD
-            ("/mnt/media".into(), 4_000_000, 3_600_000), // 10% full huge media drive
+            ("/".into(), "ext4".into(), 100_000, 10_000), // 90% full root SSD
+            ("/mnt/media".into(), "ext4".into(), 4_000_000, 3_600_000), // 10% full huge media drive
         ];
         // Explicitly monitoring `/` picks 90%, NOT the 4 TB media drive!
         assert_eq!(select_disk_usage(&mounts, "/"), Some(90));
@@ -404,5 +441,15 @@ mod tests {
         assert_eq!(select_disk_usage(&mounts, "/mnt/media/"), Some(10));
         // Missing explicit mount falls back cleanly to largest non-empty mount.
         assert_eq!(select_disk_usage(&mounts, "/missing"), Some(10));
+
+        // Immutable OSTree / Bluefin: `/` is a 100%-full read-only composefs/overlay,
+        // so selecting `/` automatically falls back to `/var` (36%).
+        let bluefin = vec![
+            ("/".into(), "overlay".into(), 27_000_000, 0),
+            ("/var".into(), "btrfs".into(), 464_000_000, 298_000_000),
+            ("/boot".into(), "ext4".into(), 2_000_000, 1_200_000),
+        ];
+        assert_eq!(select_disk_usage(&bluefin, "/"), Some(35));
+        assert_eq!(select_disk_usage(&bluefin, "/var"), Some(35));
     }
 }
