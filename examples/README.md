@@ -1,10 +1,12 @@
 # Report work to Suzu
 
-These examples send short updates to a local Suzu service. The script or application owns the work, including decisions and retries. Suzu displays the latest activity and forgets it if updates stop.
+These examples send short status updates to a local Suzu service. Your script or application still owns the actual work, including decisions and retries; Suzu only displays the latest activity and forgets it if updates stop.
+
+The inline `suzu` CLI commands below work with any installation. The sample scripts in `examples/` require a checkout of this repository.
 
 ## Try a sample
 
-Use a running `suzu serve` and open `suzu pulse` or [the dashboard](http://127.0.0.1:7899/app/). Run a sample from the repository root in another terminal. Each sample uses simulated work. The scripts continue if the service is unavailable, so successful script output alone does not confirm delivery. Use `suzu log` to check the completion event.
+With `suzu serve` running, open `suzu pulse` or [the dashboard](http://127.0.0.1:7899/app/), then run any sample from the repository root in another terminal. Each script simulates work and keeps going even if Suzu is unreachable, so a clean exit alone does not confirm delivery. Run `suzu log` to check the completion event.
 
 | Recipe | POSIX shell | PowerShell |
 | --- | --- | --- |
@@ -12,13 +14,15 @@ Use a running `suzu serve` and open `suzu pulse` or [the dashboard](http://127.0
 | Build and tests | `sh examples/build-test.sh --sample` | `pwsh -File examples/build-test.ps1 -Sample` |
 | Agent approval | `sh examples/agent-hook.sh --sample` | `pwsh -File examples/agent-hook.ps1 -Sample` |
 
-The default destination is `http://127.0.0.1:7899/api/v1/cmd`. The PowerShell scripts accept `-SuzuUrl`. The shell scripts prefer `suzu -` on `PATH` and use `curl` with `SUZU_URL` as a fallback.
+By default, updates go to `http://127.0.0.1:7899/api/v1/cmd`. The PowerShell scripts accept `-SuzuUrl`. The shell scripts prefer `suzu -` on `PATH` and fall back to `curl` with `SUZU_URL` (note that `suzu` itself uses `--host <addr>` and does not read `SUZU_URL`).
 
 ## Adapt a recipe
 
-**Backup** · [Shell](backup-progress.sh) · [PowerShell](backup-progress.ps1)
+### Backup
 
-The sample reports progress across four items. Outside sample mode, supplying paths copies files to a destination that defaults to `./backup-out`. Review the destination before copying. For an existing backup program, leave file handling to it and send these messages at the corresponding stages.
+[Shell](backup-progress.sh) · [PowerShell](backup-progress.ps1)
+
+Sample mode reports progress across four simulated items. Outside sample mode, passing paths copies files to a destination that defaults to `./backup-out`, so check the destination before running it on real data. If you already use a backup tool, leave file handling to it and emit these lines at each stage:
 
 ```sh
 suzu progress backup 25% "Copying photos"
@@ -26,13 +30,17 @@ suzu progress backup 80% "Checking archive"
 suzu progress backup done "Archive verified"
 ```
 
-**Build and tests** · [Shell](build-test.sh) · [PowerShell](build-test.ps1)
+### Build and tests
 
-Use `suzu run tests -- cargo test` to follow a real command in a Rust project. The wrapper refreshes every ten seconds. Use the staged samples when you can report meaningful percentages yourself. See [command exit status](../docs/compatibility.md#command-exit-status) for wrapper behavior and label privacy.
+[Shell](build-test.sh) · [PowerShell](build-test.ps1)
 
-**Agent approval** · [Shell](agent-hook.sh) · [PowerShell](agent-hook.ps1) · [MCP client example](mcp-client.json)
+To follow a real command in a Rust project, run `suzu run tests -- cargo test`; the wrapper refreshes the activity every 10 seconds. Use the staged sample scripts when you want to report real percentages yourself. See [producer commands](../docs/protocol.md#5-producer-commands) and [command exit status](../docs/compatibility.md#command-exit-status) for wrapper behavior, signal handling, and label privacy.
 
-Call a hook when the originating tool changes state. The prompt is informational. Approval stays in the tool that requested it.
+### Agent approval
+
+[Shell](agent-hook.sh) · [PowerShell](agent-hook.ps1) · [MCP client example](mcp-client.json)
+
+Call the hook whenever the tool changes state. The display prompt is informational only, so approval stays in the tool that asked for it.
 
 ```sh
 sh examples/agent-hook.sh start "Reviewing changes"
@@ -41,11 +49,13 @@ sh examples/agent-hook.sh resume "Checking the result"
 sh examples/agent-hook.sh done "Ready for review"
 ```
 
-Send a fresh update within 30 seconds for long steps, including waits. Use a distinct ID for each concurrent task. `wait` takes priority over running work. `done` and `fail` end the activity with a timed event. `clear` removes it silently. Use short, single-line labels without sensitive arguments or prompts.
+Give each concurrent task its own ID, and keep labels short, single-line, and free of sensitive arguments or prompts. Waiting activities take priority over running ones; `done` and `fail` close the activity with a timed alert, while `clear` removes it without an alert.
+
+Activities expire after 30 seconds unless refreshed. If an AI agent is blocked waiting for human approval and cannot send heartbeats via MCP, combine `progress <id> wait` with a lasting badge (`badge bell` or `badge alert`, 10-minute default TTL) and a `warn` event, run a lightweight refresh loop in your host-side hook, or increase `"progress."` under `[ttl_secs]` in [suzu.toml](../docs/configuration.md).
 
 ## Show status badges
 
-Use `suzu badge` from a cron job, systemd timer, VPN hook, or maintenance script to surface an ongoing condition on every attached display:
+Call `suzu badge` from a cron job, systemd timer, VPN hook, or maintenance script to show an ongoing condition across attached displays:
 
 ```sh
 # Example: keep a padlock visible while a VPN tunnel is up (renew every 5 min)
@@ -64,12 +74,12 @@ suzu ok vpn "Tunnel restored"
 
 ## Send a batch
 
-Use `suzu -` to read raw commands from stdin. Omit the `suzu` prefix and shell quoting inside each line.
+`suzu -` reads all of stdin until EOF and sends one batch request. Leave off the `suzu` prefix and shell quoting inside each line:
 
 ```sh
 printf '%s\n' 'badge sync' 'set build.tests 38' 'progress build 90% Linking' | suzu -
 ```
 
-The same lines work in the [HTTP and MCP interfaces](../docs/protocol.md#5-producer-commands). A failed line does not undo successful commands.
+The same lines work over [HTTP and MCP](../docs/protocol.md#5-producer-commands). A failing line does not roll back commands that succeeded.
 
 [Back to Suzu](../README.md)
