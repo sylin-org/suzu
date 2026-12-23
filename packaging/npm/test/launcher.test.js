@@ -29,6 +29,10 @@ test("resolves all supported platform/arch combinations", () => {
     asset: "suzu-linux-aarch64",
     bin: "suzu",
   });
+  assert.deepEqual(resolveTarget("freebsd", "x64"), {
+    asset: "suzu-freebsd-x86_64",
+    bin: "suzu",
+  });
   assert.throws(() => resolveTarget("darwin", "x64"), /Unsupported platform/);
 });
 

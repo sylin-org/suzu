@@ -32,6 +32,7 @@ pub struct SystemProbe {
 
 impl SystemProbe {
     pub fn new_primed(disk_mount: String) -> Self {
+        gpu::ensure_watcher_started();
         let mut sys = System::new();
         sys.refresh_cpu_usage();
         sys.refresh_memory();
@@ -59,9 +60,10 @@ impl SystemProbe {
         let mem = (total_mem > 0)
             .then(|| ((self.sys.used_memory().saturating_mul(100)) / total_mem).min(100) as u8);
 
-        let disk_due = self
-            .last_disk_refresh
-            .is_none_or(|t| now.saturating_duration_since(t) >= DISK_REFRESH_INTERVAL);
+        let disk_due = gpu::take_disk_dirty()
+            || self
+                .last_disk_refresh
+                .is_none_or(|t| now.saturating_duration_since(t) >= DISK_REFRESH_INTERVAL);
         if disk_due {
             self.disks.refresh_list();
             let mounts: Vec<(String, String, u64, u64)> = self
@@ -228,7 +230,21 @@ mod gpu {
         counter: usize,
     }
 
+    impl Drop for Query {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = PdhCloseQuery(self.query as *mut _);
+            }
+        }
+    }
+
     static QUERY: OnceLock<Mutex<Option<Query>>> = OnceLock::new();
+
+    pub fn ensure_watcher_started() {}
+
+    pub fn take_disk_dirty() -> bool {
+        false
+    }
 
     pub fn capture() -> Option<u8> {
         let slot = QUERY.get_or_init(|| Mutex::new(None));
@@ -251,7 +267,19 @@ mod gpu {
                 counter: counter as usize,
             });
         }
-        let query = guard.as_ref()?;
+        let result = {
+            let query = guard.as_ref()?;
+            unsafe { read_pdh_3d_utilization(query) }
+        };
+        if result.is_none() {
+            // Reset the PDH handle so driver updates, TDR resets, or hot-plugged
+            // GPUs recover automatically on the next sample.
+            *guard = None;
+        }
+        result
+    }
+
+    unsafe fn read_pdh_3d_utilization(query: &Query) -> Option<u8> {
         unsafe {
             if PdhCollectQueryData(query.query as *mut _) != 0 {
                 return None;
@@ -300,27 +328,113 @@ mod gpu {
 
 #[cfg(target_os = "linux")]
 mod gpu {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, Once, OnceLock};
     use std::time::{Duration, Instant};
 
-    use super::parse_gpu_percent;
+    use super::{classify_uevent, parse_gpu_percent};
 
     const NVIDIA_MIN_INTERVAL: Duration = Duration::from_secs(1);
+    const REPROBE_INTERVAL: Duration = Duration::from_secs(10);
+    const FAILURE_RESET_THRESHOLD: u8 = 3;
+    const NETLINK_KOBJECT_UEVENT: libc::c_int = 15;
+
+    static GPU_DIRTY: AtomicBool = AtomicBool::new(false);
+    static DISK_DIRTY: AtomicBool = AtomicBool::new(false);
+    static UEVENT_WATCHER: Once = Once::new();
 
     enum LinuxGpuSource {
         /// AMD (and compatible DRM drivers) exposing `/sys/class/drm/card*/device/gpu_busy_percent`.
         Sysfs(Vec<PathBuf>),
         /// NVIDIA driver queried via `nvidia-smi` (throttled to <= 1 Hz).
-        Nvidia(PathBuf, Mutex<Option<(Instant, Option<u8>)>>),
-        /// No supported GPU telemetry source detected (zero per-tick overhead).
-        None,
+        Nvidia {
+            bin: PathBuf,
+            last_read: Option<(Instant, Option<u8>)>,
+        },
     }
 
-    static SOURCE: OnceLock<LinuxGpuSource> = OnceLock::new();
+    struct LinuxGpuState {
+        source: Option<LinuxGpuSource>,
+        next_reprobe: Instant,
+        consecutive_failures: u8,
+    }
 
-    fn detect() -> LinuxGpuSource {
+    static STATE: OnceLock<Mutex<LinuxGpuState>> = OnceLock::new();
+
+    /// Start a single zero-dependency Linux kernel `NETLINK_KOBJECT_UEVENT` listener
+    /// so delayed driver initialization (e.g. NVIDIA `/dev/nvidiactl` appearing after
+    /// boot), eGPU hot-plugs, and block device changes trigger immediate re-probing.
+    pub fn ensure_watcher_started() {
+        UEVENT_WATCHER.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("suzu-uevent".into())
+                .spawn(run_uevent_watcher);
+        });
+    }
+
+    pub fn take_disk_dirty() -> bool {
+        DISK_DIRTY.swap(false, Ordering::AcqRel)
+    }
+
+    fn run_uevent_watcher() {
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                NETLINK_KOBJECT_UEVENT,
+            )
+        };
+        if fd < 0 {
+            return;
+        }
+        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        addr.nl_pid = 0;
+        addr.nl_groups = 1; // kernel uevents multicast group
+
+        let bound = unsafe {
+            libc::bind(
+                fd,
+                (&addr as *const libc::sockaddr_nl).cast::<libc::sockaddr>(),
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if bound < 0 {
+            unsafe {
+                libc::close(fd);
+            }
+            return;
+        }
+
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
+                break;
+            }
+            let effects = classify_uevent(&buf[..n as usize]);
+            if effects.gpu_changed {
+                GPU_DIRTY.store(true, Ordering::Release);
+            }
+            if effects.disk_changed {
+                DISK_DIRTY.store(true, Ordering::Release);
+            }
+        }
+        unsafe {
+            libc::close(fd);
+        }
+    }
+
+    fn detect() -> Option<LinuxGpuSource> {
         let mut sysfs_paths = Vec::new();
         if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
             for entry in entries.flatten() {
@@ -339,24 +453,34 @@ mod gpu {
         }
         if !sysfs_paths.is_empty() {
             sysfs_paths.sort();
-            return LinuxGpuSource::Sysfs(sysfs_paths);
+            return Some(LinuxGpuSource::Sysfs(sysfs_paths));
         }
 
-        for candidate in [
-            "/usr/bin/nvidia-smi",
-            "/usr/local/bin/nvidia-smi",
-            "nvidia-smi",
-        ] {
-            let path = PathBuf::from(candidate);
-            if let Some(val) = query_nvidia(&path) {
-                return LinuxGpuSource::Nvidia(path, Mutex::new(Some((Instant::now(), Some(val)))));
+        // Gate `nvidia-smi` probing on `/dev/nvidiactl` so non-NVIDIA hosts and
+        // early-boot ticks before the NVIDIA kernel module loads never spawn a process.
+        if Path::new("/dev/nvidiactl").exists() {
+            for candidate in [
+                "/usr/bin/nvidia-smi",
+                "/usr/local/bin/nvidia-smi",
+                "nvidia-smi",
+            ] {
+                let path = PathBuf::from(candidate);
+                if path.is_absolute() && !path.is_file() {
+                    continue;
+                }
+                if let Some(val) = query_nvidia(&path) {
+                    return Some(LinuxGpuSource::Nvidia {
+                        bin: path,
+                        last_read: Some((Instant::now(), Some(val))),
+                    });
+                }
             }
         }
 
-        LinuxGpuSource::None
+        None
     }
 
-    fn query_nvidia(bin: &PathBuf) -> Option<u8> {
+    fn query_nvidia(bin: &Path) -> Option<u8> {
         let output = Command::new(bin)
             .args([
                 "--query-gpu=utilization.gpu",
@@ -371,37 +495,103 @@ mod gpu {
     }
 
     pub fn capture() -> Option<u8> {
-        match SOURCE.get_or_init(detect) {
-            LinuxGpuSource::Sysfs(paths) => paths
+        let now = Instant::now();
+        let slot = STATE.get_or_init(|| {
+            Mutex::new(LinuxGpuState {
+                source: None,
+                next_reprobe: now,
+                consecutive_failures: 0,
+            })
+        });
+        let mut guard = slot.lock().ok()?;
+
+        let uevent_dirty = GPU_DIRTY.swap(false, Ordering::AcqRel);
+        if uevent_dirty || (guard.source.is_none() && now >= guard.next_reprobe) {
+            guard.source = detect();
+            guard.consecutive_failures = 0;
+            guard.next_reprobe = now + REPROBE_INTERVAL;
+        }
+
+        let reading = match guard.source.as_mut() {
+            Some(LinuxGpuSource::Sysfs(paths)) => paths
                 .iter()
                 .filter_map(|p| std::fs::read_to_string(p).ok())
                 .filter_map(|raw| parse_gpu_percent(&raw))
                 .max(),
-            LinuxGpuSource::Nvidia(bin, cache) => {
-                let now = Instant::now();
-                if let Ok(mut guard) = cache.lock() {
-                    if let Some((at, val)) = *guard
-                        && now.saturating_duration_since(at) < NVIDIA_MIN_INTERVAL
-                    {
-                        return val;
-                    }
-                    let val = query_nvidia(bin);
-                    *guard = Some((now, val));
+            Some(LinuxGpuSource::Nvidia { bin, last_read }) => {
+                if let Some((at, val)) = *last_read
+                    && now.saturating_duration_since(at) < NVIDIA_MIN_INTERVAL
+                {
                     val
                 } else {
-                    query_nvidia(bin)
+                    let val = query_nvidia(bin);
+                    *last_read = Some((now, val));
+                    val
                 }
             }
-            LinuxGpuSource::None => None,
+            None => None,
+        };
+
+        if reading.is_some() {
+            guard.consecutive_failures = 0;
+        } else if guard.source.is_some() {
+            guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+            if guard.consecutive_failures >= FAILURE_RESET_THRESHOLD {
+                // GPU removed or driver reloaded — drop stale handle and allow re-detection.
+                guard.source = None;
+                guard.consecutive_failures = 0;
+                guard.next_reprobe = now + REPROBE_INTERVAL;
+            }
         }
+
+        reading
     }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod gpu {
+    pub fn ensure_watcher_started() {}
+
+    pub fn take_disk_dirty() -> bool {
+        false
+    }
+
     pub fn capture() -> Option<u8> {
         None
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct UeventEffects {
+    gpu_changed: bool,
+    disk_changed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_uevent(payload: &[u8]) -> UeventEffects {
+    let mut effects = UeventEffects::default();
+    for raw in payload.split(|&b| b == 0) {
+        let Ok(line) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        if let Some(sub) = line.strip_prefix("SUBSYSTEM=") {
+            if matches!(sub, "drm" | "pci" | "nvidia") {
+                effects.gpu_changed = true;
+            } else if sub == "block" {
+                effects.disk_changed = true;
+            }
+        } else if let Some(dev) = line.strip_prefix("DEVNAME=") {
+            if dev.starts_with("nvidia") || dev.starts_with("dri/") {
+                effects.gpu_changed = true;
+            }
+        } else if let Some(drv) = line.strip_prefix("DRIVER=")
+            && matches!(drv, "nvidia" | "amdgpu" | "i915" | "xe" | "nouveau")
+        {
+            effects.gpu_changed = true;
+        }
+    }
+    effects
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -417,7 +607,47 @@ fn parse_gpu_percent(raw: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_gpu_percent, select_disk_usage};
+    use super::{UeventEffects, classify_uevent, parse_gpu_percent, select_disk_usage};
+
+    #[test]
+    fn classifies_linux_uevents_for_gpu_and_block_changes() {
+        assert_eq!(
+            classify_uevent(
+                b"add@/devices/virtual/misc/nvidiactl\0ACTION=add\0SUBSYSTEM=misc\0DEVNAME=nvidiactl\0"
+            ),
+            UeventEffects {
+                gpu_changed: true,
+                disk_changed: false,
+            }
+        );
+        assert_eq!(
+            classify_uevent(
+                b"add@/devices/pci0000:00/drm/card1\0SUBSYSTEM=drm\0DEVNAME=dri/card1\0"
+            ),
+            UeventEffects {
+                gpu_changed: true,
+                disk_changed: false,
+            }
+        );
+        assert_eq!(
+            classify_uevent(b"add@/devices/pci0000:00/0000:01:00.0\0DRIVER=amdgpu\0"),
+            UeventEffects {
+                gpu_changed: true,
+                disk_changed: false,
+            }
+        );
+        assert_eq!(
+            classify_uevent(b"change@/devices/pci0000:00/block/nvme0n1\0SUBSYSTEM=block\0"),
+            UeventEffects {
+                gpu_changed: false,
+                disk_changed: true,
+            }
+        );
+        assert_eq!(
+            classify_uevent(b"add@/devices/virtual/input/input4\0SUBSYSTEM=input\0"),
+            UeventEffects::default()
+        );
+    }
 
     #[test]
     fn parses_single_multi_and_invalid_gpu_outputs() {

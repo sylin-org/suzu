@@ -281,9 +281,11 @@ impl Inner {
         Duration::from_secs(secs.clamp(1, 86_400))
     }
 
-    fn badge_ttl(&self, override_secs: Option<u64>) -> Duration {
-        let secs = override_secs
-            .or_else(|| self.ttl_rules.get("badge.").copied())
+    fn badge_ttl(&self) -> Duration {
+        let secs = self
+            .ttl_rules
+            .get("badge.")
+            .copied()
             .unwrap_or(DEFAULT_BADGE_TTL_SECS);
         Duration::from_secs(secs.clamp(1, 86_400))
     }
@@ -360,6 +362,8 @@ impl Inner {
         if !badges.is_empty() {
             let csv = badges.iter().map(|b| b.name).collect::<Vec<_>>().join(",");
             metrics.insert("badge.active".into(), csv);
+        } else {
+            metrics.remove("badge.active");
         }
         let overlay = self
             .overlay
@@ -399,7 +403,7 @@ impl SnapshotStore {
             },
         );
         for (k, v) in initial_keys {
-            if validate_key(k).is_ok() && v.len() <= MAX_VALUE_BYTES {
+            if !is_reserved_badge_key(k) && validate_key(k).is_ok() && v.len() <= MAX_VALUE_BYTES {
                 entries.insert(
                     k.clone(),
                     Entry {
@@ -442,6 +446,9 @@ impl SnapshotStore {
 
     pub fn set_at(&self, key: &str, value: &str, now: Instant) -> Result<bool, &'static str> {
         validate_key(key)?;
+        if is_reserved_badge_key(key) {
+            return Err("badge.active is reserved; use the badge command");
+        }
         if value.len() > MAX_VALUE_BYTES {
             return Err("value too long");
         }
@@ -483,6 +490,9 @@ impl SnapshotStore {
 
     pub fn del_at(&self, key: &str, now: Instant) -> Result<bool, &'static str> {
         validate_key(key)?;
+        if is_reserved_badge_key(key) {
+            return Err("badge.active is reserved; use the badge command");
+        }
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
         let removed = guard.entries.remove(key).is_some();
         if removed {
@@ -684,18 +694,13 @@ impl SnapshotStore {
     }
 
     /// Set or silently refresh a curated status badge in stable insertion order.
-    pub fn set_badge(
-        &self,
-        raw_name: &str,
-        ttl_secs: Option<u64>,
-    ) -> Result<&'static str, &'static str> {
-        self.set_badge_at(raw_name, ttl_secs, Instant::now(), unix_now_ms())
+    pub fn set_badge(&self, raw_name: &str) -> Result<&'static str, &'static str> {
+        self.set_badge_at(raw_name, Instant::now(), unix_now_ms())
     }
 
     pub fn set_badge_at(
         &self,
         raw_name: &str,
-        ttl_secs: Option<u64>,
         now: Instant,
         updated_unix_ms: u64,
     ) -> Result<&'static str, &'static str> {
@@ -703,7 +708,7 @@ impl SnapshotStore {
             .ok_or("unknown badge (expected: lock, alert, bell, sync, eye, bolt, heart, wrench)")?;
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
         guard.badges.retain(|b| b.expires_at > now);
-        let expires_at = now + guard.badge_ttl(ttl_secs);
+        let expires_at = now + guard.badge_ttl();
         if let Some(existing) = guard.badges.iter_mut().find(|b| b.name == name) {
             existing.updated_at = now;
             existing.updated_unix_ms = updated_unix_ms;
@@ -843,6 +848,10 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn is_reserved_badge_key(key: &str) -> bool {
+    split_scope(key).1 == "badge.active"
 }
 
 #[cfg(test)]
@@ -1051,17 +1060,14 @@ mod tests {
     fn badges_preserve_order_refresh_and_expire_cleanly() {
         let store = SnapshotStore::new(
             "rack-01".into(),
-            BTreeMap::new(),
+            BTreeMap::from([("badge.".into(), 60)]),
             Duration::from_secs(6),
             &BTreeMap::new(),
         );
         let t0 = Instant::now();
+        assert_eq!(store.set_badge_at("padlock", t0, 1000), Ok("lock"));
         assert_eq!(
-            store.set_badge_at("padlock", Some(60), t0, 1000),
-            Ok("lock")
-        );
-        assert_eq!(
-            store.set_badge_at("heart", Some(300), t0 + Duration::from_secs(1), 2000),
+            store.set_badge_at("heart", t0 + Duration::from_secs(1), 2000),
             Ok("heart")
         );
         assert_eq!(
@@ -1075,7 +1081,7 @@ mod tests {
 
         // Silent refresh extends TTL without shuffling insertion order.
         assert_eq!(
-            store.set_badge_at("lock", Some(120), t0 + Duration::from_secs(10), 11000),
+            store.set_badge_at("lock", t0 + Duration::from_secs(10), 11000),
             Ok("lock")
         );
         assert_eq!(
@@ -1087,19 +1093,51 @@ mod tests {
             Some("lock,heart")
         );
 
-        // `lock` expires at t0+130s, leaving `heart` alive until t0+301s.
-        assert_eq!(store.sweep_at(t0 + Duration::from_secs(135)), 1);
+        // Both use 60 seconds. The renewal moves only the lock's deadline to t0+70s.
+        assert_eq!(store.sweep_at(t0 + Duration::from_secs(60)), 0);
+        assert_eq!(store.sweep_at(t0 + Duration::from_secs(61)), 1);
         assert_eq!(
             store
                 .current()
                 .metrics
                 .get("badge.active")
                 .map(String::as_str),
-            Some("heart")
+            Some("lock")
         );
 
-        assert_eq!(store.sweep_at(t0 + Duration::from_secs(305)), 1);
+        assert_eq!(store.sweep_at(t0 + Duration::from_secs(70)), 1);
         assert!(!store.current().metrics.contains_key("badge.active"));
         assert!(store.current().badges.is_empty());
+    }
+
+    #[test]
+    fn badge_active_key_is_reserved_against_manual_set_del_and_config() {
+        let initial = BTreeMap::from([
+            ("badge.active".into(), "lock".into()),
+            ("@esp8266-1/badge.active".into(), "heart".into()),
+            ("cfg.quiet".into(), "0".into()),
+        ]);
+        let store = SnapshotStore::new(
+            "rack-01".into(),
+            BTreeMap::new(),
+            Duration::from_secs(6),
+            &initial,
+        );
+        assert!(!store.current().metrics.contains_key("badge.active"));
+        assert!(
+            !store
+                .current()
+                .metrics
+                .contains_key("@esp8266-1/badge.active")
+        );
+
+        assert!(store.set("badge.active", "lock").is_err());
+        assert!(store.set("@esp8266-1/badge.active", "lock").is_err());
+        assert!(store.del("badge.active").is_err());
+        assert!(store.del("@esp8266-1/badge.active").is_err());
+
+        assert_eq!(store.set_badge("lock"), Ok("lock"));
+        assert!(store.clear_badges() > 0);
+        assert!(!store.current().metrics.contains_key("badge.active"));
     }
 }

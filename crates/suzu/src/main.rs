@@ -180,9 +180,6 @@ enum Cmd {
         name: Option<String>,
         /// Optional action (`off`)
         action: Option<String>,
-        /// Custom expiry lifetime in seconds (default 600s)
-        #[arg(long)]
-        ttl: Option<u64>,
     },
     /// Toggle night/quiet mode (on|off)
     Quiet { mode: String },
@@ -421,7 +418,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Del { key } => send_cmd_line(&cli.host, &format!("del {key}")),
         Cmd::Progress { id, args } => send_cmd_line(&cli.host, &join_evt("progress", &id, &args)),
-        Cmd::Badge { name, action, ttl } => match name {
+        Cmd::Badge { name, action } => match name {
             None => {
                 let body = http_request(&cli.host, "GET", "/api/v1/state", None)?;
                 let view: suzu::snapshot::SnapshotView = serde_json::from_str(&body)?;
@@ -443,19 +440,18 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 }
                 Ok(ExitCode::SUCCESS)
             }
-            Some(n) if n.eq_ignore_ascii_case("clear") => send_cmd_line(&cli.host, "badge clear"),
+            Some(n) if n.eq_ignore_ascii_case("clear") => {
+                if action.is_some() {
+                    bail!("usage: suzu badge clear");
+                }
+                send_cmd_line(&cli.host, "badge clear")
+            }
             Some(n) => match action.as_deref() {
                 Some(a) if a.eq_ignore_ascii_case("off") => {
                     send_cmd_line(&cli.host, &format!("badge {n} off"))
                 }
                 Some(other) => bail!("unknown badge action '{other}' (expected `off`)"),
-                None => {
-                    let line = match ttl {
-                        Some(secs) => format!("badge {n} ttl={secs}"),
-                        None => format!("badge {n}"),
-                    };
-                    send_cmd_line(&cli.host, &line)
-                }
+                None => send_cmd_line(&cli.host, &format!("badge {n}")),
             },
         },
         Cmd::Quiet { mode } => send_cmd_line(&cli.host, &format!("quiet {mode}")),
@@ -1148,6 +1144,15 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn badge_cli_uses_the_shared_expiry() {
+        assert!(Cli::try_parse_from(["suzu", "badge"]).is_ok());
+        assert!(Cli::try_parse_from(["suzu", "badge", "lock"]).is_ok());
+        assert!(Cli::try_parse_from(["suzu", "badge", "lock", "off"]).is_ok());
+        assert!(Cli::try_parse_from(["suzu", "badge", "clear"]).is_ok());
+        assert!(Cli::try_parse_from(["suzu", "badge", "lock", "--ttl", "60"]).is_err());
     }
 
     #[test]

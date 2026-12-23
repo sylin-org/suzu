@@ -1,10 +1,10 @@
 # Configure Suzu
 
-`suzu serve` works without a configuration file. The service reads `suzu.toml` at startup. Dashboard device controls take effect immediately.
+`suzu serve` works with no configuration file at all. When `suzu.toml` is present, the service reads it at startup (syntax errors, wrong types, or non-loopback `listen` addresses fail startup fast; unknown keys are ignored). Device changes from the dashboard or physical buttons take effect right away.
 
 ## Find the active file
 
-Open [service info](http://127.0.0.1:7899/api/v1/info) on the host and look for `config_path` and `config_exists`. An explicit `suzu serve --config PATH` takes precedence over the user defaults.
+Open [service info](http://127.0.0.1:7899/api/v1/info) on the host and check `config_path` and `config_exists`. Passing `suzu serve --config PATH` overrides the default paths below.
 
 | How Suzu starts | Default file |
 | --- | --- |
@@ -15,11 +15,11 @@ Open [service info](http://127.0.0.1:7899/api/v1/info) on the host and look for 
 | Linux OpenRC or runit service | `/var/lib/suzu/suzu.toml` |
 | FreeBSD rc.d service | `/var/db/suzu/suzu.toml` |
 
-Suzu writes a temporary file beside the configuration, then renames it. The service user needs write access to that directory. Saving device settings rewrites the file from the running configuration. Apply manual edits at the next service start before making further dashboard changes.
+Suzu saves changes by writing `suzu.toml.tmp` next to the config and renaming it into place, so the service user needs write access to that directory. Saving rewrites the file cleanly from the running configuration without preserving comments or custom formatting. If you edit `suzu.toml` by hand, restart the service before making dashboard or physical-button changes. On a read-only config directory, dashboard edits still apply in RAM and return HTTP `500` (`applied: true`, `saved: false`), while physical button presses apply in RAM and log the save error to stderr.
 
 ## Example
 
-This example gives a Linux storage server a short display name, watches its data volume, and leaves firmware updates to the operator. Keep top-level options above the table headings.
+This config gives a Linux storage server a short display name, watches `/data`, and leaves firmware updates manual. Keep top-level options above the table headings.
 
 ```toml
 host_name = "archive"
@@ -44,39 +44,60 @@ hysteresis = 5
 "*" = 3600
 ```
 
-Use an actual mount point for `disk_mount`. On Windows, a TOML literal such as `disk_mount = 'D:\'` preserves the backslash. The default is the Windows system drive or `/` on Unix. If the selected mount is missing, Suzu uses the largest mounted filesystem it can read. The API reports the requested mount even when the fallback is in use.
+## Disk selection
+
+Set `disk_mount` to a mount point. On Windows, a TOML literal such as `disk_mount = 'D:\'` keeps the trailing backslash intact. The default is the Windows system drive, `/var` on Linux OSTree hosts, or `/` on other Unix systems.
+
+Suzu uses the selected mount when it has a nonzero total size. Two cases can change which disk you see.
+
+- **Missing mount or zero total size.** Suzu picks the largest filesystem by total size, excluding image filesystems if possible. If only images are available, it uses the largest one.
+- **Image mounted at `/` with no free space.** When monitoring `/`, Suzu tries `/var`, `/sysroot`, then `/home`, skipping image filesystems. It then tries the largest non-image filesystem. If none is available, it keeps `/`.
+
+Suzu treats `overlay`, `overlayfs`, `composefs`, `squashfs`, `erofs`, and `iso9660` as image filesystems. The `disk_mount` field in `/api/v1/info` always shows the configured path. If a data volume goes offline, check its mount before relying on `sys.disk`.
 
 ## Readings and alerts
 
-- `sample_ms` defaults to 1000 and is limited to 250–60000 milliseconds. Suzu refreshes disk usage about every 10 seconds. GPU availability depends on Windows performance counters or Linux driver support, including optional `nvidia-smi`.
-- All four warning thresholds default to 90%. A reading at or above its threshold immediately sets a hot indicator. With five percentage points of hysteresis, a reading that reached 90% clears at 85% or below. In the example, disk usage clears at 80%.
-- Use `enabled = false` under `[alerts]` to disable threshold indicators. The older `hold_secs` and `cooldown_secs` fields have no effect in 0.4.0. Scripts can still send explicit timed events.
-- `overlay_secs` sets the host, browser, and Pulse event duration from 1 to 60 seconds. Bundled USB firmware times each event locally for six seconds.
+- `sample_ms` defaults to 1000 and is clamped to 250 to 60000 milliseconds. Suzu refreshes disk usage roughly every 10 seconds. Development builds on Linux also refresh after block device events. GPU readings depend on Windows performance counters or Linux driver support, including optional `nvidia-smi`.
+- All four warning thresholds default to 90%. Once a reading hits or passes its threshold, it immediately sets a hot indicator. With 5 percentage points of hysteresis, a 90% threshold clears at 85% or below (in the example above, disk usage clears at 80%).
+- Set `enabled = false` under `[alerts]` to disable threshold indicators. The older `hold_secs` and `cooldown_secs` fields still parse but have had no effect since 0.4.0; scripts can still send explicit timed events.
+- `overlay_secs` sets the event duration for the host, browser, and Pulse from 1 to 60 seconds. Bundled USB firmware always times each event locally for 6 seconds.
 
 ## Expiry and preferences
 
-The `[ttl_secs]` table maps key prefixes to lifetimes in seconds. Defining the table replaces the default map, so include the defaults you want to retain. The longest matching prefix wins for ordinary metrics. `"*"` supplies the fallback. Keep the `"progress."` lifetime longer than the 10-second refresh interval used by `suzu run`. `"badge."` sets the default lifetime for `suzu badge <name>` (600 seconds by default) when `--ttl` is omitted.
+The `[ttl_secs]` table maps key prefixes to lifetimes in seconds (each value is clamped to 1 to 86400 seconds). Defining `[ttl_secs]` replaces the default map (`"sys." = 10`, `"progress." = 30`, `"badge." = 600`, `"*" = 3600`), so include any defaults you want to keep. `cfg.*` and `host.name` are always permanent regardless of `[ttl_secs]`.
 
-Live readings, activities, badges, and the last 50 events stay in RAM. `suzu quiet on` changes the running session. For a persistent default or a per-display override, use `[keys]`. Replace the example chip ID with the one from `suzu list`.
+- Regular `set` metrics use the longest matching prefix (with `"*"` as fallback, defaulting to 3600 s).
+- `progress` activities read only the exact `"progress."` key (default 30 s; sub-prefixes like `"progress.backup."` are not used). Keep `"progress."` longer than the 10-second refresh interval used by `suzu run`.
+- `badge` entries read only the exact `"badge."` key (default 600 s; sub-prefixes are not used). Each renewal resets that timer.
+
+Live readings, activities, badges, and the last 50 events stay in RAM. `suzu quiet on` and `suzu set` only change the running session; for persistent defaults or per-display overrides, use `[keys]` with the chip ID from `suzu list`:
 
 ```toml
 [keys]
 "cfg.quiet" = "0"
 "@esp32-example/cfg.rotation" = "90"
 "@esp32-example/cfg.brightness" = "128"
+"@esp32-example/cfg.face" = "spark"
 ```
 
-Values in `[keys]` are strings. Stored brightness uses the firmware's 0–255 scale. The dashboard displays a percentage. A device-specific value takes precedence over a global one. The browser stores its own appearance choices locally.
+All values in `[keys]` are strings:
+
+- `cfg.quiet`: `"0"` or `"1"`
+- `cfg.rotation`: `"0"`, `"90"`, `"180"`, or `"270"`
+- `cfg.brightness`: `"0"` to `"255"` (raw firmware scale; the dashboard displays `0` to `100%`)
+- `cfg.face`: a face ID supported by the board (`slate`, `aurora`, `spark`, `focus`, `lake`)
+
+Device-specific `@<chip-id>/...` entries override global ones. Dashboard changes and physical button presses save to `[keys]` automatically. The browser stores its own UI theme preferences locally.
 
 ## Connections and devices
 
 | Setting | Effect |
 | --- | --- |
-| `listen = "127.0.0.1:7899"` | Loopback only. For another port, pass the same address to clients, for example `suzu --host 127.0.0.1:7900 state`. |
-| `ignored_ports = ["COM7"]` | Exclude a port from normal discovery. Use the exact port name on your system. |
-| `auto_update = false` | Disable automatic firmware updates. `serve --no-auto-update` also disables them for that run. |
-| `devices_dir = "/opt/my-boards"` | Add a directory of [board packs](bring-your-own-device.md). Use only firmware you trust. |
+| `listen = "127.0.0.1:7899"` | Loopback only (non-loopback addresses fail startup). If you change the port, pass the same address to clients via `suzu --host 127.0.0.1:7900 state`. |
+| `ignored_ports = ["COM7"]` | Exclude ports from USB discovery. Matches the exact port name returned by the OS (case-insensitive on Windows like `COM7`, case-sensitive on Unix like `/dev/ttyUSB0` or `/dev/cuaU0`; symlinks such as `/dev/serial/by-id/...` are not resolved). |
+| `auto_update = false` | Disable automatic firmware updates on confirmed boards (`serve --no-auto-update` also disables them for one run). |
+| `devices_dir = "/opt/my-boards"` | Load an extra directory of [board packs](bring-your-own-device.md). Only point this at firmware you trust. |
 
-`suzu serve --no-ui` disables the web dashboard while retaining the local API. For remote viewing, `suzu pulse user@server` uses your installed SSH client in batch mode. Configure non-interactive SSH access and run Suzu on the remote machine first.
+`suzu serve --no-ui` turns off `/app/*` while keeping `/api/v1/*` active (CLI-only flag; see [operations and security](operations.md) for passing flags to installed services). For remote viewing, `suzu pulse user@server` opens a non-interactive SSH local port forward (`-L`), so configure key-based SSH login, ensure `AllowTcpForwarding` is enabled on the remote host, and run `suzu serve` there first.
 
-[Back to Suzu](../README.md) · [API and protocol](protocol.md) · [Upgrade notes](compatibility.md)
+[Back to Suzu](../README.md) · [Operations and security](operations.md) · [API and protocol](protocol.md) · [Upgrade notes](compatibility.md)

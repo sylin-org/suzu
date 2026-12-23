@@ -17,6 +17,7 @@ const TARGET_MAP = {
   "linux-x64": { asset: "suzu-linux-x86_64", bin: "suzu" },
   "linux-ia32": { asset: "suzu-linux-i686", bin: "suzu" },
   "linux-arm64": { asset: "suzu-linux-aarch64", bin: "suzu" },
+  "freebsd-x64": { asset: "suzu-freebsd-x86_64", bin: "suzu" },
 };
 
 function resolveTarget(platform = process.platform, arch = process.arch) {
