@@ -160,6 +160,22 @@ cargo test --locked --all-targets
 
 `suzu validate` checks the `board.toml` schema, folder-name match, semver version, capability bounds, binary format magic (`0xE9` + `>= 4096` bytes for ESP, 512-byte UF2 block magic for RP2040), overlay loading, and (when `--firmware-src` is passed or `firmware/<board-id>/src/main.cpp` exists) verifies that `main.cpp` contains either the literal `"<board-id> <firmware_version>"` or both `"\"<board-id>\""` and `"\"<firmware_version>\""`.
 
+#### Inspect the simulated wire transcript
+
+Run `suzu validate <board-dir> --simulate` on one pack or pass the parent directory to check several. From a checkout you can include the firmware version check in the same run.
+
+```sh
+cargo run --locked --bin suzu -- validate devices --firmware-src firmware --simulate
+```
+
+For each valid pack the simulator starts with a synthetic device `hi` and prints the host’s `snap` through `end`, followed by changes as a backup pauses for approval. Look for the warning, `id` and `bye`. The greeting can omit optional fields to fit a small line. Omitted capabilities come from the pack.
+
+- Compare `entries` and `updated_entries` with the board’s table size. `dropped_oversubscribed_keys` counts eligible keys displaced from the initial snapshot by higher-priority entries. Prefix filtering and overlong keys are excluded from this count.
+- Check that the selected keys match `default_want` and that critical readings survive. A Matrix pack can omit `host.name`. Values are truncated at a UTF-8 boundary to fit both the value and line budgets.
+- Compare `longest_line_bytes` with `max_line`. The count includes the final newline. A framing or capability violation fails validation.
+
+The simulator uses the live composer and wire encoder in memory. It never opens a serial port. Physical wiring, timing on the device, firmware behavior and visual layout still require the bench test below.
+
 ### Step 5: Test the pack on the intended device
 
 Run `cargo run --locked -- boards` to find your overlay directories, copy the `<board-id>/` folder into one of them (so the overlay directory contains `<board-id>/board.toml` and its firmware binary), and start the service with `--no-auto-update` for manual testing. Get approval before restarting a running service.
@@ -231,6 +247,7 @@ Separate offline/simulated checks from physical hardware checks in your PR descr
 Build and simulated checks (no serial access):
 
 - [ ] `cargo run --locked -- validate devices/<board-id> --firmware-src firmware` exits `0`
+- [ ] `suzu validate devices/<board-id> --simulate` passes and the transcript includes the keys the display needs
 - [ ] `suzu_core` desktop transcript suite passes ([Linux/macOS GCC/Clang or Windows MSVC commands](../firmware/suzu_core/README.md#desktop-verification))
 - [ ] `pio run -d firmware -e <board-id>` compiles cleanly with pinned versions in `firmware/platformio.ini`
 - [ ] `cargo run --locked -- boards --devices-dir <temp-dir>` (containing `<board-id>/board.toml` and firmware) loads the folder as a runtime overlay without recompiling Rust

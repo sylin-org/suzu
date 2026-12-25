@@ -48,12 +48,14 @@ hysteresis = 5
 
 Set `disk_mount` to a mount point. On Windows, a TOML literal such as `disk_mount = 'D:\'` keeps the trailing backslash intact. The default is the Windows system drive, `/var` on Linux OSTree hosts, or `/` on other Unix systems.
 
-Suzu uses the selected mount when it has a nonzero total size. Two cases can change which disk you see.
+**Explicit mount in 0.6.** Suzu reports only the requested filesystem. If the mount disappears or reports zero total size, Suzu removes `sys.disk` on the next disk refresh and the dashboard Status page reports the missing reading. Sampling resumes when the mount returns. This applies even if you explicitly select the default path.
+
+**Automatic selection.** Omit `disk_mount` or leave it blank to use the OS default and enable these fallbacks. The 0.5.0 release also uses them for explicit mounts.
 
 - **Missing mount or zero total size.** Suzu picks the largest filesystem by total size, excluding image filesystems if possible. If only images are available, it uses the largest one.
 - **Image mounted at `/` with no free space.** When monitoring `/`, Suzu tries `/var`, `/sysroot`, then `/home`, skipping image filesystems. It then tries the largest non-image filesystem. If none is available, it keeps `/`.
 
-Suzu treats `overlay`, `overlayfs`, `composefs`, `squashfs`, `erofs`, and `iso9660` as image filesystems. The `disk_mount` field in `/api/v1/info` always shows the configured path. If a data volume goes offline, check its mount before relying on `sys.disk`.
+Suzu treats `overlay`, `overlayfs`, `composefs`, `squashfs`, `erofs` and `iso9660` as image filesystems. The `disk_mount` field in `/api/v1/info` shows the requested path or the OS default, even when automatic selection uses a fallback.
 
 ## Readings and alerts
 

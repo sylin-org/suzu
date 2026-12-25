@@ -2,7 +2,7 @@
 
 Start `suzu serve` and run `suzu launch` in another terminal to open the [dashboard](http://127.0.0.1:7899/app/). It previews Slate on the OLED and Aurora, Spark, and Focus on the TFT. Lake runs on the physical 5×5 Matrix.
 
-Flashing is built directly into the `suzu` binary (no Python, `esptool`, or PlatformIO needed), firmware for all three supported boards is embedded in the release executable, and flashing is completely reversible (it never locks the chip or blows eFuses, so you can reflash Arduino, MicroPython, or CircuitPython later). You can connect multiple USB displays to the same host at the same time.
+Suzu includes the flasher and all three firmware images. Save any project or files you need before flashing. You can install Arduino, MicroPython or CircuitPython again later, but Suzu cannot restore the previous contents. You can connect multiple displays to the same host.
 
 ## Supported boards and buying guide
 
@@ -71,7 +71,7 @@ A brand-new Waveshare RP2040-Matrix does not speak Suzu's serial protocol yet, s
 
 1. Hold the BOOT button on the board while plugging in the USB cable, then release BOOT.
 2. Confirm an `RPI-RP2` mass-storage drive mounts on your computer.
-3. Run `suzu setup` (or `suzu setup --port <DRIVE>` if more than one `RPI-RP2` drive is mounted). Suzu checks `INFO_UF2.TXT` for `Board-ID: RPI-RP2` and copies `rp2040-matrix.uf2`. The board reboots and attaches as `live`.
+3. Run `suzu setup --port <DRIVE>` with the actual drive or mount path, for example `suzu setup --port E:` or `suzu setup --port /mnt/rp2`. A bootloader volume appears in the OS file manager, outside the dashboard’s serial port list. Select it explicitly when a serial board is also connected. Suzu checks `INFO_UF2.TXT` for `Board-ID: RPI-RP2` and copies `rp2040-matrix.uf2`. The board reboots and attaches as `live` when discovery is enabled.
 
 Once Suzu firmware is running on the RP2040, future updates or re-flashes reboot the board into `RPI-RP2` automatically over serial (`boot\n`), ignoring any pre-existing UF2 drives.
 

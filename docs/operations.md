@@ -4,13 +4,14 @@ This guide covers how Suzu runs as a background service, its security boundaries
 
 ## Service accounts, paths, and hardening
 
-Run `suzu install --dry-run` on any supported OS to see the exact files, groups, and commands `suzu install` will touch before applying anything.
+On platforms managed by `suzu install`, run `suzu install --dry-run` to see which files, groups, and commands it will use. Guix System uses a [declarative service](#guix-system).
 
 | Platform / init | Service name | Account & groups | Binary | Config path |
 | --- | --- | --- | --- | --- |
 | Linux systemd | `suzu@<user>.service` | `<user>`, `SupplementaryGroups=suzu-hw` (`dialout`/`uucp` added to `<user>`) | `/usr/local/bin/suzu` | `/var/lib/suzu/<user>/suzu.toml` |
 | Linux OpenRC | `/etc/init.d/suzu` | `<user>:suzu-hw` (`dialout`/`uucp` added to `<user>`) | `/usr/local/bin/suzu` | `/var/lib/suzu/suzu.toml` |
 | Linux runit | `/etc/sv/suzu` -> `/var/service/suzu` | `chpst -u <user>:suzu-hw[:dialout][:uucp]` | `/usr/local/bin/suzu` | `/var/lib/suzu/suzu.toml` |
+| Guix System (Shepherd) | `suzu` | Selected user, service group `suzu-hw` | `/run/current-system/profile/bin/suzu` | `~/.config/suzu/suzu.toml` |
 | FreeBSD `rc.d` | `/usr/local/etc/rc.d/suzu` | `suzu_user` (`<user>`), member of `dialer` | `/usr/local/bin/suzu` | `/var/db/suzu/suzu.toml` |
 | Windows Service (`--service`) | `Suzu` | `LocalSystem` (`NT AUTHORITY\SYSTEM`) | `%ProgramFiles%\Suzu\suzu.exe` | `C:\ProgramData\Suzu\suzu.toml` |
 | Windows per-user (`--no-service`) | *(none)* | Current user | `%LOCALAPPDATA%\Programs\Suzu\suzu.exe` | `%APPDATA%\suzu\suzu.toml` |
@@ -23,6 +24,37 @@ Run `suzu install --dry-run` on any supported OS to see the exact files, groups,
 - OSTree and SELinux: on immutable OSTree hosts (`/run/ostree-booted`), `/usr/local/bin` and `/var/lib/suzu/%i` are writable and `disk_mount` defaults to `/var`. When SELinux is enforcing and `restorecon` is installed, `suzu install` copies `/usr/local/bin/suzu` atomically and runs `restorecon -v /usr/local/bin/suzu`.
 - NixOS: `suzu install` does not generate NixOS modules. Declare the service and udev rules in your NixOS configuration (`suzu doctor` recognizes `/etc/udev/rules.d/99-local.rules` containing `suzu-hw` or `1a86`).
 - Windows Service recovery: the `Suzu` service uses `SERVICE_AUTO_START` and automatically restarts on failure after 5 s, 5 s, and 10 s (resetting the failure counter every 24 h). If `%APPDATA%\suzu\suzu.toml` exists and `C:\ProgramData\Suzu\suzu.toml` does not, `suzu install --service` copies it over automatically.
+
+### Guix System
+
+Verify and extract the Linux archive for your architecture. Archives built from this branch include `suzu.scm` beside the executable and USB rules. Guix packages the executable directly. It may download its own build tools and profile dependencies. Suzu needs no Rust toolchain or network access on the target.
+
+**Per-user install.** From the extracted directory, run `guix package -f suzu.scm`, then `suzu serve --no-auto-update`. This uses your existing USB permissions. Use `--no-serial` for a software-only session. Remove the package with `guix package -r suzu`.
+
+**Start at boot.** The system service includes the CLI, so you can skip the per-user install. Stop any foreground Suzu first. Keep the three files together in a root-owned directory for future reconfigurations.
+
+```sh
+sudo install -d -m 755 /etc/suzu
+sudo install -m 755 suzu /etc/suzu/
+sudo install -m 644 suzu.scm 60-suzu.rules /etc/suzu/
+```
+
+Add `(include "/etc/suzu/suzu.scm")` above `(operating-system ...)` in your system configuration. Append `(suzu-services "alice")` to your existing services, replacing `alice` with your regular account. For example, a system using only `%desktop-services` would have this field.
+
+```scheme
+(services (append (suzu-services "alice") %desktop-services))
+```
+
+Keep your other services and imports. Review the plan before activating it.
+
+```sh
+guix system build --dry-run /etc/config.scm
+sudo guix system reconfigure /etc/config.scm
+sudo herd status suzu
+suzu doctor
+```
+
+Shepherd runs Suzu with automatic firmware updates disabled. The USB rules give the service access through `suzu-hw` and tell ModemManager to ignore matching ports. Reconnect the display if permissions have not taken effect. To remove the service, remove the include and the `suzu-services` entry, then reconfigure again. Your preferences stay in your home directory.
 
 ### `60-suzu.rules` on Linux
 
@@ -37,7 +69,7 @@ Run `suzu install --dry-run` on any supported OS to see the exact files, groups,
 
 ## Passing runtime flags to installed services
 
-Prefer `suzu.toml` whenever a setting exists there (`auto_update = false` instead of `--no-auto-update`, `devices_dir` instead of `--devices-dir`). CLI-only flags are `--no-ui`, `--firmware-dir`, and `--config`.
+Prefer `suzu.toml` whenever a setting exists there (`auto_update = false` instead of `--no-auto-update`, `devices_dir` instead of `--devices-dir`). CLI-only flags include `--no-ui`, `--no-serial` (0.6), `--firmware-dir` and `--config`.
 
 - systemd: `sudo systemctl edit suzu@<user>.service` and override `ExecStart=` (remembering to clear `ExecStart=` on the line before setting the new command).
 - OpenRC: set `SUZU_BIN`, `SUZU_CONFIG`, `SUZU_USER`, `SUZU_GROUP`, or override `command_args` in `/etc/conf.d/suzu`.
@@ -66,7 +98,33 @@ Prefer `suzu.toml` whenever a setting exists there (`auto_update = false` instea
 
 Note that under systemd `suzu@<user>.service`, `ProtectHome=read-only` still allows reading `<user>`'s `~/.config/suzu/devices`. Only place trusted packs in active overlay directories.
 
+### Shutdown and recovery in 0.6
+
+On Unix use the native service manager or send `SIGTERM` or `SIGINT`. Suzu stops composition, gives each serial session a chance to send `bye` and bounds the HTTP drain. A disconnected display receives a fresh snapshot when it reconnects. Pulse retries a lost SSH forward at increasing intervals up to 30 seconds. Initial SSH setup errors still appear in the terminal.
+
+For service installation on Linux and FreeBSD, choose an existing account with a name up to 64 ASCII characters. Letters, digits, underscores, dots and hyphens are allowed. Names cannot be all digits or start with a dot or hyphen.
+
+### Try 0.6 alongside a running service
+
+In an empty directory, create `trial.toml` with one line.
+
+```toml
+listen = "127.0.0.1:7900"
+```
+
+Start `suzu serve --config trial.toml --no-serial` using the development binary. Open [the trial dashboard](http://127.0.0.1:7900/app/) and use that same binary in a second terminal. Pass the trial address to every client command so the installed service keeps its own state.
+
+```sh
+suzu --host 127.0.0.1:7900 progress trial wait "Ready for review"
+suzu --host 127.0.0.1:7900 renew trial
+suzu --host 127.0.0.1:7900 progress trial done "Review complete"
+```
+
+Press Ctrl+C in the trial terminal when finished. The trial uses its own configuration and its live data disappears on exit.
+
 ### Passive serial discovery safety (UPS, Zigbee, GPS hosts)
+
+For a software-only session in 0.6, run the standalone binary with `suzu serve --no-serial`. This instance skips serial enumeration and opening ports, disables automatic updates and refuses HTTP flash requests. The dashboard, Pulse and producer commands still work. This flag applies only to the running service. Separate `suzu setup` commands can still probe and flash hardware, and `suzu install` can change USB permissions. The older `--no-auto-update` flag alone keeps discovery and manual flashing available.
 
 During passive discovery, `suzu serve`:
 
@@ -84,6 +142,7 @@ Suzu writes minimal plain status and error lines directly to stderr (there is no
 | Linux systemd | `journalctl -u suzu@<user>.service` |
 | Linux OpenRC | `/var/log/suzu/serve.log` and `/var/log/suzu/serve.err.log` |
 | Linux runit | `/var/log/suzu/current` (via `svlogd -tt`) |
+| Guix System (Shepherd) | `/var/log/suzu.log` |
 | FreeBSD `rc.d` | `/var/log/suzu.log` |
 | macOS LaunchAgent | `~/Library/Logs/Suzu/suzu.log` and `~/Library/Logs/Suzu/suzu.err.log` |
 | Windows Service (`Suzu`) | Not captured (no console or Event Log writer). Stop the service and run `suzu.exe serve --config "C:\ProgramData\Suzu\suzu.toml"` interactively to inspect startup or save errors. |

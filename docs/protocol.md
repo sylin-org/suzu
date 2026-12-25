@@ -12,6 +12,7 @@ cfg <rotation|face|brightness> <value>
 log <text…>
 ```
 
+- Send a complete ASCII `hi` line. The firmware version accepts 1–32 characters from `[A-Za-z0-9._+-]`. The 0.6 candidate discards corrupted greetings and lines longer than 4096 bytes including the newline, then waits for the next greeting.
 - `hi` is sent immediately on entering Idle (unnamed or named) and every 2 s while idle. If a live device sends a valid `hi` while already in Monitor, the host detaches the session and re-handshakes cleanly.
 - `cfg` is sent optionally by a live device when the user changes a preference on hardware (such as physical buttons sending `cfg rotation 90` or `cfg face spark`). The host accepts exactly three upstream fields: `rotation` (`0`, `90`, `180`, or `270`), `face` (`1` to `32` chars of `[A-Za-z0-9._-]`), and `brightness` (`0` to `255`). Upstream `cfg quiet` is not accepted. Valid updates apply as `@<chip-id>/cfg.<field>` and save atomically to `suzu.toml` so devices stay RAM-only.
 - `log <text…>` is reserved for device diagnostics and is currently ignored silently by the host.
@@ -128,6 +129,7 @@ Prefix a command with `suzu` in a shell, or send bare lines to `suzu -`, `POST /
 | --- | --- |
 | `info\|ok\|warn\|error <key> [text…]` | Emit a timed overlay event and append it to the 50-event ring (`[text…]` may be omitted). |
 | `progress <id> [label…]` | Report a running activity (30 s TTL, refreshed on update). |
+| `renew <id>` (0.6) | Extend the lifetime of a live activity by resetting its expiry to the configured lifetime from now. Preserve the state, label, percentage, last update time and display priority. A missing, expired or cleared ID returns HTTP 400. |
 | `progress <id> <0..100>% [label…]` | Report a running activity with an explicit completion percentage. |
 | `progress <id> wait\|waiting [label…]` | Report an activity waiting for input or approval (outranks `running`). |
 | `progress <id> done\|ok\|fail\|error [text…]` | Clear `<id>` and emit a timed `ok` or `error` overlay (still emits the overlay if `<id>` expired or never existed). |
@@ -152,17 +154,37 @@ Prefix a command with `suzu` in a shell, or send bare lines to `suzu -`, `POST /
 ### Activity, overlay, and badge rules
 
 - Up to 32 concurrent activities stay in RAM. When several compete for one display slot, `waiting` beats `running`, with ties broken by the most recent update (then lexicographically greatest ID).
+- During a structured activity, the five standard progress fields below take precedence over raw `set progress.*` values, including scoped values. Any unexpired raw fields reappear when all activities end.
 - The winning activity projects onto `progress.id`, `progress.state`, `progress.label`, optional `progress.pct`, and `progress.count` (when `> 1`) for serial displays, and appears as `activity` in `GET /api/v1/state` and SSE `state`.
 - Overlay preemption: equal or higher severity wins (`info < ok < warn < error`), and lower-severity events still go into `/api/v1/log`. On hardware displays and `/app/`, any active timed overlay takes full precedence over both `waiting` and `running` activities (and hides badges) until it expires, after which an unexpired activity reappears. `suzu pulse` renders both overlay and activity simultaneously.
 - Badges: canonical names are `lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`. Aliases (`padlock`, `exclamation`/`warn`/`warning`, `reload`/`refresh`, `watch`, `zap`/`lightning`, `health`, `tool`/`tools`) normalize to canonical lowercase names everywhere. Neither initial activation nor renewal emits an overlay or log entry. Over serial, active badges project onto one tier-3 key (`badge.active`).
 
 ### CLI and `suzu run` behavior
 
+With the 0.6 CLI and service, the wrapper sends `renew <id>` every ten seconds. Keep the `"progress."` lifetime longer than that interval. A hook can use the same ID to change the label, set a percentage or enter `wait`. Send `progress <id> <label>` to resume. After a clear, expiry or daemon restart, renewal leaves the task absent until a new `progress` command arrives. The wrapper still reports the child's final exit status.
+
 - Addressing: client commands default to `127.0.0.1:7899`. Pass `--host <addr>` (accepts `host:port` or `http://host:port`; place it before trailing args or `--`). `suzu` does not read `SUZU_URL`, `SUZU_HOST`, or `RUST_LOG`.
 - Offline and error exit codes: standard CLI verbs (`progress`, `ok`, `badge`, `set`, `state`, `log`, `list`, `-`) use a 5 s timeout, print errors to stderr, and exit `1` when `suzu serve` is unreachable or returns HTTP `>= 400`. In `set -e` scripts where status reporting is optional, append `|| true`.
 - `suzu -` (stdin batch): buffers all of stdin until EOF and sends one `POST /api/v1/cmd` request (it does not stream line-by-line). On partial failure (HTTP `400`), valid lines still take effect on the server, while `suzu -` writes the server reply to stderr and exits `1`.
-- Output format: `suzu state`, `suzu log`, `suzu badge`, and `suzu list` print human-readable plain text (there is no `--json` CLI flag; use the HTTP `GET` endpoints for JSON).
+- Inspection commands print human-readable text by default. The current checkout adds JSON output for the commands below. `suzu badge` still prints text.
 - `suzu run <key> -- <command…>`: inherits parent stdin, stdout, and stderr directly. It posts the initial `progress` update (using up to the first 48 UTF-8 bytes of the command line as the label) with a 300 ms timeout, refreshes every 10 s (500 ms timeout), and posts `done ({secs}s)` on exit `0`, `fail exit <code> ({secs}s)` on non-zero exit, or `clear` on launch failure. If `suzu serve` is offline or `<key>` is invalid, it stays silent on stderr and runs the child normally. It does not install custom `SIGINT`/`SIGTERM` handlers: if `suzu` itself is killed, the activity expires after its TTL. On Unix, a child terminated by a signal yields `128 + signal number`. See [exit code mapping](compatibility.md#command-exit-status).
+
+### JSON output and health probes
+
+| Command | JSON on stdout |
+| --- | --- |
+| `suzu state --json` | Current host, metrics, quiet mode and any active display state from `/api/v1/state` |
+| `suzu log --json` | Array of recent events, oldest first |
+| `suzu list --json` | Object containing `devices` and `ports` |
+| `suzu boards --json` | Offline inventory of `boards` and `overlay_dirs`. Each board includes its source and each directory includes its path and existence flag. An explicit `--devices-dir` is included. |
+| `suzu doctor --json` | Boolean `healthy`, a `summary` of `ok`, `warn` and `fail` counts, and a `checks` array with level, area, message and optional hint |
+| `suzu health --json` | Boolean `healthy`, target `host` and `client_version`. Success adds `service_version`, `version_match`, `host_name`, `serial_enabled` and `auto_update`. Failure adds `error`. |
+
+`state`, `log` and `list` validate the response before printing it. Malformed responses fail with exit code 1.
+
+For a lightweight probe, `suzu health` reads `GET /api/v1/info` with a two-second socket timeout. A usable reply exits 0 even when versions differ. Older services can omit the serial or update flags, which appear as `null` in JSON. A connection error, HTTP error or invalid reply exits 1. Text failures go to stderr. With `--json` the error appears once on stdout.
+
+Use `suzu doctor --check --json` for a wider check. The `healthy` field requires a successful service check against `/api/v1/state` and zero failed checks. With `--check` that same condition determines exit 0, otherwise the command exits 1. Without `--check` only a failure changes the exit code to 1, so a service warning alone can produce `healthy: false` and exit 0.
 
 ### MCP (`suzu mcp`)
 
@@ -180,7 +202,11 @@ Prefix a command with `suzu` in a shell, or send bare lines to `suzu -`, `POST /
 }
 ```
 
-It exposes one tool, `suzu_cmd`, with schema `{"type":"object","properties":{"lines":{"type":"string"}},"required":["lines"]}`. Example call arguments:
+The 0.6 bridge advertises two tools. `suzu_state` takes an empty object and returns the current `GET /api/v1/state` JSON as text without changing the display. `suzu_cmd` takes a nonempty `lines` string and accepts the same commands as stdin, including `renew <id>`.
+
+The bridge answers `ping` with an empty result, ignores notifications, and reports malformed JSON with code `-32700` and a null ID. Unknown methods return `-32601`. An unknown tool or invalid tool arguments return `-32602`. The next input line starts a new request.
+
+Example arguments for `suzu_cmd`
 
 ```json
 {"lines":"progress build 58% Running tests\nset build.tests 38"}
@@ -318,9 +344,11 @@ The following `GET /api/v1/devices` example uses the development firmware. Use `
 
 `GET /api/v1/info` returns `version`, `host_name`, `listen`, `started_at_unix_ms`, `sample_ms`, `overlay_secs`, `disk_mount`, `auto_update`, `config_path`, `config_exists`, `alerts`, `boards`, and `overlay_dirs`.
 
+In 0.6, `serial_enabled` and `auto_update` report effective service behavior. `configured_auto_update` retains the configuration value before command-line overrides. With `--no-serial` both effective flags are false and `POST /api/v1/devices/{target}/flash` returns HTTP 403 before inspecting the target. With `--no-auto-update` alone, discovery and manual flashing remain available.
+
 ### Event stream (`GET /api/v1/events`)
 
-Passing `?client=pulse` registers the stream as a `pulse` virtual device; omitting it registers a `web` virtual device. The server emits `: ping` keepalive comments every 10 s. On connect it sends `state`, `log`, and `devices`; subsequent updates send `state` + `log` on snapshot changes, `devices` on inventory changes, and `bye` on graceful shutdown:
+Passing `?client=pulse` registers the stream as a `pulse` virtual device; omitting it registers a `web` virtual device. The server emits `: ping` keepalive comments every 10 s. On connect it sends `state`, `log` and `devices`. In 0.6 a sensor tick publishes at most one changed snapshot. Keep the previous log until another `log` event arrives. The service sends the full ring when a new entry changes its sequence, even when all 50 slots are occupied. Inventory changes send `devices`. A healthy stream receives `bye` on graceful shutdown. Reconnect on EOF even if the final event was missed.
 
 ```text
 event: state
@@ -339,6 +367,8 @@ data: {}
 Replace the matching view on each event. `log` sends the full 50-entry history on every frame, so appending would duplicate entries.
 
 ### Device settings (`POST /api/v1/devices/{id}/config`)
+
+In 0.6 a device config patch must contain at least one recognized field and no unknown fields. Use a valid device scope (`[a-z0-9_-]`, 1–64 bytes), including for a disconnected board. A `face` is a token of 1–32 ASCII letters, digits, dots, underscores or hyphens. The service validates the whole patch and available key capacity before applying it together. An invalid field leaves all preferences alone. A later file-write failure returns HTTP 500 with `applied: true` and `saved: false`.
 
 POST a JSON object with `Content-Type: application/json`, using the live chip ID (`devices[].id`) from `GET /api/v1/devices`. Omitted fields stay unchanged; `brightness` (`0..=100`) and `brightness_raw` (`0..=255`) are mutually exclusive (`400` if both are sent).
 
