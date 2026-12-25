@@ -1,0 +1,745 @@
+#[cfg(any(target_os = "linux", test))]
+use super::InstallOptions;
+#[cfg(target_os = "linux")]
+use super::{
+    build_sudo_args, command_exists, command_stdout, prompt_yes_no, run_cmd_checked, run_cmd_quiet,
+    shell_join, validate_account,
+};
+#[cfg(target_os = "linux")]
+use anyhow::{Context, Result};
+#[cfg(target_os = "linux")]
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::ExitCode;
+
+/// udev rules granting non-root access to supported Suzu USB displays and
+/// telling ModemManager not to probe them. Never grants world-write (`0666`).
+#[cfg(any(target_os = "linux", test))]
+pub const UDEV_RULES: &str = "\
+# Supported Suzu companion display serial/USB ports. Never grant world-write access.
+SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"1a86\", ATTRS{idProduct}==\"7523\", GROUP=\"suzu-hw\", MODE=\"0660\", TAG+=\"uaccess\", ENV{ID_MM_DEVICE_IGNORE}=\"1\"
+SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"1a86\", ATTRS{idProduct}==\"55d4\", GROUP=\"suzu-hw\", MODE=\"0660\", TAG+=\"uaccess\", ENV{ID_MM_DEVICE_IGNORE}=\"1\"
+SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"10c4\", ATTRS{idProduct}==\"ea60\", GROUP=\"suzu-hw\", MODE=\"0660\", TAG+=\"uaccess\", ENV{ID_MM_DEVICE_IGNORE}=\"1\"
+SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"2e8a\", GROUP=\"suzu-hw\", MODE=\"0660\", TAG+=\"uaccess\", ENV{ID_MM_DEVICE_IGNORE}=\"1\"
+SUBSYSTEM==\"tty\", ATTRS{idVendor}==\"239a\", GROUP=\"suzu-hw\", MODE=\"0660\", TAG+=\"uaccess\", ENV{ID_MM_DEVICE_IGNORE}=\"1\"
+";
+
+/// Template systemd unit — `%i` is the target user, `suzu.toml` lives inside
+/// systemd's writable `StateDirectory=suzu/%i` so `ProtectSystem=full` works.
+#[cfg(any(target_os = "linux", test))]
+pub const SYSTEMD_UNIT_TEMPLATE: &str = "\
+[Unit]
+Description=Suzu Presence Display Service (user %i)
+Documentation=https://github.com/sylin-org/suzu
+After=systemd-udevd.service local-fs.target
+
+[Service]
+Type=simple
+User=%i
+SupplementaryGroups=suzu-hw
+ExecStart=/usr/local/bin/suzu serve --config /var/lib/suzu/%i/suzu.toml
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+KillSignal=SIGINT
+StandardInput=null
+StateDirectory=suzu/%i
+StateDirectoryMode=0750
+UMask=0077
+
+# Loopback-only HTTP, udev discovery, and supported serial ports.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
+";
+
+/// Render the OpenRC init script for Alpine / Gentoo / Devuan hosts.
+#[cfg(any(target_os = "linux", test))]
+pub fn render_openrc_script(target_user: &str) -> String {
+    format!(
+        "\
+#!/sbin/openrc-run
+
+name=\"suzu\"
+description=\"Suzu Presence Display Service\"
+command=\"${{SUZU_BIN:-/usr/local/bin/suzu}}\"
+command_args=\"serve --config ${{SUZU_CONFIG:-/var/lib/suzu/suzu.toml}}\"
+command_user=\"${{SUZU_USER:-{target_user}}}:${{SUZU_GROUP:-suzu-hw}}\"
+command_background=\"yes\"
+pidfile=\"/run/${{RC_SVCNAME}}.pid\"
+stopsig=\"SIGINT\"
+retry=\"SIGINT/10/SIGTERM/5\"
+output_log=\"/var/log/suzu/serve.log\"
+error_log=\"/var/log/suzu/serve.err.log\"
+umask 0077
+
+depend() {{
+\tafter localmount
+\tuse udev-postmount udev-settle
+}}
+
+start_pre() {{
+\tcheckpath --directory --owner \"${{command_user}}\" --mode 0750 /var/log/suzu
+\tcheckpath --directory --owner \"${{command_user}}\" --mode 0750 /var/lib/suzu
+}}
+"
+    )
+}
+
+/// Render the runit `/etc/sv/suzu/run` script for Void Linux / Artix hosts.
+#[cfg(any(target_os = "linux", test))]
+pub fn render_runit_run_script(target_user: &str, has_dialout: bool, has_uucp: bool) -> String {
+    if target_user == "root" {
+        return "\
+#!/bin/sh
+exec 2>&1
+mkdir -p /var/lib/suzu
+exec /usr/local/bin/suzu serve --config /var/lib/suzu/suzu.toml
+"
+        .to_string();
+    }
+
+    let mut groups = vec!["suzu-hw"];
+    if has_dialout {
+        groups.push("dialout");
+    }
+    if has_uucp {
+        groups.push("uucp");
+    }
+    let chpst_spec = format!("{target_user}:{}", groups.join(":"));
+
+    format!(
+        "\
+#!/bin/sh
+exec 2>&1
+mkdir -p /var/lib/suzu
+chown {target_user}:suzu-hw /var/lib/suzu 2>/dev/null || chown {target_user} /var/lib/suzu 2>/dev/null || true
+chmod 0750 /var/lib/suzu 2>/dev/null || true
+if command -v chpst >/dev/null 2>&1; then
+    exec chpst -u {chpst_spec} /usr/local/bin/suzu serve --config /var/lib/suzu/suzu.toml
+fi
+exec /usr/local/bin/suzu serve --config /var/lib/suzu/suzu.toml
+"
+    )
+}
+
+/// Render the runit `/etc/sv/suzu/log/run` script using `svlogd`.
+#[cfg(any(target_os = "linux", test))]
+pub fn render_runit_log_script() -> String {
+    "\
+#!/bin/sh
+mkdir -p /var/log/suzu
+exec svlogd -tt /var/log/suzu
+"
+    .to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum LinuxInit {
+    Systemd,
+    OpenRc,
+    Runit,
+    None,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct LinuxEnv {
+    distro_name: String,
+    is_ostree: bool,
+    selinux_enforcing: bool,
+    has_restorecon: bool,
+    init: LinuxInit,
+    is_root: bool,
+    target_user: String,
+    current_exe: PathBuf,
+}
+
+/// Parse `PRETTY_NAME` (or `NAME`) out of `/etc/os-release` text.
+#[cfg(any(target_os = "linux", test))]
+fn parse_os_release_name(contents: &str) -> Option<String> {
+    let mut fallback = None;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("PRETTY_NAME=") {
+            let clean = val.trim().trim_matches('"').trim_matches('\'');
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        } else if let Some(val) = trimmed.strip_prefix("NAME=") {
+            let clean = val.trim().trim_matches('"').trim_matches('\'');
+            if !clean.is_empty() {
+                fallback = Some(clean.to_string());
+            }
+        }
+    }
+    fallback
+}
+
+/// Render a human-friendly Linux install/uninstall plan before touching anything.
+#[cfg(any(target_os = "linux", test))]
+fn format_linux_plan(env: &LinuxEnv, opts: &InstallOptions) -> String {
+    let mut lines = Vec::new();
+    if opts.uninstall {
+        lines.push(format!(
+            "Hey! On {}, uninstalling Suzu will remove its system files:",
+            env.distro_name
+        ));
+        match env.init {
+            LinuxInit::Systemd => lines.push(format!(
+                "  1. Stop & disable systemd service `suzu@{}.service` and remove /etc/systemd/system/suzu@.service",
+                env.target_user
+            )),
+            LinuxInit::OpenRc => lines.push(
+                "  1. Stop & remove OpenRC service `/etc/init.d/suzu`".to_string(),
+            ),
+            LinuxInit::Runit => lines.push(
+                "  1. Stop & remove runit service `/var/service/suzu` and `/etc/sv/suzu`".to_string(),
+            ),
+            LinuxInit::None => {}
+        }
+        lines.push("  2. Remove udev rules at /etc/udev/rules.d/60-suzu.rules".to_string());
+        lines.push("  3. Remove /usr/local/bin/suzu (if installed there)".to_string());
+    } else {
+        let mut os_note = env.distro_name.clone();
+        let mut flags = Vec::new();
+        if env.is_ostree {
+            flags.push("immutable/OSTree");
+        }
+        if env.selinux_enforcing {
+            flags.push("SELinux Enforcing");
+        }
+        if !flags.is_empty() {
+            os_note.push_str(&format!(" ({})", flags.join(", ")));
+        }
+
+        lines.push(format!(
+            "Hey! On {os_note}, Suzu needs a few system-level pieces so USB displays work without root and stay live in the background:"
+        ));
+
+        let mut step = 1usize;
+        let selinux_suffix = if env.selinux_enforcing || env.has_restorecon {
+            " and relabel with SELinux `restorecon`"
+        } else {
+            ""
+        };
+        if env.current_exe == Path::new("/usr/local/bin/suzu") {
+            lines.push(format!(
+                "  {step}. Keep /usr/local/bin/suzu in place{selinux_suffix}"
+            ));
+        } else {
+            lines.push(format!(
+                "  {step}. Install binary to /usr/local/bin/suzu (from {}){selinux_suffix}",
+                env.current_exe.display()
+            ));
+        }
+        step += 1;
+
+        lines.push(format!(
+            "  {step}. Create the `suzu-hw` group and add `{}` to serial access groups (`suzu-hw`, `dialout`/`uucp`)",
+            env.target_user
+        ));
+        step += 1;
+
+        lines.push(format!(
+            "  {step}. Install udev rules at /etc/udev/rules.d/60-suzu.rules (grants non-root USB access and keeps ModemManager off Suzu ports)"
+        ));
+        step += 1;
+
+        if !opts.no_service {
+            match env.init {
+                LinuxInit::Systemd => {
+                    lines.push(format!(
+                        "  {step}. Install & enable `suzu@{}.service` (loopback 127.0.0.1:7899, config in /var/lib/suzu/{}/suzu.toml)",
+                        env.target_user, env.target_user
+                    ));
+                }
+                LinuxInit::OpenRc => {
+                    lines.push(format!(
+                        "  {step}. Install & enable OpenRC service `/etc/init.d/suzu`"
+                    ));
+                }
+                LinuxInit::Runit => {
+                    lines.push(format!(
+                        "  {step}. Install & enable runit service `/etc/sv/suzu` -> `/var/service/suzu`"
+                    ));
+                }
+                LinuxInit::None => {
+                    lines.push(format!(
+                        "  {step}. No systemd/OpenRC/runit detected — skip service install (run `suzu serve` manually)"
+                    ));
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_linux_env(opts: &InstallOptions) -> Result<LinuxEnv> {
+    let distro_name = std::fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|s| parse_os_release_name(&s))
+        .unwrap_or_else(|| "Linux".to_string());
+
+    let is_ostree = Path::new("/run/ostree-booted").exists();
+    let selinux_enforcing = command_stdout("getenforce", &[])
+        .map(|s| s.trim().eq_ignore_ascii_case("enforcing"))
+        .unwrap_or(false);
+    let has_restorecon = command_exists("restorecon");
+
+    let init = if command_exists("systemctl") && Path::new("/run/systemd/system").is_dir() {
+        LinuxInit::Systemd
+    } else if command_exists("rc-service") {
+        LinuxInit::OpenRc
+    } else if command_exists("sv")
+        && Path::new("/etc/sv").is_dir()
+        && Path::new("/var/service").is_dir()
+    {
+        LinuxInit::Runit
+    } else {
+        LinuxInit::None
+    };
+
+    let is_root = command_stdout("id", &["-u"])
+        .map(|s| s.trim() == "0")
+        .unwrap_or(false);
+
+    let target_user = opts
+        .user
+        .clone()
+        .or_else(|| std::env::var("SUDO_USER").ok().filter(|s| !s.is_empty()))
+        .or_else(|| command_stdout("id", &["-un"]).map(|s| s.trim().to_string()))
+        .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "root".to_string());
+    validate_account(&target_user, opts.dry_run)?;
+
+    let current_exe =
+        std::env::current_exe().context("could not resolve current executable path")?;
+
+    Ok(LinuxEnv {
+        distro_name,
+        is_ostree,
+        selinux_enforcing,
+        has_restorecon,
+        init,
+        is_root,
+        target_user,
+        current_exe,
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn run_linux(
+    opts: &InstallOptions,
+    stdin: &mut dyn BufRead,
+    out: &mut dyn Write,
+) -> Result<ExitCode> {
+    let env = inspect_linux_env(opts)?;
+    if !(env.is_root && opts.yes && !opts.dry_run) {
+        writeln!(out, "{}", format_linux_plan(&env, opts))?;
+        writeln!(out)?;
+    }
+
+    if !env.is_root {
+        let sudo_args = build_sudo_args(&env.current_exe, &env.target_user, opts);
+        let elevator = if command_exists("sudo") {
+            Some("sudo")
+        } else if command_exists("doas") {
+            Some("doas")
+        } else {
+            None
+        };
+        let cmd_preview = match elevator {
+            Some(bin) => format!("{bin} {}", shell_join(&sudo_args)),
+            None => shell_join(&sudo_args),
+        };
+
+        if opts.dry_run {
+            writeln!(out, "Dry run — nothing changed.")?;
+            writeln!(out, "To apply, run:\n  {cmd_preview}")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        let Some(elevator) = elevator else {
+            writeln!(
+                out,
+                "Neither `sudo` nor `doas` is installed. Re-run this command as root:\n  {cmd_preview}"
+            )?;
+            return Ok(ExitCode::FAILURE);
+        };
+
+        writeln!(
+            out,
+            "If you let me elevate via {elevator}, I can set this up for you right now."
+        )?;
+        let proceed = if opts.yes {
+            true
+        } else {
+            prompt_yes_no(&format!("Run with {elevator} now?"), true, stdin, out)?
+        };
+        if !proceed {
+            writeln!(out, "No changes made. Whenever you're ready, run:")?;
+            writeln!(out, "  {cmd_preview}")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+
+        let status = std::process::Command::new(elevator)
+            .args(&sudo_args)
+            .status()
+            .with_context(|| format!("failed to invoke {elevator}"))?;
+        return Ok(ExitCode::from(
+            status.code().unwrap_or(1).clamp(0, 255) as u8
+        ));
+    }
+
+    if opts.dry_run {
+        writeln!(out, "Dry run — nothing changed.")?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if !opts.yes {
+        let verb = if opts.uninstall {
+            "Remove Suzu from this machine?"
+        } else {
+            "Apply these changes now?"
+        };
+        if !prompt_yes_no(verb, true, stdin, out)? {
+            writeln!(out, "Aborted — nothing changed.")?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    if opts.uninstall {
+        execute_linux_uninstall(&env, out)?;
+    } else {
+        execute_linux_install(&env, opts, out)?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(target_os = "linux")]
+fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Write) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_dest = Path::new("/usr/local/bin/suzu");
+    let udev_dest = Path::new("/etc/udev/rules.d/60-suzu.rules");
+    let systemd_dest = Path::new("/etc/systemd/system/suzu@.service");
+    let openrc_dest = Path::new("/etc/init.d/suzu");
+    let unit_name = format!("suzu@{}.service", env.target_user);
+
+    // 1. Stop running service before replacing binary
+    match env.init {
+        LinuxInit::Systemd => {
+            let _ = run_cmd_quiet("systemctl", &["stop", &unit_name]);
+        }
+        LinuxInit::OpenRc => {
+            let _ = run_cmd_quiet("rc-service", &["suzu", "stop"]);
+        }
+        LinuxInit::Runit => {
+            let _ = run_cmd_quiet("sv", &["down", "suzu"]);
+        }
+        LinuxInit::None => {}
+    }
+
+    // 2. Ensure suzu-hw group and serial group memberships
+    if command_exists("groupadd") {
+        let _ = run_cmd_quiet("groupadd", &["--system", "suzu-hw"]);
+    } else if command_exists("addgroup") {
+        let _ = run_cmd_quiet("addgroup", &["-S", "suzu-hw"]);
+    }
+
+    if env.target_user != "root" {
+        if command_exists("usermod") {
+            let _ = run_cmd_quiet("usermod", &["-aG", "suzu-hw", &env.target_user]);
+            if group_exists("dialout") {
+                let _ = run_cmd_quiet("usermod", &["-aG", "dialout", &env.target_user]);
+            }
+            if group_exists("uucp") {
+                let _ = run_cmd_quiet("usermod", &["-aG", "uucp", &env.target_user]);
+            }
+        } else if command_exists("addgroup") {
+            let _ = run_cmd_quiet("addgroup", &[&env.target_user, "suzu-hw"]);
+            if group_exists("dialout") {
+                let _ = run_cmd_quiet("addgroup", &[&env.target_user, "dialout"]);
+            }
+        }
+    }
+
+    // 3. Install binary to /usr/local/bin/suzu (atomic temp + rename so systemd/SELinux gets bin_t)
+    if let Some(parent) = bin_dest.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let same_file = std::fs::canonicalize(&env.current_exe).ok()
+        == std::fs::canonicalize(bin_dest).ok()
+        && bin_dest.is_file();
+    if !same_file {
+        let tmp_dest = bin_dest.with_extension("new");
+        std::fs::copy(&env.current_exe, &tmp_dest).with_context(|| {
+            format!(
+                "failed to copy {} to {}",
+                env.current_exe.display(),
+                tmp_dest.display()
+            )
+        })?;
+        std::fs::set_permissions(&tmp_dest, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&tmp_dest, bin_dest)
+            .with_context(|| format!("failed to install {}", bin_dest.display()))?;
+        writeln!(out, "==> Installed {}", bin_dest.display())?;
+    } else {
+        std::fs::set_permissions(bin_dest, std::fs::Permissions::from_mode(0o755))?;
+        writeln!(out, "==> Verified {}", bin_dest.display())?;
+    }
+
+    if env.has_restorecon {
+        let _ = run_cmd_quiet("restorecon", &["-v", "/usr/local/bin/suzu"]);
+    }
+
+    // 4. Write udev rules and reload
+    if let Some(parent) = udev_dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(udev_dest, UDEV_RULES)
+        .with_context(|| format!("failed to write {}", udev_dest.display()))?;
+    std::fs::set_permissions(udev_dest, std::fs::Permissions::from_mode(0o644))?;
+    writeln!(out, "==> Installed {}", udev_dest.display())?;
+
+    if command_exists("udevadm") {
+        let _ = run_cmd_quiet("udevadm", &["control", "--reload-rules"]);
+        let _ = run_cmd_quiet("udevadm", &["trigger", "--subsystem-match=tty"]);
+    }
+
+    // 5. Install and enable background service
+    if !opts.no_service {
+        match env.init {
+            LinuxInit::Systemd => {
+                std::fs::write(systemd_dest, SYSTEMD_UNIT_TEMPLATE)
+                    .with_context(|| format!("failed to write {}", systemd_dest.display()))?;
+                std::fs::set_permissions(systemd_dest, std::fs::Permissions::from_mode(0o644))?;
+                run_cmd_checked("systemctl", &["daemon-reload"])?;
+                run_cmd_checked("systemctl", &["enable", "--now", &unit_name])?;
+                let active = command_stdout("systemctl", &["is-active", &unit_name])
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| "started".to_string());
+                writeln!(out, "==> Service {unit_name}: {active}")?;
+            }
+            LinuxInit::OpenRc => {
+                let script = render_openrc_script(&env.target_user);
+                std::fs::write(openrc_dest, script)
+                    .with_context(|| format!("failed to write {}", openrc_dest.display()))?;
+                std::fs::set_permissions(openrc_dest, std::fs::Permissions::from_mode(0o755))?;
+                run_cmd_checked("rc-update", &["add", "suzu", "default"])?;
+                run_cmd_checked("rc-service", &["suzu", "start"])?;
+                writeln!(out, "==> OpenRC service suzu started")?;
+            }
+            LinuxInit::Runit => {
+                let sv_dir = Path::new("/etc/sv/suzu");
+                let log_dir = sv_dir.join("log");
+                std::fs::create_dir_all(&log_dir)
+                    .with_context(|| format!("failed to create {}", log_dir.display()))?;
+                let run_script = render_runit_run_script(
+                    &env.target_user,
+                    group_exists("dialout"),
+                    group_exists("uucp"),
+                );
+                let run_path = sv_dir.join("run");
+                std::fs::write(&run_path, run_script)
+                    .with_context(|| format!("failed to write {}", run_path.display()))?;
+                std::fs::set_permissions(&run_path, std::fs::Permissions::from_mode(0o755))?;
+
+                let log_run_path = log_dir.join("run");
+                std::fs::write(&log_run_path, render_runit_log_script())
+                    .with_context(|| format!("failed to write {}", log_run_path.display()))?;
+                std::fs::set_permissions(&log_run_path, std::fs::Permissions::from_mode(0o755))?;
+
+                let link_path = Path::new("/var/service/suzu");
+                if link_path.symlink_metadata().is_err() {
+                    std::os::unix::fs::symlink(sv_dir, link_path).with_context(|| {
+                        format!(
+                            "failed to symlink {} -> {}",
+                            link_path.display(),
+                            sv_dir.display()
+                        )
+                    })?;
+                    writeln!(
+                        out,
+                        "==> Enabled runit service /var/service/suzu (runsvdir starts it within 5s)"
+                    )?;
+                } else {
+                    let _ = run_cmd_quiet("sv", &["up", "suzu"]);
+                    writeln!(out, "==> runit service suzu started")?;
+                }
+            }
+            LinuxInit::None => {
+                writeln!(
+                    out,
+                    "==> No systemd, OpenRC, or runit detected; start manually with `suzu serve`"
+                )?;
+            }
+        }
+    }
+
+    writeln!(out)?;
+    writeln!(
+        out,
+        "All set! Next steps:\n  suzu doctor   — verify service & permissions\n  suzu launch   — open the web dashboard (http://127.0.0.1:7899/app/)\n  suzu setup    — flash a newly plugged-in USB display\n  suzu pulse    — open the terminal display"
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn execute_linux_uninstall(env: &LinuxEnv, out: &mut dyn Write) -> Result<()> {
+    let unit_name = format!("suzu@{}.service", env.target_user);
+    match env.init {
+        LinuxInit::Systemd => {
+            let _ = run_cmd_quiet("systemctl", &["disable", "--now", &unit_name]);
+            let _ = std::fs::remove_file("/etc/systemd/system/suzu@.service");
+            let _ = run_cmd_quiet("systemctl", &["daemon-reload"]);
+        }
+        LinuxInit::OpenRc => {
+            let _ = run_cmd_quiet("rc-service", &["suzu", "stop"]);
+            let _ = run_cmd_quiet("rc-update", &["del", "suzu", "default"]);
+            let _ = std::fs::remove_file("/etc/init.d/suzu");
+        }
+        LinuxInit::Runit => {
+            let _ = run_cmd_quiet("sv", &["down", "suzu"]);
+            let _ = std::fs::remove_file("/var/service/suzu");
+            let _ = std::fs::remove_dir_all("/etc/sv/suzu");
+        }
+        LinuxInit::None => {}
+    }
+    let _ = std::fs::remove_file("/etc/udev/rules.d/60-suzu.rules");
+    if command_exists("udevadm") {
+        let _ = run_cmd_quiet("udevadm", &["control", "--reload-rules"]);
+    }
+    if Path::new("/usr/local/bin/suzu").exists() {
+        let _ = std::fs::remove_file("/usr/local/bin/suzu");
+    }
+    writeln!(out, "==> Suzu uninstalled cleanly.")?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn group_exists(name: &str) -> bool {
+    std::process::Command::new("getent")
+        .args(["group", name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udev_rules_have_modemmanager_ignore_and_no_world_write() {
+        assert!(UDEV_RULES.contains("ENV{ID_MM_DEVICE_IGNORE}=\"1\""));
+        assert!(UDEV_RULES.contains("GROUP=\"suzu-hw\""));
+        assert!(UDEV_RULES.contains("MODE=\"0660\""));
+        assert!(!UDEV_RULES.contains("0666"));
+    }
+
+    #[test]
+    fn systemd_unit_uses_writable_state_directory_for_config() {
+        assert!(SYSTEMD_UNIT_TEMPLATE.contains("StateDirectory=suzu/%i"));
+        assert!(
+            SYSTEMD_UNIT_TEMPLATE.contains(
+                "ExecStart=/usr/local/bin/suzu serve --config /var/lib/suzu/%i/suzu.toml"
+            )
+        );
+        assert!(SYSTEMD_UNIT_TEMPLATE.contains("ProtectSystem=full"));
+        let openrc = render_openrc_script("test");
+        assert!(openrc.contains("/var/lib/suzu/suzu.toml"));
+        assert!(openrc.contains("SUZU_USER:-test"));
+        assert!(openrc.contains("use udev-postmount udev-settle"));
+    }
+
+    #[test]
+    fn parses_os_release_pretty_name_and_fallback() {
+        let bluefin = "NAME=\"Bluefin\"\nPRETTY_NAME=\"Bluefin 45 (FROM Fedora Silverblue)\"\n";
+        assert_eq!(
+            parse_os_release_name(bluefin).as_deref(),
+            Some("Bluefin 45 (FROM Fedora Silverblue)")
+        );
+        let minimal = "NAME=Alpine Linux\n";
+        assert_eq!(
+            parse_os_release_name(minimal).as_deref(),
+            Some("Alpine Linux")
+        );
+        assert_eq!(parse_os_release_name("# empty\n"), None);
+    }
+
+    #[test]
+    fn packaged_linux_files_match_the_installer() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux");
+        // Standalone crates.io sources have no repository packaging directory.
+        if !dir.exists() {
+            return;
+        }
+        for (file, expected) in [
+            ("60-suzu.rules", UDEV_RULES.to_owned()),
+            ("suzu@.service", SYSTEMD_UNIT_TEMPLATE.to_owned()),
+            ("openrc-suzu", render_openrc_script("suzu")),
+        ] {
+            let shipped = std::fs::read_to_string(dir.join(file)).unwrap();
+            assert_eq!(
+                shipped.replace("\r\n", "\n").trim(),
+                expected.trim(),
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_plan_explains_selinux_and_ostree_cleanly() {
+        let env = LinuxEnv {
+            distro_name: "Bluefin 45".into(),
+            is_ostree: true,
+            selinux_enforcing: true,
+            has_restorecon: true,
+            init: LinuxInit::Systemd,
+            is_root: false,
+            target_user: "leo".into(),
+            current_exe: PathBuf::from("/home/linuxbrew/.linuxbrew/bin/suzu"),
+        };
+        let opts = InstallOptions {
+            yes: false,
+            dry_run: true,
+            uninstall: false,
+            user: None,
+            no_service: false,
+            service: false,
+            auto_start: false,
+        };
+        let plan = format_linux_plan(&env, &opts);
+        assert!(plan.contains("Bluefin 45 (immutable/OSTree, SELinux Enforcing)"));
+        assert!(plan.contains("restorecon"));
+        assert!(plan.contains("suzu@leo.service"));
+        assert!(plan.contains("/var/lib/suzu/leo/suzu.toml"));
+        assert!(plan.contains("ModemManager"));
+    }
+
+    #[test]
+    fn renders_void_runit_scripts() {
+        let run = render_runit_run_script("test", true, false);
+        assert!(run.contains("exec chpst -u test:suzu-hw:dialout /usr/local/bin/suzu serve"));
+        assert!(run.contains("/var/lib/suzu/suzu.toml"));
+        let log = render_runit_log_script();
+        assert!(log.contains("exec svlogd -tt /var/log/suzu"));
+    }
+}
