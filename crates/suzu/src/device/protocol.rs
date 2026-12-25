@@ -54,7 +54,7 @@ pub fn parse_device_cfg(line: &str) -> Option<DeviceConfigReport> {
             }),
             _ => None,
         },
-        "face" => (val.len() <= 32 && is_valid_token(val)).then(|| DeviceConfigReport {
+        "face" => valid_face(val).then(|| DeviceConfigReport {
             key: "cfg.face".into(),
             value: val.into(),
         }),
@@ -88,7 +88,15 @@ pub enum DeviceFrame {
 }
 
 pub fn parse_hi(line: &str) -> Option<HiMessage> {
-    let trimmed = line.trim();
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    // A USB reset can splice boot output into an otherwise plausible hello.
+    // Reject the whole line and wait for the next idle announcement.
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t'))
+    {
+        return None;
+    }
     let mut parts = trimmed.split_ascii_whitespace();
     if parts.next()? != "hi" {
         return None;
@@ -96,7 +104,13 @@ pub fn parse_hi(line: &str) -> Option<HiMessage> {
     let chip_id = parts.next()?.to_string();
     let board = parts.next()?.to_string();
     let fw_version = parts.next()?.to_string();
-    if !is_valid_token(&chip_id) || !is_valid_token(&board) || fw_version.len() > 32 {
+    if !is_valid_token(&chip_id)
+        || !is_valid_token(&board)
+        || fw_version.len() > 32
+        || !fw_version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
+    {
         return None;
     }
     let mut hz = None;
@@ -227,6 +241,10 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+pub fn valid_face(val: &str) -> bool {
+    val.len() <= 32 && is_valid_token(val)
+}
+
 fn is_valid_token(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -237,6 +255,21 @@ fn is_valid_token(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_boot_noise_inside_hello_and_accepts_dev_versions() {
+        for version in [
+            "0rl\0l\u{fffd}|",
+            "0.1.7\u{fffd}",
+            "0.1.7 hz=5\0",
+            "0.1.7\u{1b}",
+        ] {
+            assert!(parse_hi(&format!("hi chip board {version}")).is_none());
+        }
+        for version in ["dev", "v1.2.3-rc.1+build", "0.1.7"] {
+            assert!(parse_hi(&format!("hi chip board {version}")).is_some());
+        }
+    }
 
     #[test]
     fn parses_terse_and_override_hi_lines() {

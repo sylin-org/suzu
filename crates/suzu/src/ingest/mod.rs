@@ -44,6 +44,7 @@ pub fn execute_line(store: &SnapshotStore, line: &str) -> Result<(), String> {
             Ok(())
         }
         "progress" => execute_progress(store, rest),
+        "renew" => store.renew_activity(rest).map_err(str::to_string),
         "badge" => execute_badge(store, rest),
         "quiet" => match rest.trim() {
             "on" | "1" | "true" => {
@@ -166,6 +167,19 @@ mod tests {
             Duration::from_secs(6),
             &BTreeMap::new(),
         )
+    }
+
+    #[test]
+    fn wrapper_renewal_respects_hook_changes_and_completion() {
+        let s = store();
+        execute_line(&s, "progress build Compiling").unwrap();
+        execute_line(&s, "progress build wait Approve?").unwrap();
+        execute_line(&s, "renew build").unwrap();
+        assert_eq!(s.current().metrics["progress.state"], "waiting");
+        execute_line(&s, "progress build done Finished").unwrap();
+        assert!(execute_line(&s, "renew build").is_err());
+        assert!(s.current().activity.is_none());
+        assert!(s.current().overlay.is_some());
     }
 
     #[test]

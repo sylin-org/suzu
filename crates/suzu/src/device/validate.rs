@@ -12,6 +12,7 @@ use crate::device::manifest::{BoardManifest, BoardSpec};
 #[derive(Debug, Clone)]
 pub struct BoardValidationReport {
     pub board_dir: PathBuf,
+    pub spec: Option<BoardSpec>,
     pub board_id: Option<String>,
     pub firmware_version: Option<String>,
     pub checks: Vec<String>,
@@ -38,6 +39,7 @@ pub fn validate_path(
     let Ok(entries) = std::fs::read_dir(target) else {
         return vec![BoardValidationReport {
             board_dir: target.to_path_buf(),
+            spec: None,
             board_id: None,
             firmware_version: None,
             checks: Vec::new(),
@@ -58,6 +60,7 @@ pub fn validate_path(
     if subdirs.is_empty() {
         return vec![BoardValidationReport {
             board_dir: target.to_path_buf(),
+            spec: None,
             board_id: None,
             firmware_version: None,
             checks: Vec::new(),
@@ -81,6 +84,7 @@ pub fn validate_board_dir(
 ) -> BoardValidationReport {
     let mut report = BoardValidationReport {
         board_dir: board_dir.to_path_buf(),
+        spec: None,
         board_id: None,
         firmware_version: None,
         checks: Vec::new(),
@@ -108,6 +112,7 @@ pub fn validate_board_dir(
         }
     };
 
+    report.spec = Some(spec.clone());
     report.board_id = Some(spec.id.clone());
     report.firmware_version = Some(spec.firmware_version.clone());
 

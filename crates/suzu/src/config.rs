@@ -44,6 +44,13 @@ impl Default for AlertsConfig {
     }
 }
 
+/// Preserve whether a mount was requested even if it equals the OS default.
+#[derive(Debug, Clone)]
+pub struct DiskTarget {
+    pub mount: String,
+    pub explicit: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -165,34 +172,26 @@ impl Config {
         Duration::from_millis(self.sample_ms.clamp(250, 60_000))
     }
 
-    /// Resolved filesystem mount point monitored for `sys.disk`.
-    pub fn resolved_disk_mount(&self) -> String {
-        if let Some(m) = self.disk_mount.as_deref() {
-            let trimmed = m.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
+    pub fn disk_target(&self) -> DiskTarget {
+        let explicit = self
+            .disk_mount
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        DiskTarget {
+            mount: explicit
+                .map(str::to_owned)
+                .unwrap_or_else(default_root_mount),
+            explicit: explicit.is_some(),
         }
-        default_root_mount()
+    }
+
+    pub fn resolved_disk_mount(&self) -> String {
+        self.disk_target().mount
     }
 
     pub fn ttl_for_key(&self, key: &str) -> Option<Duration> {
-        let bare = key
-            .strip_prefix('@')
-            .and_then(|rest| rest.split_once('/').map(|(_, k)| k))
-            .unwrap_or(key);
-        if bare == "host.name" || bare.starts_with("cfg.") {
-            return None;
-        }
-        let best = self
-            .ttl_secs
-            .iter()
-            .filter(|(prefix, _)| *prefix != "*" && bare.starts_with(prefix.as_str()))
-            .max_by_key(|(prefix, _)| prefix.len())
-            .map(|(_, secs)| *secs)
-            .or_else(|| self.ttl_secs.get("*").copied())
-            .unwrap_or(3600);
-        Some(Duration::from_secs(best.clamp(1, 86_400)))
+        crate::snapshot::ttl_for(&self.ttl_secs, key)
     }
 
     /// Atomic write-then-rename so a crash never corrupts suzu.toml.

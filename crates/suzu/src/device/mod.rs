@@ -99,6 +99,7 @@ struct SerialWorkerEntry {
 
 struct Inner {
     devices: BTreeMap<String, RegisteredDevice>,
+    virtual_devices: BTreeMap<String, DeviceSummary>,
     ports: BTreeMap<String, PortSummary>,
     leased_ports: BTreeSet<String>,
     updating_ports: BTreeSet<String>,
@@ -174,6 +175,7 @@ impl DeviceManager {
             manifest: Arc::new(manifest),
             inner: Arc::new(Mutex::new(Inner {
                 devices: BTreeMap::new(),
+                virtual_devices: BTreeMap::new(),
                 ports: BTreeMap::new(),
                 leased_ports: BTreeSet::new(),
                 updating_ports: BTreeSet::new(),
@@ -218,23 +220,20 @@ impl DeviceManager {
 
     /// Register an active device handler and return the receiver where `composer`
     /// will deliver rate-quantized `DeviceFrame`s.
-    pub fn attach(
+    pub fn attach_serial(
         &self,
         id: String,
         board: String,
         fw_version: String,
-        kind: DeviceKind,
         endpoint: String,
         capabilities: Capabilities,
     ) -> mpsc::Receiver<DeviceFrame> {
+        let kind = DeviceKind::Serial;
         let (tx, rx) = mpsc::channel(32);
         let update_available = self
             .manifest
             .by_id(&board)
-            .filter(|spec| {
-                kind == DeviceKind::Serial
-                    && manifest::semver_is_older(&fw_version, &spec.firmware_version)
-            })
+            .filter(|spec| manifest::semver_is_older(&fw_version, &spec.firmware_version))
             .map(|spec| spec.firmware_version.clone());
 
         let summary = DeviceSummary {
@@ -254,9 +253,7 @@ impl DeviceManager {
 
         {
             let mut guard = self.inner.lock().expect("device lock poisoned");
-            if kind == DeviceKind::Serial
-                && let Some(port) = guard.ports.get_mut(&summary.endpoint)
-            {
+            if let Some(port) = guard.ports.get_mut(&summary.endpoint) {
                 port.status = PortStatus::Live;
                 port.detail = Some(format!("{} ({})", summary.id, summary.board));
             }
@@ -309,7 +306,12 @@ impl DeviceManager {
     pub fn inventory(&self) -> DeviceInventory {
         let guard = self.inner.lock().expect("device lock poisoned");
         DeviceInventory {
-            devices: guard.devices.values().map(|d| d.summary.clone()).collect(),
+            devices: guard
+                .devices
+                .values()
+                .map(|d| d.summary.clone())
+                .chain(guard.virtual_devices.values().cloned())
+                .collect(),
             ports: guard.ports.values().cloned().collect(),
         }
     }
@@ -325,11 +327,24 @@ impl DeviceManager {
             .map_err(|_| "device disconnected")
     }
 
-    pub async fn broadcast_bye(&self) {
-        let handles = self.active_handles();
-        for handle in handles {
-            let _ = handle.tx.send(DeviceFrame::Bye).await;
-        }
+    /// SSE clients consume snapshots directly and never have a serial queue.
+    pub fn attach_virtual(&self, summary: DeviceSummary) {
+        debug_assert_ne!(summary.kind, DeviceKind::Serial);
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .virtual_devices
+            .insert(summary.id.clone(), summary);
+        let _ = self.inventory_tx.send(());
+    }
+
+    pub fn detach_virtual(&self, id: &str) {
+        self.inner
+            .lock()
+            .expect("device lock poisoned")
+            .virtual_devices
+            .remove(id);
+        let _ = self.inventory_tx.send(());
     }
 
     /// Borrow exclusive access to a serial port (e.g. for flashing).
@@ -838,11 +853,10 @@ mod tests {
             .firmware_version
             .clone();
         let mgr = DeviceManager::new(manifest);
-        let mut rx = mgr.attach(
+        let mut rx = mgr.attach_serial(
             "esp8266-a1".into(),
             "esp8266-oled".into(),
             "0.0.9".into(),
-            DeviceKind::Serial,
             "COM12".into(),
             Capabilities::default(),
         );
@@ -890,22 +904,24 @@ mod tests {
     #[test]
     fn resolves_port_for_live_chip_or_port_name() {
         let mgr = DeviceManager::new(BoardManifest::embedded());
-        let _rx_serial = mgr.attach(
+        let _rx_serial = mgr.attach_serial(
             "esp8266-a1b2c3".into(),
             "esp8266-oled".into(),
             "0.1.0".into(),
-            DeviceKind::Serial,
             "COM12".into(),
             Capabilities::default(),
         );
-        let _rx_pulse = mgr.attach(
-            "pulse-local".into(),
-            "pulse".into(),
-            "0.1.0".into(),
-            DeviceKind::Pulse,
-            "pulse".into(),
-            Capabilities::default(),
-        );
+        mgr.attach_virtual(DeviceSummary {
+            id: "pulse-local".into(),
+            board: "pulse".into(),
+            fw_version: "0.1.0".into(),
+            kind: DeviceKind::Pulse,
+            endpoint: "pulse".into(),
+            capabilities: Capabilities::default(),
+            update_available: None,
+        });
+        assert_eq!(mgr.active_handles().len(), 1);
+        assert_eq!(mgr.inventory().devices.len(), 2);
 
         assert_eq!(
             mgr.resolve_port_for_target("esp8266-a1b2c3").as_deref(),
@@ -932,33 +948,30 @@ mod tests {
         let mgr = DeviceManager::new(manifest);
 
         // Newer dev firmware must never report update_available.
-        let _rx_dev = mgr.attach(
+        let _rx_dev = mgr.attach_serial(
             "esp8266-dev".into(),
             "esp8266-oled".into(),
             "9.0.0-dev".into(),
-            DeviceKind::Serial,
             "COM10".into(),
             Capabilities::default(),
         );
         assert_eq!(mgr.update_available_for("esp8266-dev"), None);
 
         // Same version must not report update_available.
-        let _rx_cur = mgr.attach(
+        let _rx_cur = mgr.attach_serial(
             "esp8266-cur".into(),
             "esp8266-oled".into(),
             cur_ver.clone(),
-            DeviceKind::Serial,
             "COM11".into(),
             Capabilities::default(),
         );
         assert_eq!(mgr.update_available_for("esp8266-cur"), None);
 
         // Older firmware reports update_available and can be claimed at most once.
-        let _rx_old = mgr.attach(
+        let _rx_old = mgr.attach_serial(
             "esp8266-old".into(),
             "esp8266-oled".into(),
             "0.0.9".into(),
-            DeviceKind::Serial,
             "COM12".into(),
             Capabilities::default(),
         );

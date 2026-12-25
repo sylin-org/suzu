@@ -168,6 +168,12 @@
   }
 
   // -------------------------- top ribbon ----------------------------
+  function noDisplaysMessage() {
+    return state.info?.serial_enabled === false
+      ? "Serial disabled · browser and Pulse available"
+      : "No USB displays detected";
+  }
+
   function serialDevices() {
     return (state.inventory.devices || []).filter((d) => d.kind === "serial");
   }
@@ -266,7 +272,7 @@
       chips.push(`<button class="chip" type="button" data-jump-display="port:${esc(p.port)}"><span class="dot warn"></span>${esc(p.port)} <small>${esc(p.status)}</small></button>`);
     }
     if (!chips.length) {
-      chips.push(`<span class="chip"><span class="dot"></span>No USB displays plugged in — virtual &amp; pulse active</span>`);
+      chips.push(`<span class="chip"><span class="dot"></span>${noDisplaysMessage()}</span>`);
     }
     $("glance-shelves").innerHTML = chips.join("");
     $("glance-shelves").querySelectorAll("[data-jump-display]").forEach((btn) => {
@@ -775,7 +781,7 @@
       </div>`);
     }
     if (!fLive.length && !fPorts.length) {
-      parts.push(`<div class="empty">No USB displays detected right now.</div>`);
+      parts.push(`<div class="empty">${noDisplaysMessage()}</div>`);
     }
     if (fBoards.length) {
       const open = state.boardsExpanded || Boolean(q);
@@ -1135,6 +1141,7 @@
     const busy = ports.filter((p) => p.status === "busy").length;
     const candidates = ports.filter((p) => p.status === "candidate").length;
     const hasMetrics = Boolean(state.snapshot && Object.keys(state.snapshot.metrics || {}).some((k) => k.startsWith("sys.")));
+    const diskMissing = hasMetrics && state.snapshot.metrics["sys.disk"] === undefined;
     const hasGpu = Boolean(state.snapshot?.metrics?.["sys.gpu"] !== undefined);
 
     $("status-summary").textContent = state.connected
@@ -1160,15 +1167,17 @@
             ? `${hw.length} live display(s)${candidates ? `, ${candidates} candidate port(s) ready for setup` : ""}.`
             : candidates
               ? `${candidates} candidate USB port(s) detected. Open Displays to flash.`
-              : "No USB hardware plugged in; virtual and pulse displays active.",
+              : noDisplaysMessage(),
       },
       {
-        sev: hasMetrics ? "passing" : "warning",
-        word: hasMetrics ? "Passing" : "Waiting",
+        sev: hasMetrics && !diskMissing ? "passing" : "warning",
+        word: diskMissing ? "Disk unavailable" : hasMetrics ? "Passing" : "Waiting",
         title: "Telemetry",
-        body: hasMetrics
-          ? `Sampling every ${info?.sample_ms || 1000} ms (CPU, RAM, disk${hasGpu ? ", GPU" : ""}).`
-          : "Waiting for first host sample.",
+        body: diskMissing
+          ? `No disk reading for ${info?.disk_mount || "the selected mount"}. Sampling continues.`
+          : hasMetrics
+            ? `Sampling every ${info?.sample_ms || 1000} ms (CPU, RAM, disk${hasGpu ? ", GPU" : ""}).`
+            : "Waiting for first host sample.",
       },
       {
         sev: "passing",
@@ -1189,7 +1198,7 @@
     `).join("");
 
     const since = info?.started_at_unix_ms ? new Date(info.started_at_unix_ms).toLocaleString() : "startup";
-    $("status-colophon").textContent = `Suzu ${info?.version || "0.3.0"} — running since ${since} — loopback only, everything on this page stays on this device.`;
+    $("status-colophon").textContent = `Suzu ${info?.version || "—"} — running since ${since} — loopback only, everything on this page stays on this device.`;
   }
 
   $("refresh-status").addEventListener("click", async () => {
@@ -1222,12 +1231,16 @@
         </div>
         <div class="settings-row">
           <span class="settings-label">Threshold nudges</span>
-          <span class="settings-state"><b>${alerts.enabled ? "Enabled (zero-config)" : "Disabled"}</b><small>${esc(thresh)} · hold ${esc(alerts.hold_secs)}s · cooldown ${esc(alerts.cooldown_secs)}s</small></span>
+          <span class="settings-state"><b>${alerts.enabled ? "Enabled (zero-config)" : "Disabled"}</b><small>${esc(thresh)} · hysteresis ${esc(alerts.hysteresis)} points</small></span>
           <span></span>
         </div>
         <div class="settings-row">
           <span class="settings-label">Auto-update firmware</span>
-          <span class="settings-state"><b>${info.auto_update ? "Enabled" : "Disabled"}</b><small>Confirmed Suzu displays update hands-free on newer builds</small></span>
+          <span class="settings-state"><b>${info.auto_update ? "Enabled" : "Disabled"}</b><small>${info.serial_enabled === false
+            ? "Serial discovery and firmware writes disabled for this session"
+            : !info.auto_update && info.configured_auto_update
+              ? "Disabled for this session by --no-auto-update"
+              : info.auto_update ? "Confirmed displays update automatically" : "Manual updates only"}</small></span>
           <span></span>
         </div>
         <div class="settings-row">
@@ -1271,7 +1284,7 @@
   // ----------------------------- about ------------------------------
   function renderAbout() {
     const info = state.info;
-    const ver = info?.version || "0.3.0";
+    const ver = info?.version || "—";
     $("about-disc-ver").textContent = ver.split(".").slice(0, 2).join(".");
     const hw = serialDevices().length;
     const facts = [
@@ -1415,8 +1428,8 @@
   }
 
   function connect() {
-    fetchInfo().then(renderActiveView);
     const es = new EventSource("/api/v1/events?client=web");
+    es.onopen = () => fetchInfo().then(renderActiveView);
 
     es.addEventListener("state", (ev) => {
       state.connected = true;

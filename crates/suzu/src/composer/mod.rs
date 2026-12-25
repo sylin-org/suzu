@@ -3,6 +3,8 @@
 //!
 //! Depends ONLY on `snapshot` and `device`. Zero serial/HTTP/OS I/O.
 
+pub mod simulate;
+
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -16,7 +18,7 @@ use crate::snapshot::{Snapshot, SnapshotStore};
 pub const SNAPSHOT_REPAIR_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Run the composer supervisor: attaches a rate-quantized projection task for
-/// every current and future active device, and sends `bye` on graceful shutdown.
+/// every current and future active device.
 pub async fn run(
     store: SnapshotStore,
     devices: DeviceManager,
@@ -44,8 +46,6 @@ pub async fn run(
             }
         }
     }
-
-    devices.broadcast_bye().await;
 }
 
 fn spawn_device_composer(
@@ -142,6 +142,13 @@ pub async fn drive_device(
     repair_interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    tokio::select! {
+        _ = shutdown.wait_for(|stop| *stop) => {}
+        _ = compose(handle,store,repair_interval) => {}
+    }
+}
+
+async fn compose(handle: ActiveDevice, store: SnapshotStore, repair_interval: Duration) {
     let mut snap_rx = store.subscribe();
     let min_interval =
         Duration::from_millis((1000 / u64::from(handle.capabilities.hz.max(1))).max(16));
@@ -236,14 +243,28 @@ pub async fn drive_device(
                 }
             }
             _ = handle.tx.closed() => return,
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    let _ = handle.tx.send(DeviceFrame::Bye).await;
-                    return;
-                }
-            }
+
         }
     }
+}
+
+/// Delete obsolete entries before inserting replacements, even at capacity.
+fn delta_frames<'a>(
+    previous: &'a BTreeMap<String, String>,
+    next: &'a BTreeMap<String, String>,
+) -> impl Iterator<Item = DeviceFrame> + 'a {
+    let deletes = previous
+        .keys()
+        .filter(|key| !next.contains_key(*key))
+        .map(|key| DeviceFrame::Del { key: key.clone() });
+    let puts = next
+        .iter()
+        .filter(|(key, value)| previous.get(*key) != Some(*value))
+        .map(|(key, value)| DeviceFrame::Put {
+            key: key.clone(),
+            value: value.clone(),
+        });
+    deletes.chain(puts)
 }
 
 async fn flush_diff(
@@ -253,29 +274,8 @@ async fn flush_diff(
 ) -> bool {
     let projected = project_snapshot(snap, &handle.id, &handle.capabilities);
 
-    for key in last_sent.keys() {
-        if !projected.contains_key(key)
-            && handle
-                .tx
-                .send(DeviceFrame::Del { key: key.clone() })
-                .await
-                .is_err()
-        {
-            return false;
-        }
-    }
-
-    for (key, value) in &projected {
-        if last_sent.get(key) != Some(value)
-            && handle
-                .tx
-                .send(DeviceFrame::Put {
-                    key: key.clone(),
-                    value: value.clone(),
-                })
-                .await
-                .is_err()
-        {
+    for frame in delta_frames(last_sent, &projected) {
+        if handle.tx.send(frame).await.is_err() {
             return false;
         }
     }
@@ -290,6 +290,50 @@ mod tests {
     use crate::device::manifest::Capabilities;
     use crate::snapshot::EventLevel;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn matrix_keeps_wait_on_renewal_and_drops_unavailable_disk() {
+        let store = SnapshotStore::new(
+            "test".into(),
+            BTreeMap::new(),
+            Duration::from_secs(6),
+            &BTreeMap::new(),
+        );
+        store.set("sys.disk", "95").unwrap();
+        store
+            .set_activity(
+                "job",
+                crate::snapshot::ActivityState::Waiting,
+                "Approve?",
+                None,
+            )
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let handle = ActiveDevice {
+            id: "matrix-test".into(),
+            capabilities: Capabilities {
+                want: vec!["sys.".into(), "progress.".into()],
+                hz: 10,
+                max_line: 128,
+                ..Capabilities::default()
+            },
+            tx,
+        };
+        let mut sent = project_snapshot(&store.current(), &handle.id, &handle.capabilities);
+        assert_eq!(sent["progress.state"], "waiting");
+        store.renew_activity("job").unwrap();
+        store.del("sys.disk").unwrap();
+        assert!(flush_diff(&handle, &store.current(), &mut sent).await);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            DeviceFrame::Del {
+                key: "sys.disk".into()
+            }
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sent["progress.label"], "Approve?");
+        assert_eq!(sent["progress.state"], "waiting");
+    }
 
     #[tokio::test]
     async fn quantizes_metrics_filters_want_and_wakes_immediately_for_overlays() {
@@ -360,13 +404,14 @@ mod tests {
             }
         );
 
-        // 4. Graceful shutdown sends Bye.
+        // The serial transport owns the final bye, even when the queue is full.
         let _ = shut_tx.send(true);
-        let bye = tokio::time::timeout(Duration::from_millis(200), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(bye, DeviceFrame::Bye);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
         task.await.unwrap();
     }
 

@@ -26,8 +26,17 @@ use crate::snapshot::SnapshotStore;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Effective policy after applying the command line to the saved preferences.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialMode {
+    Disabled,
+    Manual,
+    Automatic,
+}
+
 #[derive(Clone)]
 pub struct ApiState {
+    pub serial_mode: SerialMode,
     pub store: SnapshotStore,
     pub devices: DeviceManager,
     pub config: Arc<Mutex<(Config, Option<PathBuf>)>>,
@@ -81,7 +90,9 @@ struct ServiceInfo {
     sample_ms: u64,
     overlay_secs: u64,
     disk_mount: String,
+    serial_enabled: bool,
     auto_update: bool,
+    configured_auto_update: bool,
     config_path: Option<String>,
     config_exists: bool,
     alerts: AlertsConfig,
@@ -89,7 +100,13 @@ struct ServiceInfo {
     overlay_dirs: Vec<String>,
 }
 
-async fn handle_info(State(state): State<ApiState>) -> impl IntoResponse {
+async fn handle_info(State(state): State<ApiState>) -> Response {
+    tokio::task::spawn_blocking(move || service_info(state).into_response())
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn service_info(state: ApiState) -> impl IntoResponse {
     let snap = state.store.current();
     let (
         listen,
@@ -106,7 +123,7 @@ async fn handle_info(State(state): State<ApiState>) -> impl IntoResponse {
         (
             cfg.listen.clone(),
             cfg.sample_interval().as_millis() as u64,
-            cfg.overlay_secs,
+            cfg.overlay_duration().as_secs(),
             cfg.resolved_disk_mount(),
             cfg.auto_update,
             cfg.alerts.clone(),
@@ -164,7 +181,9 @@ async fn handle_info(State(state): State<ApiState>) -> impl IntoResponse {
         sample_ms,
         overlay_secs,
         disk_mount,
-        auto_update,
+        serial_enabled: state.serial_mode != SerialMode::Disabled,
+        auto_update: state.serial_mode == SerialMode::Automatic,
+        configured_auto_update: auto_update,
         config_path,
         config_exists,
         alerts,
@@ -269,8 +288,7 @@ async fn handle_state(State(state): State<ApiState>) -> impl IntoResponse {
 
 async fn handle_log(State(state): State<ApiState>) -> impl IntoResponse {
     let snap = state.store.current();
-    let entries: Vec<_> = snap.recent_events.iter().cloned().collect();
-    Json(entries)
+    Json(&*snap.recent_events).into_response()
 }
 
 async fn handle_devices(State(state): State<ApiState>) -> impl IntoResponse {
@@ -292,6 +310,7 @@ async fn handle_identify(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeviceConfigUpdate {
     /// UI brightness percentage (`0..=100`), converted to the `0..=255` firmware scale.
     brightness: Option<u8>,
@@ -359,19 +378,32 @@ async fn handle_device_config(
         updates.push((format!("@{id}/cfg.quiet"), if q { "1" } else { "0" }.into()));
     }
     if let Some(face) = patch.face {
+        if !crate::device::protocol::valid_face(&face) {
+            return (StatusCode::BAD_REQUEST, "err invalid face token\n").into_response();
+        }
         updates.push((format!("@{id}/cfg.face"), face));
     }
 
-    for (k, v) in &updates {
-        if let Err(err) = state.store.set(k, v) {
-            return (StatusCode::BAD_REQUEST, format!("err {err}\n")).into_response();
-        }
+    if updates.is_empty() {
+        return (StatusCode::BAD_REQUEST, "err empty configuration patch\n").into_response();
     }
+    tokio::task::spawn_blocking(move || apply_config(state, updates))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
 
+fn apply_config(state: ApiState, updates: Vec<(String, String)>) -> Response {
     // Persist user intent to suzu.toml if a config path is configured, reporting
     // write failures explicitly so callers know when a change is RAM-only.
     let (saved, config_path, save_err) = match state.config.lock() {
         Ok(mut guard) => {
+            let patch = updates
+                .iter()
+                .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+                .collect::<Vec<_>>();
+            if let Err(err) = state.store.apply_at(&patch, Instant::now()) {
+                return (StatusCode::BAD_REQUEST, format!("err {err}\n")).into_response();
+            }
             for (k, v) in updates {
                 guard.0.keys.insert(k, v);
             }
@@ -392,11 +424,7 @@ async fn handle_device_config(
                 (false, None, None)
             }
         }
-        Err(_) => (
-            false,
-            None,
-            Some("applied in RAM only; config state lock poisoned".into()),
-        ),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
     let status = if save_err.is_some() {
@@ -430,6 +458,13 @@ async fn handle_flash(
 ) -> Response {
     if let Err(resp) = check_origin(&headers) {
         return resp;
+    }
+    if state.serial_mode == SerialMode::Disabled {
+        return (
+            StatusCode::FORBIDDEN,
+            "err firmware writes disabled by --no-serial\n",
+        )
+            .into_response();
     }
     let board = if body.trim().is_empty() {
         None
@@ -482,7 +517,7 @@ struct DetachOnDrop {
 
 impl Drop for DetachOnDrop {
     fn drop(&mut self) {
-        self.devices.detach(&self.id);
+        self.devices.detach_virtual(&self.id);
     }
 }
 
@@ -504,16 +539,17 @@ async fn handle_events(
     tokio::spawn(async move {
         // Register virtual display consumer in `device` so `suzu list` reflects it;
         // detaches automatically when the SSE stream closes.
-        let _device_rx = state.devices.attach(
-            client_id.clone(),
-            match client_kind {
+        state.devices.attach_virtual(crate::device::DeviceSummary {
+            id: client_id.clone(),
+            board: match client_kind {
                 DeviceKind::Pulse => "console-pulse".into(),
                 _ => "web-app".into(),
             },
-            env!("CARGO_PKG_VERSION").into(),
-            client_kind,
-            "loopback-sse".into(),
-            Capabilities {
+            fw_version: env!("CARGO_PKG_VERSION").into(),
+            kind: client_kind,
+            endpoint: "loopback-sse".into(),
+            update_available: None,
+            capabilities: Capabilities {
                 want: vec!["".into()],
                 hz: 10,
                 max_line: 512,
@@ -522,7 +558,7 @@ async fn handle_events(
                 max_val: 256,
                 faces: vec!["default".into()],
             },
-        );
+        });
         let _guard = DetachOnDrop {
             devices: state.devices.clone(),
             id: client_id,
@@ -532,43 +568,48 @@ async fn handle_events(
         let mut inv_rx = state.devices.subscribe_inventory();
         let mut shutdown = state.shutdown.clone();
 
-        // Send initial state, log, and device inventory.
-        let initial = snap_rx.borrow_and_update().clone();
-        if !send_snapshot_events(&tx, &initial).await {
-            return;
-        }
-        if !send_json_event(&tx, "devices", &state.devices.inventory()).await {
-            return;
-        }
+        let stream = async {
+            // Send initial state, log, and device inventory.
+            let mut last_log = None;
+            let initial = snap_rx.borrow_and_update().clone();
+            if !send_snapshot_events(&tx, &initial, &mut last_log).await {
+                return;
+            }
+            if !send_json_event(&tx, "devices", &state.devices.inventory()).await {
+                return;
+            }
 
-        loop {
-            tokio::select! {
-                changed = snap_rx.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    let snap = snap_rx.borrow_and_update().clone();
-                    if !send_snapshot_events(&tx, &snap).await {
-                        return;
-                    }
-                }
-                inv = inv_rx.recv() => {
-                    match inv {
-                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if !send_json_event(&tx, "devices", &state.devices.inventory()).await {
-                                return;
-                            }
+            loop {
+                tokio::select! {
+                    changed = snap_rx.changed() => {
+                        if changed.is_err() {
+                            return;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        let snap = snap_rx.borrow_and_update().clone();
+                        if !send_snapshot_events(&tx, &snap, &mut last_log).await {
+                            return;
+                        }
                     }
-                }
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        let _ = tx.send(Ok(Event::default().event("bye").data("{}"))).await;
-                        return;
+                    inv = inv_rx.recv() => {
+                        match inv {
+                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if !send_json_event(&tx, "devices", &state.devices.inventory()).await {
+                                    return;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        }
                     }
                 }
             }
+        };
+        // A full queue must never delay shutdown or keep a closed client registered.
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => {
+                let _ = tx.try_send(Ok(Event::default().event("bye").data("{}")));
+            }
+            _ = tx.closed() => {}
+            _ = stream => {}
         }
     });
 
@@ -582,13 +623,18 @@ async fn handle_events(
 async fn send_snapshot_events(
     tx: &mpsc::Sender<Result<Event, Infallible>>,
     snap: &crate::snapshot::Snapshot,
+    last_log: &mut Option<u64>,
 ) -> bool {
     let view = snap.view_at(Instant::now());
     if !send_json_event(tx, "state", &view).await {
         return false;
     }
-    let log: Vec<_> = snap.recent_events.iter().cloned().collect();
-    send_json_event(tx, "log", &log).await
+    let revision = snap.recent_events.back().map_or(0, |entry| entry.seq);
+    if *last_log == Some(revision) {
+        return true;
+    }
+    *last_log = Some(revision);
+    send_json_event(tx, "log", &*snap.recent_events).await
 }
 
 async fn send_json_event<T: serde::Serialize>(
@@ -614,6 +660,10 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_app() -> Router {
+        app_with_mode(SerialMode::Automatic)
+    }
+
+    fn app_with_mode(serial_mode: SerialMode) -> Router {
         let store = SnapshotStore::new(
             "nas-01".into(),
             BTreeMap::new(),
@@ -626,10 +676,96 @@ mod tests {
             store,
             devices,
             config: Arc::new(Mutex::new((Config::default(), None))),
+            serial_mode,
             firmware_dir: None,
             shutdown: rx,
             started_at_unix_ms: 1_700_000_000_000,
         })
+    }
+
+    #[tokio::test]
+    async fn sse_log_tracks_sequence_even_when_the_ring_is_full() {
+        let store = SnapshotStore::new(
+            "test".into(),
+            BTreeMap::new(),
+            Duration::from_secs(6),
+            &BTreeMap::new(),
+        );
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut revision = None;
+        let old = store.current();
+        assert!(send_snapshot_events(&tx, &old, &mut revision).await);
+        assert_eq!(rx.len(), 2);
+        let _ = rx.recv().await.unwrap().unwrap();
+        let _ = rx.recv().await.unwrap().unwrap();
+        store.set("sys.cpu", "20").unwrap();
+        assert!(Arc::ptr_eq(
+            &old.recent_events,
+            &store.current().recent_events
+        ));
+        assert!(send_snapshot_events(&tx, &store.current(), &mut revision).await);
+        assert_eq!(rx.len(), 1);
+        let _ = rx.recv().await.unwrap().unwrap();
+        for _ in 0..55 {
+            store
+                .emit(crate::snapshot::EventLevel::Info, "test", "text")
+                .unwrap();
+            assert!(send_snapshot_events(&tx, &store.current(), &mut revision).await);
+            assert_eq!(rx.len(), 2);
+            let _ = rx.recv().await.unwrap().unwrap();
+            let _ = rx.recv().await.unwrap().unwrap();
+        }
+        assert!(old.recent_events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stalled_sse_does_not_own_a_composer_or_block_detach() {
+        for client in ["pulse", "web"] {
+            let store = SnapshotStore::new(
+                "test".into(),
+                BTreeMap::new(),
+                Duration::from_secs(6),
+                &BTreeMap::new(),
+            );
+            let devices = DeviceManager::new(BoardManifest::embedded());
+            let (stop, shutdown) = watch::channel(false);
+            let app = router(ApiState {
+                store: store.clone(),
+                devices: devices.clone(),
+                config: Arc::new(Mutex::new((Config::default(), None))),
+                serial_mode: SerialMode::Disabled,
+                firmware_dir: None,
+                shutdown,
+                started_at_unix_ms: 0,
+            });
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/events?client={client}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            for i in 0..80 {
+                store.set("sys.cpu", &i.to_string()).unwrap();
+                tokio::task::yield_now().await;
+            }
+            assert!(devices.active_handles().is_empty());
+            assert_eq!(devices.inventory().devices.len(), 1);
+            let mut changes = devices.subscribe_inventory();
+            if client == "web" {
+                drop(response);
+            } else {
+                stop.send(true).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(1), changes.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(devices.inventory().devices.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -648,6 +784,33 @@ mod tests {
         assert_eq!(json["host_name"], "nas-01");
         assert_eq!(json["sample_ms"], 1000);
         assert!(json["boards"].as_array().unwrap().len() >= 3);
+    }
+
+    #[tokio::test]
+    async fn reports_effective_policy_and_blocks_flash_before_target_lookup() {
+        for mode in [
+            SerialMode::Disabled,
+            SerialMode::Manual,
+            SerialMode::Automatic,
+        ] {
+            let req = Request::get("/api/v1/info").body(Body::empty()).unwrap();
+            let response = app_with_mode(mode).oneshot(req).await.unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), 32768)
+                .await
+                .unwrap();
+            let info: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(info["serial_enabled"], mode != SerialMode::Disabled);
+            assert_eq!(info["auto_update"], mode == SerialMode::Automatic);
+            assert_eq!(info["configured_auto_update"], true);
+        }
+        let req = Request::post("/api/v1/devices/unknown/flash")
+            .body(Body::from("invalid json"))
+            .unwrap();
+        let response = app_with_mode(SerialMode::Disabled)
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -754,11 +917,10 @@ mod tests {
             &BTreeMap::new(),
         );
         let devices = DeviceManager::new(BoardManifest::embedded());
-        let _rx = devices.attach(
+        let _rx = devices.attach_serial(
             "esp8266-test".into(),
             "esp8266-oled".into(),
             "0.1.2".into(),
-            DeviceKind::Serial,
             "COM1".into(),
             Capabilities::default(),
         );
@@ -767,6 +929,7 @@ mod tests {
             store,
             devices,
             config: Arc::new(Mutex::new((Config::default(), None))),
+            serial_mode: SerialMode::Automatic,
             firmware_dir: None,
             shutdown: shut_rx,
             started_at_unix_ms: 1_700_000_000_000,
@@ -840,11 +1003,51 @@ mod tests {
             store: store.clone(),
             devices: devices.clone(),
             config: Arc::new(Mutex::new((Config::default(), Some(good_cfg_path.clone())))),
+            serial_mode: SerialMode::Automatic,
             firmware_dir: None,
             shutdown: shut_rx.clone(),
             started_at_unix_ms: 1_700_000_000_000,
         });
 
+        for invalid in [r#"{}"#, r#"{"brightness":80,"wrong":true}"#] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/devices/esp8266-a1/config")
+                .header("content-type", "application/json")
+                .body(Body::from(invalid))
+                .unwrap();
+            assert!(
+                app.clone()
+                    .oneshot(req)
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_client_error()
+            );
+            assert!(!good_cfg_path.exists());
+        }
+        for face in [
+            "",
+            "bad/name",
+            "two words",
+            "123456789012345678901234567890123",
+        ] {
+            let before = store.current();
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/devices/esp8266-a1/config")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"brightness":42,"face":face}).to_string(),
+                ))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert!(Arc::ptr_eq(&before, &store.current()));
+            assert!(!good_cfg_path.exists());
+        }
         // 100% -> 255 in snapshot and saved to suzu.toml
         let req = Request::builder()
             .method("POST")
@@ -907,6 +1110,7 @@ mod tests {
             store: store.clone(),
             devices,
             config: Arc::new(Mutex::new((Config::default(), Some(unwritable_path)))),
+            serial_mode: SerialMode::Automatic,
             firmware_dir: None,
             shutdown: shut_rx,
             started_at_unix_ms: 1_700_000_000_000,

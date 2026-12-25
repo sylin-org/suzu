@@ -177,7 +177,7 @@ pub struct Snapshot {
     pub overlay: Option<OverlayEvent>,
     pub activity: Option<(Activity, usize)>,
     pub badges: Vec<BadgeEntry>,
-    pub recent_events: VecDeque<LogEntry>,
+    pub recent_events: Arc<VecDeque<LogEntry>>,
 }
 
 impl Snapshot {
@@ -265,7 +265,7 @@ struct Inner {
     activities: BTreeMap<String, Activity>,
     badges: Vec<BadgeEntry>,
     overlay: Option<OverlayEvent>,
-    recent_events: VecDeque<LogEntry>,
+    recent_events: Arc<VecDeque<LogEntry>>,
     next_seq: u64,
     ttl_rules: BTreeMap<String, u64>,
     overlay_duration: Duration,
@@ -306,22 +306,6 @@ impl Inner {
         Some((winner.clone(), count))
     }
 
-    fn ttl_for(&self, key: &str) -> Option<Duration> {
-        let (_, bare) = split_scope(key);
-        if bare == "host.name" || bare.starts_with("cfg.") {
-            return None;
-        }
-        let secs = self
-            .ttl_rules
-            .iter()
-            .filter(|(p, _)| *p != "*" && bare.starts_with(p.as_str()))
-            .max_by_key(|(p, _)| p.len())
-            .map(|(_, s)| *s)
-            .or_else(|| self.ttl_rules.get("*").copied())
-            .unwrap_or(3600);
-        Some(Duration::from_secs(secs.clamp(1, 86_400)))
-    }
-
     fn build_snapshot(&self, now: Instant) -> Arc<Snapshot> {
         let mut metrics = BTreeMap::new();
         for (k, entry) in &self.entries {
@@ -333,24 +317,24 @@ impl Inner {
         // Project the winning activity onto standard `progress.*` keys so existing
         // serial firmwares and simple consumers render it without protocol breakage.
         if let Some((ref act, count)) = activity {
-            metrics
-                .entry("progress.id".into())
-                .or_insert_with(|| act.id.clone());
-            metrics
-                .entry("progress.state".into())
-                .or_insert_with(|| act.state.as_str().into());
-            metrics
-                .entry("progress.label".into())
-                .or_insert_with(|| act.label.clone());
+            metrics.retain(|key, _| {
+                !matches!(
+                    split_scope(key).1,
+                    "progress.id"
+                        | "progress.state"
+                        | "progress.label"
+                        | "progress.pct"
+                        | "progress.count"
+                )
+            });
+            metrics.insert("progress.id".into(), act.id.clone());
+            metrics.insert("progress.state".into(), act.state.as_str().into());
+            metrics.insert("progress.label".into(), act.label.clone());
             if let Some(pct) = act.pct {
-                metrics
-                    .entry("progress.pct".into())
-                    .or_insert_with(|| pct.to_string());
+                metrics.insert("progress.pct".into(), pct.to_string());
             }
             if count > 1 {
-                metrics
-                    .entry("progress.count".into())
-                    .or_insert_with(|| count.to_string());
+                metrics.insert("progress.count".into(), count.to_string());
             }
         }
         let badges: Vec<BadgeEntry> = self
@@ -419,7 +403,7 @@ impl SnapshotStore {
             activities: BTreeMap::new(),
             badges: Vec::new(),
             overlay: None,
-            recent_events: VecDeque::with_capacity(MAX_EVENT_RING),
+            recent_events: Arc::new(VecDeque::with_capacity(MAX_EVENT_RING)),
             next_seq: 1,
             ttl_rules,
             overlay_duration,
@@ -445,43 +429,7 @@ impl SnapshotStore {
     }
 
     pub fn set_at(&self, key: &str, value: &str, now: Instant) -> Result<bool, &'static str> {
-        validate_key(key)?;
-        if is_reserved_badge_key(key) {
-            return Err("badge.active is reserved; use the badge command");
-        }
-        if value.len() > MAX_VALUE_BYTES {
-            return Err("value too long");
-        }
-        let clean = sanitize_value(value);
-        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let is_new = !guard.entries.contains_key(key);
-        if is_new && guard.entries.len() >= MAX_KEYS {
-            return Err("board full");
-        }
-        let expires_at = guard.ttl_for(key).map(|ttl| now + ttl);
-        let changed = match guard.entries.get_mut(key) {
-            Some(existing) => {
-                let diff = existing.value != clean;
-                existing.value = clean;
-                existing.expires_at = expires_at;
-                diff
-            }
-            None => {
-                guard.entries.insert(
-                    key.to_string(),
-                    Entry {
-                        value: clean,
-                        expires_at,
-                    },
-                );
-                true
-            }
-        };
-        if changed {
-            let snap = guard.build_snapshot(now);
-            let _ = self.tx.send_replace(snap);
-        }
-        Ok(changed)
+        self.apply_at(&[(key, Some(value))], now)
     }
 
     pub fn del(&self, key: &str) -> Result<bool, &'static str> {
@@ -489,17 +437,71 @@ impl SnapshotStore {
     }
 
     pub fn del_at(&self, key: &str, now: Instant) -> Result<bool, &'static str> {
-        validate_key(key)?;
-        if is_reserved_badge_key(key) {
-            return Err("badge.active is reserved; use the badge command");
+        self.apply_at(&[(key, None)], now)
+    }
+
+    /// Validate the entire patch before mutation. A missing value withdraws a key.
+    /// Identical samples renew their TTL without waking consumers.
+    pub fn apply_at(
+        &self,
+        updates: &[(&str, Option<&str>)],
+        now: Instant,
+    ) -> Result<bool, &'static str> {
+        for (idx, &(key, value)) in updates.iter().enumerate() {
+            validate_key(key)?;
+            if is_reserved_badge_key(key) {
+                return Err("badge.active is reserved; use the badge command");
+            }
+            if value.is_some_and(|v| v.len() > MAX_VALUE_BYTES) {
+                return Err("value too long");
+            }
+            if updates[..idx].iter().any(|(other, _)| *other == key) {
+                return Err("duplicate key");
+            }
         }
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let removed = guard.entries.remove(key).is_some();
-        if removed {
-            let snap = guard.build_snapshot(now);
-            let _ = self.tx.send_replace(snap);
+        let mut size = guard.entries.len();
+        for &(key, value) in updates {
+            match (guard.entries.contains_key(key), value) {
+                (true, None) => size -= 1,
+                (false, Some(_)) => size += 1,
+                _ => {}
+            }
         }
-        Ok(removed)
+        if size > MAX_KEYS {
+            return Err("board full");
+        }
+        let mut changed = false;
+        for &(key, value) in updates {
+            let Some(value) = value else {
+                changed |= guard.entries.remove(key).is_some();
+                continue;
+            };
+            let clean = sanitize_value(value);
+            let expires_at = ttl_for(&guard.ttl_rules, key).map(|ttl| now + ttl);
+            match guard.entries.get_mut(key) {
+                Some(entry) => {
+                    changed |=
+                        entry.value != clean || entry.expires_at.is_some_and(|exp| exp <= now);
+                    entry.value = clean;
+                    entry.expires_at = expires_at;
+                }
+                None => {
+                    guard.entries.insert(
+                        key.to_owned(),
+                        Entry {
+                            value: clean,
+                            expires_at,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.tx.send_replace(guard.build_snapshot(now));
+        }
+        Ok(changed)
     }
 
     pub fn emit(&self, level: EventLevel, key: &str, text: &str) -> Result<u64, &'static str> {
@@ -523,10 +525,11 @@ impl SnapshotStore {
         let seq = guard.next_seq;
         guard.next_seq += 1;
 
-        if guard.recent_events.len() >= MAX_EVENT_RING {
-            guard.recent_events.pop_front();
+        let ring = Arc::make_mut(&mut guard.recent_events);
+        if ring.len() >= MAX_EVENT_RING {
+            ring.pop_front();
         }
-        guard.recent_events.push_back(LogEntry {
+        ring.push_back(LogEntry {
             seq,
             level,
             key: key.to_string(),
@@ -619,6 +622,26 @@ impl SnapshotStore {
         Ok(())
     }
 
+    /// Extend only the lifetime. A heartbeat is neither a state change nor
+    /// a reason to steal the display from a more recently updated activity.
+    pub fn renew_activity(&self, id: &str) -> Result<(), &'static str> {
+        self.renew_activity_at(id, Instant::now())
+    }
+
+    fn renew_activity_at(&self, id: &str, now: Instant) -> Result<(), &'static str> {
+        validate_key(id)?;
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        let ttl = guard.activity_ttl();
+        let activity = guard
+            .activities
+            .get_mut(id)
+            .filter(|a| a.expires_at > now)
+            .ok_or("activity missing or expired")?;
+        activity.expires_at = now + ttl;
+        let _ = self.tx.send_replace(guard.build_snapshot(now));
+        Ok(())
+    }
+
     pub fn clear_activity(&self, id: &str) -> Result<bool, &'static str> {
         self.clear_activity_at(id, Instant::now())
     }
@@ -662,10 +685,11 @@ impl SnapshotStore {
 
         let seq = guard.next_seq;
         guard.next_seq += 1;
-        if guard.recent_events.len() >= MAX_EVENT_RING {
-            guard.recent_events.pop_front();
+        let ring = Arc::make_mut(&mut guard.recent_events);
+        if ring.len() >= MAX_EVENT_RING {
+            ring.pop_front();
         }
-        guard.recent_events.push_back(LogEntry {
+        ring.push_back(LogEntry {
             seq,
             level,
             key: id.to_string(),
@@ -799,6 +823,21 @@ impl SnapshotStore {
         }
         expired_keys + expired_acts + expired_badges + usize::from(expired_overlay)
     }
+}
+
+pub fn ttl_for(rules: &BTreeMap<String, u64>, key: &str) -> Option<Duration> {
+    let (_, bare) = split_scope(key);
+    if bare == "host.name" || bare.starts_with("cfg.") {
+        return None;
+    }
+    let secs = rules
+        .iter()
+        .filter(|(p, _)| *p != "*" && bare.starts_with(p.as_str()))
+        .max_by_key(|(p, _)| p.len())
+        .map(|(_, s)| *s)
+        .or_else(|| rules.get("*").copied())
+        .unwrap_or(3600);
+    Some(Duration::from_secs(secs.clamp(1, 86_400)))
 }
 
 pub fn split_scope(key: &str) -> (Option<&str>, &str) {
@@ -960,6 +999,86 @@ mod tests {
         assert_eq!(snap.recent_events.len(), MAX_EVENT_RING);
         assert_eq!(snap.recent_events.front().unwrap().text, "15");
         assert_eq!(snap.recent_events.back().unwrap().text, "64");
+    }
+
+    #[test]
+    fn heartbeat_preserves_wait_priority_and_never_revives_stale_activities() {
+        let s = test_store();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        s.set_activity_at("job", ActivityState::Waiting, "Approve?", None, start, 123)
+            .unwrap();
+        for tick in 1..=9 {
+            s.renew_activity_at("job", at(tick * 10)).unwrap();
+            let snap = s.current();
+            assert_eq!(snap.metrics["progress.state"], "waiting");
+            assert_eq!(snap.metrics["progress.label"], "Approve?");
+            assert_eq!(snap.activity.as_ref().unwrap().0.updated_unix_ms, 123);
+        }
+        s.set_activity_at(
+            "job",
+            ActivityState::Running,
+            "Resumed",
+            Some(73),
+            at(91),
+            456,
+        )
+        .unwrap();
+        s.set_activity_at("other", ActivityState::Running, "Newer", None, at(92), 457)
+            .unwrap();
+        s.renew_activity_at("job", at(100)).unwrap();
+        assert_eq!(s.current().metrics["progress.id"], "other");
+        s.clear_activity_at("other", at(101)).unwrap();
+        assert!(s.renew_activity_at("other", at(102)).is_err());
+        assert_eq!(s.current().metrics["progress.pct"], "73");
+        assert!(s.renew_activity_at("job", at(130)).is_err());
+        s.sweep_at(at(131));
+        assert!(s.current().activity.is_none());
+    }
+
+    #[test]
+    fn activity_temporarily_owns_all_standard_progress_fields() {
+        let store = test_store();
+        store.set("progress.label", "old").unwrap();
+        store.set("@test/progress.pct", "30").unwrap();
+        store.set("progress.count", "9").unwrap();
+        store
+            .set_activity("job", ActivityState::Running, "current", None)
+            .unwrap();
+        let view = store.current().resolved_for_device("test");
+        assert_eq!(view["progress.label"], "current");
+        assert!(!view.contains_key("progress.pct") && !view.contains_key("progress.count"));
+        store.clear_activity("job").unwrap();
+        assert_eq!(
+            store.current().resolved_for_device("test")["progress.pct"],
+            "30"
+        );
+        assert_eq!(store.current().metrics["progress.label"], "old");
+    }
+
+    #[test]
+    fn batch_is_atomic_even_at_capacity() {
+        let store = test_store();
+        for i in 0..MAX_KEYS - 1 {
+            store.set(&format!("k{i}"), "v").unwrap();
+        }
+        let before = store.current();
+        let now = Instant::now();
+        assert_eq!(
+            store.apply_at(&[("k0", Some("changed")), ("new", Some("1"))], now),
+            Err("board full")
+        );
+        assert!(
+            store
+                .apply_at(&[("k0", None), ("k0", Some("v"))], now)
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&before, &store.current()));
+        store
+            .apply_at(&[("new", Some("1")), ("k1", None)], now)
+            .unwrap();
+        assert_eq!(store.current().metrics["k0"], "v");
+        assert_eq!(store.current().metrics["new"], "1");
     }
 
     #[test]

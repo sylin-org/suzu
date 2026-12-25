@@ -6,8 +6,7 @@
 //! (ESP ROM `READ_REG` or RP2040 `INFO_UF2.TXT`) before erasing or writing
 //! flash, and requires explicit confirmation unless `--auto` is set.
 
-use std::io::{self, BufRead, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1381,32 +1380,16 @@ fn build_flash_request_body(board: Option<&str>) -> String {
 }
 
 fn flash_via_daemon(host: &str, target: &str, board: Option<&str>) -> Result<String> {
-    let clean_host = host.trim_start_matches("http://").trim_end_matches('/');
-    let mut stream = TcpStream::connect(clean_host)
-        .with_context(|| format!("could not connect to running `suzu serve` at {clean_host}"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-
     let encoded = percent_encode_path_segment(target);
-    let body = build_flash_request_body(board);
-    let req = format!(
-        "POST /api/v1/devices/{encoded}/flash HTTP/1.1\r\nHost: {clean_host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes())?;
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    let text = String::from_utf8_lossy(&raw);
-    let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
-        bail!("malformed HTTP response from {clean_host}");
-    };
-    let code: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(500);
+    let (code, resp_body) = crate::http_client::request(
+        host,
+        "POST",
+        &format!("/api/v1/devices/{encoded}/flash"),
+        &build_flash_request_body(board),
+        "application/json",
+        Duration::from_secs(5),
+        Duration::from_secs(120),
+    )?;
     let trimmed = resp_body.trim();
     if code >= 400 {
         let msg = trimmed.strip_prefix("err ").unwrap_or(trimmed);
@@ -1416,29 +1399,20 @@ fn flash_via_daemon(host: &str, target: &str, board: Option<&str>) -> Result<Str
 }
 
 fn probe_running_service(host: &str) -> Option<DeviceInventory> {
-    let clean_host = host.trim_start_matches("http://").trim_end_matches('/');
-    let addr = clean_host.to_socket_addrs().ok()?.next()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-    let req =
-        format!("GET /api/v1/devices HTTP/1.1\r\nHost: {clean_host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).ok()?;
-    let text = String::from_utf8_lossy(&raw);
-    let (head, body) = text.split_once("\r\n\r\n")?;
-    let code: u16 = head
-        .lines()
-        .next()?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()?;
+    let (code, body) = crate::http_client::request(
+        host,
+        "GET",
+        "/api/v1/devices",
+        "",
+        "text/plain",
+        Duration::from_millis(200),
+        Duration::from_millis(400),
+    )
+    .ok()?;
     if code != 200 {
         return None;
     }
-    serde_json::from_str(body).ok()
+    serde_json::from_str(&body).ok()
 }
 
 #[cfg(test)]

@@ -157,26 +157,29 @@ async fn older_firmware_interoperates_through_partial_updates_bye_and_reconnect(
     assert!(snap2.iter().any(|l| l == "put sys.cpu 93"));
     assert!(snap2.iter().any(|l| l == "put sys.hot cpu"));
 
-    // Trigger graceful host shutdown -> composer broadcasts `bye`.
+    // Trigger graceful host shutdown -> the serial session owns the final bye.
+    let _ = session2_cancel_tx.send(true);
     let _ = shutdown_tx.send(true);
-    let mut saw_bye = false;
+    let mut bye_count = 0;
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !saw_bye {
+        loop {
             line.clear();
             let n = reader2.read_line(&mut line).await.unwrap();
             if n == 0 {
                 break;
             }
             if line.trim() == "bye" {
-                saw_bye = true;
+                bye_count += 1;
             }
         }
     })
     .await
     .expect("timed out waiting for bye on graceful shutdown");
-    assert!(saw_bye, "graceful shutdown must send bye to live devices");
+    assert_eq!(
+        bye_count, 1,
+        "graceful shutdown must send bye to live devices"
+    );
 
-    let _ = session2_cancel_tx.send(true);
     drop(reader2);
     drop(dev_write2);
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -265,6 +268,7 @@ async fn offline_loopback_http_lifecycle_handles_progress_events_and_info() {
         store: store.clone(),
         devices,
         config: Arc::new(Mutex::new((cfg, None))),
+        serial_mode: http_api::SerialMode::Disabled,
         firmware_dir: None,
         shutdown: shut_rx.clone(),
         started_at_unix_ms: http_api::unix_now_ms(),

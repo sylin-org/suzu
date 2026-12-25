@@ -6,11 +6,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use serde::Serialize;
 use suzu::device::DeviceInventory;
 use suzu::device::manifest::BoardManifest;
 use suzu::snapshot::SnapshotView;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 enum Level {
     Ok,
     Warn,
@@ -27,11 +29,33 @@ impl Level {
     }
 }
 
+#[derive(Serialize)]
 struct Check {
     level: Level,
     area: &'static str,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<String>,
+}
+
+pub struct DoctorOptions {
+    pub devices_dir: Option<PathBuf>,
+    pub json: bool,
+    pub check: bool,
+}
+
+#[derive(Default, Serialize)]
+struct Summary {
+    ok: usize,
+    warn: usize,
+    fail: usize,
+}
+
+#[derive(Serialize)]
+struct Diagnosis<'a> {
+    healthy: bool,
+    summary: Summary,
+    checks: &'a [Check],
 }
 
 struct Report {
@@ -71,45 +95,72 @@ impl Report {
         });
     }
 
-    fn print(&self) -> ExitCode {
-        let mut ok_n = 0usize;
-        let mut warn_n = 0usize;
-        let mut fail_n = 0usize;
+    fn is_healthy(&self) -> bool {
+        self.checks
+            .iter()
+            .any(|c| c.area == "service" && c.level == Level::Ok)
+            && !self.checks.iter().any(|c| c.level == Level::Fail)
+    }
 
+    fn diagnosis(&self) -> Diagnosis<'_> {
+        let mut summary = Summary::default();
         for c in &self.checks {
             match c.level {
-                Level::Ok => ok_n += 1,
-                Level::Warn => warn_n += 1,
-                Level::Fail => fail_n += 1,
-            }
-            println!("[{}] {:<10} {}", c.level.tag(), c.area, c.message);
-            if let Some(hint) = &c.hint {
-                println!("                 hint: {hint}");
+                Level::Ok => summary.ok += 1,
+                Level::Warn => summary.warn += 1,
+                Level::Fail => summary.fail += 1,
             }
         }
-        println!();
-        println!("Summary: {ok_n} ok, {warn_n} warn, {fail_n} fail");
-        if fail_n > 0 {
+        Diagnosis {
+            healthy: self.is_healthy(),
+            summary,
+            checks: &self.checks,
+        }
+    }
+}
+
+impl Diagnosis<'_> {
+    fn exit_code(&self, check: bool) -> ExitCode {
+        if self.summary.fail > 0 || (check && !self.healthy) {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS
         }
     }
+
+    fn print(&self, json: bool) -> anyhow::Result<()> {
+        if json {
+            println!("{}", serde_json::to_string_pretty(self)?);
+        } else {
+            for c in self.checks {
+                println!("[{}] {:<10} {}", c.level.tag(), c.area, c.message);
+                if let Some(hint) = &c.hint {
+                    println!("                 hint: {hint}");
+                }
+            }
+            let Summary { ok, warn, fail } = self.summary;
+            println!();
+            println!("Summary: {ok} ok, {warn} warn, {fail} fail");
+        }
+        Ok(())
+    }
 }
 
 pub fn run(
     host: &str,
-    devices_dir: Option<PathBuf>,
+    options: DoctorOptions,
     http_get: impl Fn(&str, &str) -> anyhow::Result<String>,
-) -> ExitCode {
+) -> anyhow::Result<ExitCode> {
     let mut report = Report::new();
 
     check_binary_and_path(&mut report);
     check_service(host, &http_get, &mut report);
-    check_manifest(devices_dir, &mut report);
+    check_manifest(options.devices_dir, &mut report);
     check_os_serial(&mut report);
 
-    report.print()
+    let diagnosis = report.diagnosis();
+    diagnosis.print(options.json)?;
+    Ok(diagnosis.exit_code(options.check))
 }
 
 fn check_binary_and_path(report: &mut Report) {
@@ -168,6 +219,25 @@ fn check_service(
                 "start it with `suzu serve` (or enable the system service)",
             );
             return;
+        }
+    }
+
+    if let Ok(body) = http_get(host, "/api/v1/info")
+        && let Ok(info) = serde_json::from_str::<serde_json::Value>(&body)
+        && let Some(version) = info["version"].as_str()
+    {
+        let client = env!("CARGO_PKG_VERSION");
+        if version == client {
+            report.ok("version", format!("service and CLI both {version}"));
+        } else {
+            report.warn(
+                "version",
+                format!("service {version}, CLI {client}"),
+                "use matching builds for command compatibility",
+            );
+        }
+        if info["serial_enabled"] == false {
+            report.ok("serial", "service discovery and firmware writes disabled");
         }
     }
 
@@ -502,6 +572,72 @@ fn filter_unmitigated_hijackers(hijackers: &[String], mm_ignored_by_udev: bool) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreachable_service_is_only_fatal_in_check_mode() {
+        let mut report = Report::new();
+        check_service("127.0.0.1:1", &|_, _| anyhow::bail!("offline"), &mut report);
+        assert!(!report.is_healthy());
+        let result = report.diagnosis();
+        assert_eq!(result.exit_code(false), ExitCode::SUCCESS);
+        assert_eq!(result.exit_code(true), ExitCode::FAILURE);
+        let doc: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string_pretty(&result).unwrap()).unwrap();
+        assert_eq!(doc["healthy"], false);
+        assert_eq!(
+            doc["summary"],
+            serde_json::json!({"ok":0,"warn":1,"fail":0})
+        );
+        assert_eq!(doc["checks"][0]["level"], "warn");
+        assert_eq!(doc["checks"][0]["area"], "service");
+        assert!(doc["checks"][0]["hint"].is_string());
+    }
+
+    #[test]
+    fn health_requires_service_success_and_no_failures() {
+        let mut report = Report::new();
+        report.ok("service", "running");
+        report.warn("version", "different", "use matching builds");
+        assert!(report.is_healthy());
+        assert_eq!(report.diagnosis().exit_code(true), ExitCode::SUCCESS);
+        let doc = serde_json::to_value(report.diagnosis()).unwrap();
+        assert_eq!(doc["healthy"], true);
+        assert!(doc["checks"][0].get("hint").is_none());
+        report.fail("pack", "broken", "check files");
+        let result = report.diagnosis();
+        assert!(!result.healthy);
+        for strict in [true, false] {
+            assert_eq!(result.exit_code(strict), ExitCode::FAILURE);
+        }
+    }
+
+    #[test]
+    fn detects_a_different_service_version() {
+        let mut report = Report::new();
+        check_service(
+            "127.0.0.1:7899",
+            &|_, path| {
+                Ok(match path {
+                    "/api/v1/info" => r#"{"version":"0.5.0","serial_enabled":false}"#,
+                    _ => "{}",
+                }
+                .into())
+            },
+            &mut report,
+        );
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.area == "version" && c.level == Level::Warn)
+        );
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|c| c.area == "serial" && c.level == Level::Ok)
+        );
+    }
 
     #[test]
     fn finds_binary_on_path_when_present() {
