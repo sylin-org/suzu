@@ -29,13 +29,30 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Guix release packaging
+        run: python -m unittest discover -s tests -p test_guix_packaging.py
 
       - name: Validate embedded board packs (offline)
         run: cargo run --bin suzu -- validate devices --firmware-src firmware
+
+  launcher:
+    name: npm launcher (offline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test packaging/npm/test/launcher.test.js
 
   rust-i686:
     name: Rust cross-check (linux-i686-musl)

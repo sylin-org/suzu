@@ -33,6 +33,11 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+if __package__:
+    from .publish import read_workspace_version
+else:
+    from publish import read_workspace_version
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = REPO_ROOT / "dist"
 TARGET_DIR = REPO_ROOT / "target"
@@ -42,6 +47,7 @@ WIN_PKG_DIR = REPO_ROOT / "packaging" / "windows"
 DOCKER_IMAGE = "rust:slim-bookworm"
 DOCKER_CARGO_VOL = "suzu-build-cargo-registry"
 FREEBSD_RELEASE = "15.0-RELEASE"
+FREEBSD_BASE_SHA256 = "ac0c933cc02ee8af4da793f551e4a9a15cdcf0e67851290b1e8c19dd6d30bba8"
 FREEBSD_BUILDER_IMAGE = "suzu-freebsd-builder:15.0"
 FREEBSD_SYSROOT_VOL = "suzu-freebsd-sysroot"
 
@@ -312,7 +318,7 @@ def build_linux_docker(target: str, keep_docker_cache: bool) -> Path:
             f"suzu-build-target-{target}:/build-target",
         ])
 
-    print(f"==> Building {target} in Docker ({DOCKER_IMAGE}, glibc 2.36)...")
+    print(f"==> Building {target} in Docker ({DOCKER_IMAGE}, static musl)...")
     subprocess.run(
         [docker, "run", "--rm", *vol_args, "-w", "/src", DOCKER_IMAGE, "bash", "-c", inner],
         check=True,
@@ -351,15 +357,17 @@ def build_freebsd_docker(keep_docker_cache: bool) -> Path:
     ensure_freebsd_builder_image(docker)
     out_name = "suzu-freebsd-x86_64"
     triple = "x86_64-unknown-freebsd"
-    sysroot_url = f"https://download.freebsd.org/releases/amd64/{FREEBSD_RELEASE}/base.txz"
+    sysroot_url = f"https://archive.freebsd.org/old-releases/amd64/{FREEBSD_RELEASE}/base.txz"
     marker = f"/freebsd-sysroot/.ready-{FREEBSD_RELEASE}"
 
     inner = (
         "set -euo pipefail; "
         f'if [ ! -f "{marker}" ]; then '
         f'  echo "==> Caching FreeBSD {FREEBSD_RELEASE} amd64 sysroot libraries (one-time)..."; '
-        "  rm -rf /freebsd-sysroot/*; "
-        f'  curl -fsSL "{sysroot_url}" | tar -xJf - -C /freebsd-sysroot ./lib ./usr/lib ./usr/include; '
+        "  mkdir -p /freebsd-sysroot; "
+        f'  curl --retry 2 -fsSL "{sysroot_url}" -o /tmp/base.txz; '
+        f'  echo "{FREEBSD_BASE_SHA256}  /tmp/base.txz" | sha256sum -c -; '
+        "  tar -xJf /tmp/base.txz -C /freebsd-sysroot ./lib ./usr/lib ./usr/include; "
         f'  touch "{marker}"; '
         "fi; "
         'printf \'#!/bin/sh\\nexec clang --target=x86_64-unknown-freebsd15 --sysroot=/freebsd-sysroot -fuse-ld=lld "$@"\\n\' > /tmp/freebsd-cc; '
@@ -422,11 +430,17 @@ def add_tar_bytes(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) -> 
     tf.addfile(info, io.BytesIO(data))
 
 
-def package_linux_tarball(target: str, binary: Path) -> Path:
+def package_linux_tarball(target: str, binary: Path, *, static_musl: bool = True) -> Path:
     archive = DIST_DIR / f"suzu-{target}.tar.gz"
     root = f"suzu-{target}"
     with tarfile.open(archive, "w:gz") as tf:
         add_tar_bytes(tf, f"{root}/suzu", binary.read_bytes(), 0o755)
+        if static_musl:
+            # Native builds may require a dynamic loader absent on Guix.
+            system = target.removeprefix("linux-") + "-linux"
+            recipe = (LINUX_PKG_DIR / "suzu.scm.in").read_text(encoding="utf-8")
+            recipe = recipe.replace("@SYSTEM@", system).replace("@VERSION@", read_workspace_version())
+            add_tar_bytes(tf, f"{root}/suzu.scm", recipe.encode("utf-8"), 0o644)
         for name, mode in (
             ("install.sh", 0o755),
             ("60-suzu.rules", 0o644),
@@ -546,7 +560,7 @@ def main(argv: list[str] | None = None) -> int:
             artifacts.extend([bin_path, tar_path])
         elif args.native and target == local_host and platform.system().lower() == "linux":
             bin_path = build_linux_native(target, keep_target=args.keep_target)
-            tar_path = package_linux_tarball(target, bin_path)
+            tar_path = package_linux_tarball(target, bin_path, static_musl=False)
             artifacts.extend([bin_path, tar_path])
         else:
             bin_path = build_linux_docker(

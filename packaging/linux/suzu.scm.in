@@ -1,0 +1,67 @@
+;; Guix package for the static executable in this Linux release archive.
+;; Run "guix package -f suzu.scm" after verifying and extracting the archive.
+(use-modules (gnu services)
+             (gnu services base)
+             (gnu services shepherd)
+             (guix packages)
+             (guix gexp)
+             (guix build-system trivial)
+             ((guix licenses) #:prefix license:))
+
+(define suzu-package
+  (package
+    (name "suzu")
+    (version "@VERSION@")
+    (supported-systems '("@SYSTEM@"))
+    (source (local-file "suzu"))
+    (build-system trivial-build-system)
+    (arguments
+     (list #:builder
+           #~(let ((bin (string-append #$output "/bin")))
+               (mkdir #$output)
+               (mkdir bin)
+               (copy-file (assoc-ref %build-inputs "source")
+                          (string-append bin "/suzu"))
+               (chmod (string-append bin "/suzu") #o555))))
+    (home-page "https://sylin.org/suzu")
+    (synopsis "Local presence display for computers")
+    (description "Suzu presents host metrics, activity and timed messages on
+USB displays and a loopback web interface.  This package installs the prebuilt
+executable from the matching Linux release.")
+    (license license:expat)))
+
+;; Guix System can include this file and append (suzu-services "alice")
+;; to its services. Only the service gets the extra group.
+(define (suzu-shepherd-service user)
+  (simple-service
+   'suzu shepherd-root-service-type
+   (list
+    (shepherd-service
+     (documentation "Run the Suzu presence display on loopback.")
+     (provision '(suzu))
+     (requirement '(user-processes user-homes loopback udev))
+     (respawn? #t)
+     (start
+      #~(let* ((account (getpwnam #$user))
+               (home (passwd:dir account)))
+          (make-forkexec-constructor
+           (list #$(file-append suzu-package "/bin/suzu") "serve"
+                 "--no-auto-update" "--config"
+                 (string-append home "/.config/suzu/suzu.toml"))
+           #:user #$user
+           #:group (passwd:gid account)
+           #:supplementary-groups '("suzu-hw")
+           #:environment-variables
+           (cons (string-append "HOME=" home) (default-environment-variables))
+           #:file-creation-mask #o077
+           #:log-file "/var/log/suzu.log")))
+     (stop #~(make-kill-destructor))))))
+
+(define (suzu-services user)
+  (list (simple-service 'suzu-profile profile-service-type (list suzu-package))
+        (suzu-shepherd-service user)
+        (udev-rules-service
+         'suzu (file->udev-rule "60-suzu.rules" (local-file "60-suzu.rules"))
+         #:groups '("suzu-hw"))))
+
+suzu-package
