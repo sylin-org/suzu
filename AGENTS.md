@@ -33,4 +33,4 @@ Suzu is a tiny, loopback-only presence display service built as a 5-context DDD 
 - **No database:** Live metrics, timed overlays, and the 50-event ring are RAM-only. Only user setup choices persist in optional `suzu.toml` (atomic write-then-rename). Devices store nothing in flash during normal operation.
 - **Loopback only (`127.0.0.1:7899`):** Bind HTTP before touching serial ports.
 - **Timed overlays only:** No sticky/stuck alerts.
-- **Hardware safety:** Normal tests must never enumerate, open, or write serial ports. Agents may restart Suzu as needed for deployment and maintenance. Stopping unrelated services or flashing hardware requires explicit user approval.
+- **Hardware safety:** Normal tests must never enumerate, open, or write serial ports. Agents may restart Suzu as needed for deployment and maintenance. Automatic firmware updates are the default for confirmed ESP displays. Leave them enabled during deployment unless the user or configuration opts out. Preserve target and firmware verification. Stopping unrelated services requires explicit user approval.

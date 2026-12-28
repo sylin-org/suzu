@@ -93,7 +93,7 @@ Each board lives in `devices/<board-id>/` (`board.toml` plus firmware binary) an
 
 ### Safe onboarding, silicon fingerprinting, and confirmed auto-update
 
-- Unknown or `candidate` ports are never auto-flashed without user confirmation (`suzu setup`, explicit `suzu setup auto`, or Flash in `/app/`).
+- The daemon waits for a valid `hi` before considering a display for automatic updates. Use `suzu setup`, `suzu setup auto`, or Flash in `/app/` for first-time provisioning.
 - Before erasing or writing flash, Suzu checks target compatibility (`READ_REG` chip magic on ESP8266/ESP32 inside one ROM session, or `INFO_UF2.TXT` on RP2040). When switching an RP2040 from serial to bootloader mode, existing mounts are excluded and ambiguous new volumes are rejected. Chip family alone cannot confirm display wiring.
 - Confirmed ESP displays that send a valid `hi` with an older numeric firmware version than the active manifest auto-update hands-free, serialized through a global `flash_lock`, an exclusive `PortLease`, and a one-shot per-`(chip_id, target_version)` claim. Disable this with `--no-auto-update` or `auto_update = false`.
 

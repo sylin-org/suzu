@@ -46,7 +46,7 @@ executable from the matching Linux release.")
                (home (passwd:dir account)))
           (make-forkexec-constructor
            (list #$(file-append suzu-package "/bin/suzu") "serve"
-                 "--no-auto-update" "--config"
+                 "--config"
                  (string-append home "/.config/suzu/suzu.toml"))
            #:user #$user
            #:group (passwd:gid account)

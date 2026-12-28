@@ -26,9 +26,9 @@ When moving from 0.5.0 to 0.6, check these changes.
 
 ### Candidate verification
 
-The `0.6.0-rc.2` upgrade checks covered Windows x86-64, FreeBSD amd64, Debian i686 and x86-64, and x86-64 installations of Alpine, Bluefin, CachyOS, NixOS, Omarchy, Pop!_OS, Ubuntu and Void. Checks included service startup, host readings, version reporting and display reconnection where attached. Automatic firmware updates were disabled during the checks.
+The `0.6.0-rc.3` rollout verified the CLI and service on Windows x86-64, FreeBSD amd64, Debian i686 and x86-64, and x86-64 installations of Alpine, Bluefin, CachyOS, Guix System, NixOS, Omarchy, Pop!_OS, Ubuntu and Void. Each service reported automatic updates enabled.
 
-On Guix System x86-64, a fresh install of the candidate ran under GNU Shepherd with an ESP8266 OLED. Checks covered the Guix user package, loopback web UI, host metrics, badge removal and progress completion. Automatic firmware updates were disabled.
+Confirmed ESP8266 OLED displays updated from `0.1.7` to `0.1.8` and ESP32 T-Displays from `0.1.10` to `0.1.11`. Each display reconnected with its original chip ID and reported the expected firmware version. These checks verified serial communication. They did not include visual inspection.
 
 The Linux ARM64 package passed archive and executable checks. Native ARM64 execution and visual checks on a physical Lake remain open. The serial tests exercise malformed greetings, snapshot repair, reconnects and shutdown in memory.
 

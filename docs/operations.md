@@ -30,7 +30,7 @@ On platforms managed by `suzu install`, run `suzu install --dry-run` to see whic
 
 Verify and extract the Linux archive for your architecture. Archives built from this branch include `suzu.scm` beside the executable and USB rules. Guix packages the executable directly. It may download its own build tools and profile dependencies. Suzu needs no Rust toolchain or network access on the target.
 
-**Per-user install.** From the extracted directory, run `guix package -f suzu.scm`, then `suzu serve --no-auto-update`. This uses your existing USB permissions. Use `--no-serial` for a software-only session. Remove the package with `guix package -r suzu`.
+**Per-user install.** From the extracted directory, run `guix package -f suzu.scm`, then `suzu serve`. This uses your existing USB permissions. Use `--no-serial` for a software-only session. Remove the package with `guix package -r suzu`.
 
 **Start at boot.** The system service includes the CLI, so you can skip the per-user install. Stop any foreground Suzu first. Keep the three files together in a root-owned directory for future reconfigurations.
 
@@ -55,7 +55,7 @@ sudo herd status suzu
 suzu doctor
 ```
 
-Shepherd runs Suzu with automatic firmware updates disabled. The USB rules give the service access through `suzu-hw` and tell ModemManager to ignore matching ports. Reconnect the display if permissions have not taken effect. To remove the service, remove the include and the `suzu-services` entry, then reconfigure again. Your preferences stay in your home directory.
+Shepherd uses the same firmware update policy as `suzu serve`. Confirmed ESP displays update by default. The USB rules give the service access through `suzu-hw` and tell ModemManager to ignore matching ports. Reconnect the display if permissions have not taken effect. To remove the service, remove the include and the `suzu-services` entry, then reconfigure again. Your preferences stay in your home directory.
 
 ### `60-suzu.rules` on Linux
 
@@ -70,7 +70,7 @@ Shepherd runs Suzu with automatic firmware updates disabled. The USB rules give 
 
 ## Passing runtime flags to installed services
 
-Prefer `suzu.toml` whenever a setting exists there (`auto_update = false` instead of `--no-auto-update`, `devices_dir` instead of `--devices-dir`). CLI-only flags include `--no-ui`, `--no-serial` (0.6), `--firmware-dir` and `--config`.
+Use `suzu.toml` for persistent settings such as `auto_update` and `devices_dir`. Installed services follow the same defaults as `suzu serve`. CLI-only flags include `--no-ui`, `--no-serial` (0.6), `--firmware-dir` and `--config`.
 
 - systemd: `sudo systemctl edit suzu@<user>.service` and override `ExecStart=` (remembering to clear `ExecStart=` on the line before setting the new command).
 - OpenRC: set `SUZU_BIN`, `SUZU_CONFIG`, `SUZU_USER`, `SUZU_GROUP`, or override `command_args` in `/etc/conf.d/suzu`.

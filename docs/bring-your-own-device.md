@@ -26,7 +26,7 @@ Suzu loads boards in two layers with the same folder layout:
    - Per-user directory at `$XDG_CONFIG_HOME/suzu/devices/` or `~/.config/suzu/devices/` on Unix, and `%APPDATA%\suzu\devices\` on Windows
    - `devices_dir` in `suzu.toml`, then `--devices-dir` on the command line (pass the same flag to `suzu boards` when inspecting it)
 
-A matching `id` in an overlay overrides the built-in board; a new `id` adds a board at startup. Only load packs you trust, because a newer local image can trigger automatic updates on a confirmed device (pass `--no-auto-update` while testing). Run `suzu boards` to inspect the packs found by the CLI. For the packs loaded by the running service, check `boards` in [service info](http://127.0.0.1:7899/api/v1/info).
+A matching `id` in an overlay overrides the built-in board; a new `id` adds a board at startup. Only load packs you trust, because a newer local image can trigger automatic updates on a confirmed ESP display. Run `suzu boards` to inspect the packs found by the CLI. For the packs loaded by the running service, check `boards` in [service info](http://127.0.0.1:7899/api/v1/info).
 
 ## A custom serial device
 
@@ -180,7 +180,7 @@ The simulator uses the live composer and wire encoder in memory. It never opens 
 
 ### Step 5: Test the pack on the intended device
 
-Run `cargo run --locked -- boards` to find your overlay directories, copy the `<board-id>/` folder into one of them (so the overlay directory contains `<board-id>/board.toml` and its firmware binary), and start the service with `--no-auto-update` for manual testing. Get approval before restarting a running service.
+Run `cargo run --locked -- boards` to find your overlay directories, copy the `<board-id>/` folder into one of them (so the overlay directory contains `<board-id>/board.toml` and its firmware binary), and start or restart Suzu. Confirmed ESP displays update by default. Check the running version before starting a manual transfer.
 
 ```sh
 cargo run --locked -- doctor                  # confirms daemon, PATH, permissions, and overlay dirs
@@ -188,15 +188,15 @@ cargo run --locked -- boards                  # confirms <board-id> shows as ove
 cargo run --locked -- list                    # confirms board detected as candidate
 ```
 
-Confirm the board model, wiring, and target port with the user, and get explicit approval before flashing.
+Verify the board model, wiring, and target port before first-time setup.
 
-1. Run `cargo run --locked -- setup --port <PORT>`. Setup delegates to the running service unless you pass an explicit `--firmware-dir` or `--devices-dir`; without a daemon, it opens the device directly.
+1. For a board that needs provisioning, run `cargo run --locked -- setup --port <PORT>`. Setup delegates to the running service unless you pass an explicit `--firmware-dir` or `--devices-dir`; without a daemon, it opens the device directly.
 2. Confirm `list` shows the device as `live` with the expected `<chip-id>` and version.
 3. Verify live metrics (`sys.cpu`, `sys.mem`, `sys.disk`, and `sys.gpu` if present) and hot-number blinking (`>= 90%`).
 4. Verify work in progress (`progress build 42% "Compiling"`, `progress build wait "Approve?"`, `progress build done "OK"`).
 5. Verify status badges (`badge lock`, `badge alert`, `badge clear`).
 6. Verify a timed overlay (`warn test "Hello from Suzu"` appears for 6 s, then returns cleanly) and identify (`POST /api/v1/devices/<chip-id>/id` or Identify in `/app/`).
-7. With explicit approval to stop the service, verify that a powered display keeping `host.name` enters `NamedIdle`.
+7. During a Suzu restart, verify that a powered display keeping `host.name` enters `NamedIdle`.
 8. Iterate visually with the user until the face looks right.
 
 ## Firmware example
@@ -255,7 +255,7 @@ Build and simulated checks (no serial access):
 - [ ] `cargo run --locked -- boards --devices-dir <temp-dir>` (containing `<board-id>/board.toml` and firmware) loads the folder as a runtime overlay without recompiling Rust
 - [ ] `cargo test --locked --all-targets` passes with the new folder embedded from `devices/<board-id>/`
 
-Physical checks (get approval before flashing or stopping a service):
+**Physical checks for a new board**
 
 - [ ] `cargo run --locked -- setup --probe-only --port <PORT>` matches `chip_magic` / `uf2_board_id`
 - [ ] `cargo run --locked -- setup --port <PORT>` flashes cleanly and the device attaches as `live` in `list`

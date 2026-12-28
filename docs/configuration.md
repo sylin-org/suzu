@@ -19,12 +19,12 @@ The dashboard and physical buttons patch the selected entries in the latest TOML
 
 ## Example
 
-This config gives a Linux storage server a short display name, watches `/data`, and leaves firmware updates manual. Keep top-level options above the table headings.
+This config gives a Linux storage server a short display name, watches `/data`, and keeps automatic firmware updates enabled. Keep top-level options above the table headings.
 
 ```toml
 host_name = "archive"
 disk_mount = "/data"
-auto_update = false
+auto_update = true
 sample_ms = 1000
 overlay_secs = 6
 
@@ -97,7 +97,7 @@ Device-specific `@<chip-id>/...` entries override global ones. Choose **Follow h
 | --- | --- |
 | `listen = "127.0.0.1:7899"` | Loopback only (non-loopback addresses fail startup). If you change the port, pass the same address to clients via `suzu --host 127.0.0.1:7900 state`. |
 | `ignored_ports = ["COM7"]` | Exclude ports from USB discovery. Matches the exact port name returned by the OS (case-insensitive on Windows like `COM7`, case-sensitive on Unix like `/dev/ttyUSB0` or `/dev/cuaU0`; symlinks such as `/dev/serial/by-id/...` are not resolved). |
-| `auto_update = false` | Disable automatic firmware updates on confirmed ESP displays (`serve --no-auto-update` also disables them for one run). |
+| `auto_update = true` | Confirmed ESP displays install newer firmware by default. Set `false` to opt out or use `serve --no-auto-update` for one run. |
 | `devices_dir = "/opt/my-boards"` | Load an extra directory of [board packs](bring-your-own-device.md). Only point this at firmware you trust. |
 
 `suzu serve --no-ui` turns off `/app/*` while keeping `/api/v1/*` active (CLI-only flag; see [operations and security](operations.md) for passing flags to installed services). For remote viewing, `suzu pulse user@server` opens a non-interactive SSH local port forward (`-L`), so configure key-based SSH login, ensure `AllowTcpForwarding` is enabled on the remote host, and run `suzu serve` there first.
