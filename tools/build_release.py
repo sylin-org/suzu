@@ -46,9 +46,15 @@ WIN_PKG_DIR = REPO_ROOT / "packaging" / "windows"
 
 DOCKER_IMAGE = "rust:slim-bookworm"
 DOCKER_CARGO_VOL = "suzu-build-cargo-registry"
-FREEBSD_RELEASE = "15.0-RELEASE"
-FREEBSD_BASE_SHA256 = "ac0c933cc02ee8af4da793f551e4a9a15cdcf0e67851290b1e8c19dd6d30bba8"
-FREEBSD_BUILDER_IMAGE = "suzu-freebsd-builder:15.0"
+# Pin the amd64 base.txz entry from the release MANIFEST. All mirrors must agree.
+FREEBSD_RELEASE = "15.1-RELEASE"
+FREEBSD_BASE_SHA256 = "3768988b151c20f965679062b065c63a977d6bbb9f47fd83695ec2c40790c18f"
+FREEBSD_BASE_URLS = (
+    f"https://download.freebsd.org/releases/amd64/{FREEBSD_RELEASE}/base.txz",
+    f"https://mirror.csclub.uwaterloo.ca/FreeBSD/releases/amd64/amd64/{FREEBSD_RELEASE}/base.txz",
+    f"https://archive.freebsd.org/old-releases/amd64/{FREEBSD_RELEASE}/base.txz",
+)
+FREEBSD_BUILDER_IMAGE = f"suzu-freebsd-builder:{FREEBSD_RELEASE}"
 FREEBSD_SYSROOT_VOL = "suzu-freebsd-sysroot"
 
 ALL_TARGETS = (
@@ -204,8 +210,8 @@ def ensure_docker() -> str:
     docker = shutil.which("docker")
     if not docker:
         raise RuntimeError(
-            "Docker is required for Linux cross-builds (`linux-x86_64`, `linux-i686`, `linux-aarch64`). "
-            "Install Docker Desktop or pass `--native` on a matching Linux host."
+            "Docker is required for Linux and FreeBSD cross-builds. "
+            "Install Docker or pass `--native` on a matching host."
         )
     return docker
 
@@ -357,26 +363,16 @@ def build_freebsd_docker(keep_docker_cache: bool) -> Path:
     ensure_freebsd_builder_image(docker)
     out_name = "suzu-freebsd-x86_64"
     triple = "x86_64-unknown-freebsd"
-    sysroot_url = f"https://archive.freebsd.org/old-releases/amd64/{FREEBSD_RELEASE}/base.txz"
-    marker = f"/freebsd-sysroot/.ready-{FREEBSD_RELEASE}"
-
     inner = (
         "set -euo pipefail; "
-        f'if [ ! -f "{marker}" ]; then '
-        f'  echo "==> Caching FreeBSD {FREEBSD_RELEASE} amd64 sysroot libraries (one-time)..."; '
-        "  mkdir -p /freebsd-sysroot; "
-        f'  curl --retry 2 -fsSL "{sysroot_url}" -o /tmp/base.txz; '
-        f'  echo "{FREEBSD_BASE_SHA256}  /tmp/base.txz" | sha256sum -c -; '
-        "  tar -xJf /tmp/base.txz -C /freebsd-sysroot ./lib ./usr/lib ./usr/include; "
-        f'  touch "{marker}"; '
-        "fi; "
+        'bash tools/freebsd_sysroot.sh /freebsd-cache /freebsd-sysroot "$@"; '
         'printf \'#!/bin/sh\\nexec clang --target=x86_64-unknown-freebsd15 --sysroot=/freebsd-sysroot -fuse-ld=lld "$@"\\n\' > /tmp/freebsd-cc; '
         "chmod +x /tmp/freebsd-cc; "
         "CARGO_TARGET_X86_64_UNKNOWN_FREEBSD_LINKER=/tmp/freebsd-cc "
         'RUSTFLAGS="-C strip=symbols" '
-        "CARGO_TARGET_DIR=/build-target "
+        f"CARGO_TARGET_DIR=/build-target/{FREEBSD_BASE_SHA256} "
         f"cargo build --release --locked --target {triple}; "
-        f"cp /build-target/{triple}/release/suzu /out/{out_name}; "
+        f"cp /build-target/{FREEBSD_BASE_SHA256}/{triple}/release/suzu /out/{out_name}; "
         f"chmod 0755 /out/{out_name}"
     )
 
@@ -393,12 +389,18 @@ def build_freebsd_docker(keep_docker_cache: bool) -> Path:
             "-v",
             "suzu-build-target-freebsd-x86_64:/build-target",
             "-v",
-            f"{FREEBSD_SYSROOT_VOL}:/freebsd-sysroot",
+            f"{FREEBSD_SYSROOT_VOL}:/freebsd-cache",
         ])
+    else:
+        # Release runners restore only the compressed archive, never a ready marker.
+        cache = TARGET_DIR / "freebsd"
+        cache.mkdir(parents=True, exist_ok=True)
+        vol_args.extend(["-v", f"{cache}:/freebsd-cache"])
 
     print(f"==> Building freebsd-x86_64 in Docker ({FREEBSD_BUILDER_IMAGE}, FreeBSD {FREEBSD_RELEASE})...")
     subprocess.run(
-        [docker, "run", "--rm", *vol_args, "-w", "/src", FREEBSD_BUILDER_IMAGE, "bash", "-c", inner],
+        [docker, "run", "--rm", *vol_args, "-w", "/src", FREEBSD_BUILDER_IMAGE,
+         "bash", "-c", inner, "build-freebsd", FREEBSD_BASE_SHA256, *FREEBSD_BASE_URLS],
         check=True,
     )
     dst = DIST_DIR / out_name
