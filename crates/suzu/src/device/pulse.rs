@@ -631,6 +631,15 @@ fn run_terminal(mut model: PulseModel, mut update: impl FnMut(&mut PulseModel)) 
 }
 
 async fn sse_reader(host_addr: String, tx: mpsc::Sender<SseMsg>, forwarded: bool) {
+    sse_reader_with_timeout(host_addr, tx, forwarded, Duration::from_secs(25)).await;
+}
+
+async fn sse_reader_with_timeout(
+    host_addr: String,
+    tx: mpsc::Sender<SseMsg>,
+    forwarded: bool,
+    read_timeout: Duration,
+) {
     let mut refused = 0;
     let clean_host = host_addr
         .trim_start_matches("http://")
@@ -647,38 +656,33 @@ async fn sse_reader(host_addr: String, tx: mpsc::Sender<SseMsg>, forwarded: bool
             if write_half.write_all(req.as_bytes()).await.is_ok() {
                 let mut reader = BufReader::new(read_half);
                 let mut line = String::new();
-                // Skip HTTP response headers until blank line.
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) if line == "\r\n" || line == "\n" => break,
-                        Ok(_) => {}
-                    }
-                }
+                let mut reading_headers = true;
                 let mut event_name = String::new();
                 let mut data_buf = String::new();
                 loop {
                     line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let trimmed = line.trim_end_matches(['\r', '\n']);
-                            if trimmed.is_empty() {
-                                if !data_buf.is_empty() {
-                                    dispatch_sse(&event_name, &data_buf, &tx).await;
-                                }
-                                event_name.clear();
-                                data_buf.clear();
-                            } else if let Some(ev) = trimmed.strip_prefix("event:") {
-                                event_name = ev.trim().to_string();
-                            } else if let Some(d) = trimmed.strip_prefix("data:") {
-                                if !data_buf.is_empty() {
-                                    data_buf.push('\n');
-                                }
-                                data_buf.push_str(d.trim_start());
-                            }
+                    match tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await {
+                        Ok(Ok(0) | Err(_)) | Err(_) => break,
+                        Ok(Ok(_)) if reading_headers => {
+                            reading_headers = line != "\r\n" && line != "\n";
+                            continue;
                         }
+                        Ok(Ok(_)) => {}
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        if !data_buf.is_empty() {
+                            dispatch_sse(&event_name, &data_buf, &tx).await;
+                        }
+                        event_name.clear();
+                        data_buf.clear();
+                    } else if let Some(ev) = trimmed.strip_prefix("event:") {
+                        event_name = ev.trim().to_string();
+                    } else if let Some(d) = trimmed.strip_prefix("data:") {
+                        if !data_buf.is_empty() {
+                            data_buf.push('\n');
+                        }
+                        data_buf.push_str(d.trim_start());
                     }
                 }
             }
@@ -1289,6 +1293,38 @@ mod tests {
         #[cfg(windows)]
         cmd.args(["-n", "11", "127.0.0.1"]).stdout(Stdio::null());
         Ok(cmd.kill_on_drop(true).spawn()?)
+    }
+
+    #[tokio::test]
+    async fn incomplete_headers_disconnect_on_eof_or_one_read_timeout() {
+        for close in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let (tx, mut rx) = mpsc::channel(2);
+            let task = tokio::spawn(sse_reader_with_timeout(
+                addr,
+                tx,
+                false,
+                Duration::from_millis(600),
+            ));
+            let (mut peer, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n")
+                .await
+                .unwrap();
+            let deadline = if close {
+                peer.shutdown().await.unwrap();
+                Duration::from_millis(400)
+            } else {
+                // A second read timeout in the SSE body would take 1200 ms.
+                Duration::from_millis(1000)
+            };
+            let message = tokio::time::timeout(deadline, rx.recv()).await;
+            task.abort();
+            assert!(matches!(message, Ok(Some(SseMsg::Disconnected))));
+        }
     }
 
     #[tokio::test]

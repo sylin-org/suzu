@@ -262,6 +262,9 @@ struct Entry {
 struct Inner {
     host_name: String,
     entries: BTreeMap<String, Entry>,
+    // Keep producer cancellations separate from routine wrapper completions.
+    cleared_runs: BTreeMap<String, Instant>,
+    completed_runs: VecDeque<String>,
     activities: BTreeMap<String, Activity>,
     badges: Vec<BadgeEntry>,
     overlay: Option<OverlayEvent>,
@@ -272,6 +275,73 @@ struct Inner {
 }
 
 impl Inner {
+    fn remember_completion(&mut self, key: String) {
+        if self.completed_runs.len() >= MAX_ACTIVITIES * 2 {
+            self.completed_runs.pop_front();
+        }
+        self.completed_runs.push_back(key);
+    }
+
+    fn clear_id(&mut self, id: &str) -> bool {
+        let removed: Vec<_> = self
+            .activities
+            .iter()
+            .filter(|(_, a)| a.id == id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let changed = !removed.is_empty();
+        for k in removed {
+            self.activities.remove(&k);
+            if k != id {
+                // At most 10 s between heartbeats. Allow two missed reports.
+                self.cleared_runs
+                    .insert(k, Instant::now() + Duration::from_secs(30));
+            }
+        }
+        changed
+    }
+
+    fn push_event(
+        &mut self,
+        level: EventLevel,
+        key: &str,
+        clean: String,
+        now: Instant,
+        at_unix_ms: u64,
+    ) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+
+        let ring = Arc::make_mut(&mut self.recent_events);
+        if ring.len() >= MAX_EVENT_RING {
+            ring.pop_front();
+        }
+        ring.push_back(LogEntry {
+            seq,
+            level,
+            key: key.to_string(),
+            text: clean.clone(),
+            at_unix_ms,
+        });
+
+        let should_preempt = match &self.overlay {
+            None => true,
+            Some(active) => active.expires_at <= now || level >= active.level,
+        };
+        if should_preempt {
+            self.overlay = Some(OverlayEvent {
+                seq,
+                level,
+                key: key.to_string(),
+                text: clean,
+                at_unix_ms,
+                expires_at: now + self.overlay_duration,
+            });
+        }
+
+        seq
+    }
+
     fn activity_ttl(&self) -> Duration {
         let secs = self
             .ttl_rules
@@ -387,7 +457,10 @@ impl SnapshotStore {
             },
         );
         for (k, v) in initial_keys {
-            if !is_reserved_badge_key(k) && validate_key(k).is_ok() && v.len() <= MAX_VALUE_BYTES {
+            if !is_reserved_badge_key(k)
+                && validate_key(k).is_ok()
+                && let Ok(v) = normalized_value(k, v)
+            {
                 entries.insert(
                     k.clone(),
                     Entry {
@@ -400,6 +473,8 @@ impl SnapshotStore {
         let inner = Inner {
             host_name,
             entries,
+            cleared_runs: BTreeMap::new(),
+            completed_runs: VecDeque::new(),
             activities: BTreeMap::new(),
             badges: Vec::new(),
             overlay: None,
@@ -452,8 +527,8 @@ impl SnapshotStore {
             if is_reserved_badge_key(key) {
                 return Err("badge.active is reserved; use the badge command");
             }
-            if value.is_some_and(|v| v.len() > MAX_VALUE_BYTES) {
-                return Err("value too long");
+            if let Some(v) = value {
+                normalized_value(key, v)?;
             }
             if updates[..idx].iter().any(|(other, _)| *other == key) {
                 return Err("duplicate key");
@@ -477,7 +552,7 @@ impl SnapshotStore {
                 changed |= guard.entries.remove(key).is_some();
                 continue;
             };
-            let clean = sanitize_value(value);
+            let clean = sanitize_value(normalized_value(key, value)?);
             let expires_at = ttl_for(&guard.ttl_rules, key).map(|ttl| now + ttl);
             match guard.entries.get_mut(key) {
                 Some(entry) => {
@@ -522,36 +597,7 @@ impl SnapshotStore {
         }
         let clean = sanitize_value(text);
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let seq = guard.next_seq;
-        guard.next_seq += 1;
-
-        let ring = Arc::make_mut(&mut guard.recent_events);
-        if ring.len() >= MAX_EVENT_RING {
-            ring.pop_front();
-        }
-        ring.push_back(LogEntry {
-            seq,
-            level,
-            key: key.to_string(),
-            text: clean.clone(),
-            at_unix_ms,
-        });
-
-        let should_preempt = match &guard.overlay {
-            None => true,
-            Some(active) => active.expires_at <= now || level >= active.level,
-        };
-        if should_preempt {
-            guard.overlay = Some(OverlayEvent {
-                seq,
-                level,
-                key: key.to_string(),
-                text: clean,
-                at_unix_ms,
-                expires_at: now + guard.overlay_duration,
-            });
-        }
-
+        let seq = guard.push_event(level, key, clean, now, at_unix_ms);
         let snap = guard.build_snapshot(now);
         let _ = self.tx.send_replace(snap);
         Ok(seq)
@@ -588,15 +634,7 @@ impl SnapshotStore {
         {
             return Err("percentage must be 0..=100");
         }
-        let clean_label = {
-            let s = sanitize_value(label);
-            let t = s.trim();
-            if t.is_empty() {
-                id.to_string()
-            } else {
-                t.to_string()
-            }
-        };
+        let clean_label = activity_label(id, label);
 
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
         // Drop already-expired activities before checking capacity.
@@ -620,6 +658,78 @@ impl SnapshotStore {
         let snap = guard.build_snapshot(now);
         let _ = self.tx.send_replace(snap);
         Ok(())
+    }
+
+    /// A wrapper supplies its label on each heartbeat so daemon restarts
+    /// need no persistent queue. Never promote a renewal over another job.
+    pub fn report_run(
+        &self,
+        id: &str,
+        owner: &str,
+        action: &str,
+        text: &str,
+    ) -> Result<u64, &'static str> {
+        validate_key(id)?;
+        if id.starts_with('@')
+            || owner.is_empty()
+            || owner.len() > 64
+            || !owner.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            || text.len() > MAX_VALUE_BYTES
+        {
+            return Err("invalid run report");
+        }
+        // '/' cannot occur in an unscoped producer key.
+        let key = format!("{id}/{owner}");
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        let now = Instant::now();
+        guard.cleared_runs.retain(|_, until| *until > now);
+        if guard.cleared_runs.contains_key(&key) || guard.completed_runs.contains(&key) {
+            return Err("run cleared");
+        }
+        let ttl = guard.activity_ttl();
+        match action {
+            "running" => {
+                guard.activities.retain(|_, a| a.expires_at > now);
+                if let Some(existing) = guard.activities.get_mut(&key) {
+                    existing.expires_at = now + ttl;
+                } else {
+                    // Reserve space for a future explicit clear without ever
+                    // evicting another cancellation during its heartbeat window.
+                    if guard.activities.len() >= MAX_ACTIVITIES
+                        || guard.activities.len() + guard.cleared_runs.len() >= MAX_ACTIVITIES * 4
+                    {
+                        return Err("too many concurrent activities");
+                    }
+                    guard.activities.insert(
+                        key,
+                        Activity {
+                            id: id.into(),
+                            label: activity_label(id, text),
+                            pct: None,
+                            state: ActivityState::Running,
+                            updated_at: now,
+                            updated_unix_ms: unix_now_ms(),
+                            expires_at: now + ttl,
+                        },
+                    );
+                }
+            }
+            "clear" | "done" | "fail" => {
+                guard.activities.remove(&key);
+                guard.remember_completion(key);
+                if action != "clear" {
+                    let level = if action == "done" {
+                        EventLevel::Ok
+                    } else {
+                        EventLevel::Error
+                    };
+                    guard.push_event(level, id, sanitize_value(text), now, unix_now_ms());
+                }
+            }
+            _ => return Err("invalid run action"),
+        }
+        self.tx.send_replace(guard.build_snapshot(now));
+        Ok((ttl.as_millis() as u64 / 3).clamp(250, 10000))
     }
 
     /// Extend only the lifetime. A heartbeat is neither a state change nor
@@ -649,7 +759,7 @@ impl SnapshotStore {
     pub fn clear_activity_at(&self, id: &str, now: Instant) -> Result<bool, &'static str> {
         validate_key(id)?;
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let removed = guard.activities.remove(id).is_some();
+        let removed = guard.clear_id(id);
         if removed {
             let snap = guard.build_snapshot(now);
             let _ = self.tx.send_replace(snap);
@@ -681,37 +791,9 @@ impl SnapshotStore {
         }
         let clean = sanitize_value(text);
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        guard.activities.remove(id);
+        guard.clear_id(id);
 
-        let seq = guard.next_seq;
-        guard.next_seq += 1;
-        let ring = Arc::make_mut(&mut guard.recent_events);
-        if ring.len() >= MAX_EVENT_RING {
-            ring.pop_front();
-        }
-        ring.push_back(LogEntry {
-            seq,
-            level,
-            key: id.to_string(),
-            text: clean.clone(),
-            at_unix_ms,
-        });
-
-        let should_preempt = match &guard.overlay {
-            None => true,
-            Some(active) => active.expires_at <= now || level >= active.level,
-        };
-        if should_preempt {
-            guard.overlay = Some(OverlayEvent {
-                seq,
-                level,
-                key: id.to_string(),
-                text: clean,
-                at_unix_ms,
-                expires_at: now + guard.overlay_duration,
-            });
-        }
-
+        let seq = guard.push_event(level, id, clean, now, at_unix_ms);
         let snap = guard.build_snapshot(now);
         let _ = self.tx.send_replace(snap);
         Ok(seq)
@@ -856,7 +938,7 @@ pub fn validate_key(key: &str) -> Result<(), &'static str> {
             || s.len() > 64
             || !s
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
     {
         return Err("invalid device scope");
     }
@@ -876,9 +958,53 @@ pub fn validate_key(key: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+pub fn normalized_value<'a>(key: &str, value: &'a str) -> Result<&'a str, &'static str> {
+    if value.is_empty() || value.contains('\0') {
+        return Err("empty or NUL value; use del to remove a key");
+    }
+    if value.len() > MAX_VALUE_BYTES {
+        return Err("value too long");
+    }
+    match split_scope(key).1 {
+        "cfg.quiet" => match value {
+            "true" | "on" | "1" => Ok("1"),
+            "false" | "off" | "0" => Ok("0"),
+            _ => Err("invalid quiet setting"),
+        },
+        "cfg.rotation" if !matches!(value, "0" | "90" | "180" | "270") => Err("invalid rotation"),
+        "cfg.brightness"
+            if !value.bytes().all(|b| b.is_ascii_digit()) || value.parse::<u8>().is_err() =>
+        {
+            Err("invalid brightness")
+        }
+        "cfg.face"
+            if value.len() > 32
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+        {
+            Err("invalid face")
+        }
+        _ => Ok(value),
+    }
+}
+
+fn activity_label(id: &str, text: &str) -> String {
+    match sanitize_value(text).trim() {
+        "" => id.to_owned(),
+        label => label.to_owned(),
+    }
+}
+
 fn sanitize_value(s: &str) -> String {
     s.chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\0') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -907,6 +1033,88 @@ mod tests {
             Duration::from_secs(6),
             &BTreeMap::new(),
         )
+    }
+
+    #[test]
+    fn scope_quiet_and_empty_values_are_consistent() {
+        let store = test_store();
+        store.set("@Unit.1/cfg.quiet", "on").unwrap();
+        assert_eq!(
+            store.current().resolved_for_device("Unit.1")["cfg.quiet"],
+            "1"
+        );
+        assert!(
+            !store
+                .current()
+                .resolved_for_device("unit.1")
+                .contains_key("cfg.quiet")
+        );
+        for value in ["true", "on", "1"] {
+            store.set("cfg.quiet", value).unwrap();
+            assert!(store.current().view_at(Instant::now()).quiet);
+        }
+        for value in ["", "\0", "no\0way"] {
+            assert!(store.set("sys.cpu", value).is_err());
+        }
+        assert!(store.set("cfg.rotation", "45").is_err());
+        assert!(store.set("cfg.brightness", "256").is_err());
+    }
+
+    #[test]
+    fn run_labels_are_trimmed_and_fall_back_to_the_id() {
+        for (text, expected) in [
+            ("", "build"),
+            (" \t\n\r\0 ", "build"),
+            ("  step\none  ", "step one"),
+        ] {
+            let store = test_store();
+            store.report_run("build", "aa", "running", text).unwrap();
+            assert_eq!(store.current().activity.as_ref().unwrap().0.label, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_clear_survives_unrelated_completions() {
+        let store = test_store();
+        store.report_run("build", "aa", "running", "one").unwrap();
+        store.clear_activity("build").unwrap();
+        for i in 0..MAX_ACTIVITIES * 3 {
+            store
+                .report_run("other", &format!("{i:x}"), "done", "")
+                .unwrap();
+        }
+        assert_eq!(
+            store.report_run("build", "aa", "running", "one"),
+            Err("run cleared")
+        );
+        assert!(store.current().activity.is_none());
+    }
+
+    #[test]
+    fn wrapper_heartbeats_recover_and_never_finish_a_different_owner() {
+        let store = test_store();
+        let report = |owner, action, label| store.report_run("build", owner, action, label);
+        report("aa", "running", "one").unwrap();
+        report("bb", "running", "two").unwrap();
+        report("aa", "running", "one").unwrap();
+        assert_eq!(store.current().activity.as_ref().unwrap().0.label, "two");
+        report("aa", "done", "done").unwrap();
+        assert_eq!(store.current().activity.as_ref().unwrap().0.label, "two");
+        store.sweep_at(Instant::now() + Duration::from_secs(60));
+        assert!(store.current().activity.is_none());
+        report("bb", "running", "two").unwrap();
+        assert_eq!(store.current().activity.as_ref().unwrap().0.label, "two");
+        store.clear_activity("build").unwrap();
+        assert!(report("bb", "running", "two").is_err());
+        assert!(store.current().activity.is_none());
+        let restarted = test_store();
+        restarted
+            .report_run("build", "cc", "running", "job")
+            .unwrap();
+        assert_eq!(
+            restarted.current().activity.as_ref().unwrap().0.label,
+            "job"
+        );
     }
 
     #[test]

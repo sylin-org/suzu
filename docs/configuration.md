@@ -15,7 +15,7 @@ Open [service info](http://127.0.0.1:7899/api/v1/info) on the host and check `co
 | Linux OpenRC or runit service | `/var/lib/suzu/suzu.toml` |
 | FreeBSD rc.d service | `/var/db/suzu/suzu.toml` |
 
-Suzu saves changes by writing `suzu.toml.tmp` next to the config and renaming it into place, so the service user needs write access to that directory. Saving rewrites the file cleanly from the running configuration without preserving comments or custom formatting. If you edit `suzu.toml` by hand, restart the service before making dashboard or physical-button changes. On a read-only config directory, dashboard edits still apply in RAM and return HTTP `500` (`applied: true`, `saved: false`), while physical button presses apply in RAM and log the save error to stderr.
+The dashboard and physical buttons patch the selected entries in the latest TOML file. Unrelated manual edits and comments survive. Suzu compares edited settings with the last saved values and reports a conflict if the same field changed on disk. Suzu can create a first config file. If a previously loaded or saved file disappears, it reports a save error and keeps the change in RAM. Successful saves write a temporary file next to the original and publish it atomically. Restart to load manual changes. On a read-only config directory, dashboard edits still apply in RAM and return HTTP `500` (`applied: true`, `saved: false`), while physical button presses apply in RAM and log the save error to stderr.
 
 ## Example
 
@@ -60,16 +60,16 @@ Suzu treats `overlay`, `overlayfs`, `composefs`, `squashfs`, `erofs` and `iso966
 ## Readings and alerts
 
 - `sample_ms` defaults to 1000 and is clamped to 250 to 60000 milliseconds. Suzu refreshes disk usage roughly every 10 seconds. Development builds on Linux also refresh after block device events. GPU readings depend on Windows performance counters or Linux driver support, including optional `nvidia-smi`.
-- All four warning thresholds default to 90%. Once a reading hits or passes its threshold, it immediately sets a hot indicator. With 5 percentage points of hysteresis, a 90% threshold clears at 85% or below (in the example above, disk usage clears at 80%).
+- The sample interval must be shorter than each effective system metric TTL. With alerts enabled, each threshold must be 1–100 and greater than the hysteresis setting. All four thresholds default to 90%. Once a reading hits or passes its threshold, it immediately sets a hot indicator. With 5 percentage points of hysteresis, a 90% threshold clears at 85% or below (in the example above, disk usage clears at 80%).
 - Set `enabled = false` under `[alerts]` to disable threshold indicators. The older `hold_secs` and `cooldown_secs` fields still parse but have had no effect since 0.4.0; scripts can still send explicit timed events.
-- `overlay_secs` sets the event duration for the host, browser, and Pulse from 1 to 60 seconds. Bundled USB firmware always times each event locally for 6 seconds.
+- `overlay_secs` sets the event duration for the host, browser, and Pulse from 1 to 60 seconds. Current USB firmware receives the time remaining. Older firmware displays each event for 6 seconds.
 
 ## Expiry and preferences
 
 The `[ttl_secs]` table maps key prefixes to lifetimes in seconds (each value is clamped to 1 to 86400 seconds). Defining `[ttl_secs]` replaces the default map (`"sys." = 10`, `"progress." = 30`, `"badge." = 600`, `"*" = 3600`), so include any defaults you want to keep. `cfg.*` and `host.name` are always permanent regardless of `[ttl_secs]`.
 
 - Regular `set` metrics use the longest matching prefix (with `"*"` as fallback, defaulting to 3600 s).
-- `progress` activities read only the exact `"progress."` key (default 30 s; sub-prefixes like `"progress.backup."` are not used). Keep `"progress."` longer than the 10-second refresh interval used by `suzu run`.
+- `progress` activities read only the exact `"progress."` key (default 30 s; sub-prefixes like `"progress.backup."` are not used). `suzu run` refreshes at one third of this lifetime, up to 10 seconds between reports.
 - `badge` entries read only the exact `"badge."` key (default 600 s; sub-prefixes are not used). Each renewal resets that timer.
 
 Live readings, activities, badges, and the last 50 events stay in RAM. `suzu quiet on` and `suzu set` only change the running session; for persistent defaults or per-display overrides, use `[keys]` with the chip ID from `suzu list`:
@@ -89,7 +89,7 @@ All values in `[keys]` are strings:
 - `cfg.brightness`: `"0"` to `"255"` (raw firmware scale; the dashboard displays `0` to `100%`)
 - `cfg.face`: a face ID supported by the board (`slate`, `aurora`, `spark`, `focus`, `lake`)
 
-Device-specific `@<chip-id>/...` entries override global ones. Dashboard changes and physical button presses save to `[keys]` automatically. The browser stores its own UI theme preferences locally.
+Device-specific `@<chip-id>/...` entries override global ones. Choose **Follow host** for quiet mode to remove the per-device setting. Dashboard changes and physical button presses save to `[keys]` automatically. The browser stores its own UI theme preferences locally.
 
 ## Connections and devices
 
@@ -97,7 +97,7 @@ Device-specific `@<chip-id>/...` entries override global ones. Dashboard changes
 | --- | --- |
 | `listen = "127.0.0.1:7899"` | Loopback only (non-loopback addresses fail startup). If you change the port, pass the same address to clients via `suzu --host 127.0.0.1:7900 state`. |
 | `ignored_ports = ["COM7"]` | Exclude ports from USB discovery. Matches the exact port name returned by the OS (case-insensitive on Windows like `COM7`, case-sensitive on Unix like `/dev/ttyUSB0` or `/dev/cuaU0`; symlinks such as `/dev/serial/by-id/...` are not resolved). |
-| `auto_update = false` | Disable automatic firmware updates on confirmed boards (`serve --no-auto-update` also disables them for one run). |
+| `auto_update = false` | Disable automatic firmware updates on confirmed ESP displays (`serve --no-auto-update` also disables them for one run). |
 | `devices_dir = "/opt/my-boards"` | Load an extra directory of [board packs](bring-your-own-device.md). Only point this at firmware you trust. |
 
 `suzu serve --no-ui` turns off `/app/*` while keeping `/api/v1/*` active (CLI-only flag; see [operations and security](operations.md) for passing flags to installed services). For remote viewing, `suzu pulse user@server` opens a non-interactive SSH local port forward (`-L`), so configure key-based SSH login, ensure `AllowTcpForwarding` is enabled on the remote host, and run `suzu serve` there first.

@@ -31,12 +31,19 @@ pub struct InstallOptions {
     pub dry_run: bool,
     pub uninstall: bool,
     pub user: Option<String>,
+    pub import_config: Option<std::path::PathBuf>,
+    pub use_default_config: bool,
     pub no_service: bool,
     pub service: bool,
     pub auto_start: bool,
 }
 
 pub fn run(opts: InstallOptions) -> Result<ExitCode> {
+    #[cfg(not(target_os = "linux"))]
+    anyhow::ensure!(
+        opts.import_config.is_none() && !opts.use_default_config,
+        "--import-config and --use-default-config are Linux only"
+    );
     let stdin = io::stdin();
     let mut reader = stdin.lock();
     let mut out = io::stdout();
@@ -87,6 +94,12 @@ fn build_sudo_args(exe: &Path, target_user: &str, opts: &InstallOptions) -> Vec<
         target_user.to_string(),
         "--yes".to_string(),
     ];
+    if let Some(path) = &opts.import_config {
+        args.extend(["--import-config".into(), path.display().to_string()]);
+    }
+    if opts.use_default_config {
+        args.push("--use-default-config".to_string());
+    }
     if opts.no_service {
         args.push("--no-service".to_string());
     }
@@ -217,6 +230,8 @@ mod tests {
             dry_run: false,
             uninstall: false,
             user: None,
+            import_config: None,
+            use_default_config: false,
             no_service: true,
             service: false,
             auto_start: false,

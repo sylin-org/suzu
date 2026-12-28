@@ -258,6 +258,12 @@ fn format_linux_plan(env: &LinuxEnv, opts: &InstallOptions) -> String {
         ));
         step += 1;
 
+        if let Some(path) = &opts.import_config {
+            lines.push(format!(
+                "  Import {} only if the service config is absent.",
+                path.display()
+            ));
+        }
         if !opts.no_service {
             match env.init {
                 LinuxInit::Systemd => {
@@ -321,6 +327,7 @@ fn inspect_linux_env(opts: &InstallOptions) -> Result<LinuxEnv> {
         .user
         .clone()
         .or_else(|| std::env::var("SUDO_USER").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("DOAS_USER").ok().filter(|s| !s.is_empty()))
         .or_else(|| command_stdout("id", &["-un"]).map(|s| s.trim().to_string()))
         .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "root".to_string());
@@ -354,7 +361,22 @@ pub(super) fn run_linux(
     }
 
     if !env.is_root {
-        let sudo_args = build_sudo_args(&env.current_exe, &env.target_user, opts);
+        let mut elevated = opts.clone();
+        // Inspect the actual invoking account before sudo/doas removes XDG.
+        // Never infer another account's policy from the caller's environment.
+        if !opts.no_service
+            && !opts.uninstall
+            && !opts.dry_run
+            && opts.import_config.is_none()
+            && command_stdout("id", &["-un"]).is_some_and(|s| s.trim() == env.target_user)
+            && let Some(source) = suzu::config::Config::default_path()
+            && let Some(dest) = service_path(env.init, &env.target_user)
+            && !dest.exists()
+        {
+            check_user_policy(&dest, &source)?;
+            elevated.use_default_config = true;
+        }
+        let sudo_args = build_sudo_args(&env.current_exe, &env.target_user, &elevated);
         let elevator = if command_exists("sudo") {
             Some("sudo")
         } else if command_exists("doas") {
@@ -430,6 +452,152 @@ pub(super) fn run_linux(
     Ok(ExitCode::SUCCESS)
 }
 
+fn service_path(init: LinuxInit, user: &str) -> Option<PathBuf> {
+    match init {
+        LinuxInit::Systemd => Some(Path::new("/var/lib/suzu").join(user).join("suzu.toml")),
+        LinuxInit::OpenRc | LinuxInit::Runit => Some("/var/lib/suzu/suzu.toml".into()),
+        LinuxInit::None => None,
+    }
+}
+
+fn check_user_policy(dest: &Path, user_file: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !user_file.try_exists()?,
+        "service uses {} but {} exists. Use --import-config {} to preserve hardware policy",
+        dest.display(),
+        user_file.display(),
+        user_file.display()
+    );
+    Ok(())
+}
+
+fn select_import(
+    dest: &Path,
+    user_file: &Path,
+    explicit: Option<&Path>,
+    defaults_confirmed: bool,
+) -> anyhow::Result<Option<String>> {
+    if dest.try_exists()? {
+        anyhow::ensure!(
+            explicit.is_none(),
+            "refusing to overwrite {}",
+            dest.display()
+        );
+        suzu::config::Config::load(Some(dest))?.0.listen_addr()?;
+        return Ok(None);
+    }
+    let Some(source) = explicit else {
+        check_user_policy(dest, user_file)?;
+        anyhow::ensure!(
+            defaults_confirmed,
+            "cannot determine the original XDG configuration for {} after elevation. Run suzu install as the target user, pass --import-config <path>, or explicitly choose --use-default-config",
+            dest.display()
+        );
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(source)?;
+    let cfg: suzu::config::Config = toml::from_str(&raw)?;
+    cfg.validate()?;
+    cfg.listen_addr()?;
+    Ok(Some(raw))
+}
+
+#[cfg(target_os = "linux")]
+fn setup_service_config(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Write) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, fchown};
+    let Some(dest) = service_path(env.init, &env.target_user) else {
+        anyhow::ensure!(
+            opts.import_config.is_none(),
+            "no supported init system for configuration import"
+        );
+        return Ok(());
+    };
+    let user = &env.target_user;
+    let passwd = command_stdout("getent", &["passwd", user])
+        .or_else(|| {
+            std::fs::read_to_string("/etc/passwd")
+                .ok()?
+                .lines()
+                .find(|s| s.split(':').next() == Some(user.as_str()))
+                .map(str::to_owned)
+        })
+        .context("cannot resolve service account home")?;
+    let parts: Vec<_> = passwd.trim().split(':').collect();
+    anyhow::ensure!(
+        parts.len() >= 7 && parts[0] == user && parts[5].starts_with('/'),
+        "invalid service account record"
+    );
+    let uid = parts[2].parse::<u32>()?;
+    let home = Path::new(parts[5]).join(".config/suzu/suzu.toml");
+    writeln!(out, "Service account {user}, config {}", dest.display())?;
+    if let Some(src) = &opts.import_config {
+        let meta = src.symlink_metadata()?;
+        anyhow::ensure!(
+            meta.is_file() && (meta.uid() == uid || meta.uid() == 0),
+            "import requires a regular file owned by root or {user}"
+        );
+    }
+    let defaults_confirmed = opts.use_default_config
+        || user == "root"
+            && std::env::var_os("SUDO_USER").is_none()
+            && std::env::var_os("DOAS_USER").is_none();
+    if user == "root"
+        && opts.import_config.is_none()
+        && !dest.try_exists()?
+        && let Some(root_config) = suzu::config::Config::default_path()
+    {
+        check_user_policy(&dest, &root_config)?;
+    }
+    let Some(raw) = select_import(
+        &dest,
+        &home,
+        opts.import_config.as_deref(),
+        defaults_confirmed,
+    )?
+    else {
+        return Ok(());
+    };
+    let parent = dest.parent().unwrap();
+    std::fs::create_dir_all(parent)?;
+    anyhow::ensure!(
+        parent.symlink_metadata()?.is_dir(),
+        "service directory must not be a symlink"
+    );
+    let tmp = parent.join(format!(".suzu-import-{}", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(raw.as_bytes())?;
+        fchown(&file, Some(uid), None)?;
+        file.sync_all()?;
+        std::fs::hard_link(&tmp, &dest)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(tmp);
+    result
+}
+
+fn activate_systemd(
+    unit: &str,
+    mut run: impl FnMut(&[&str]) -> anyhow::Result<()>,
+    status: impl FnOnce(&[&str]) -> Option<String>,
+) -> anyhow::Result<()> {
+    run(&["daemon-reload"])?;
+    run(&["enable", "--now", unit])?;
+    check_active(status(&["is-active", unit]), unit)
+}
+
+fn check_active(active: Option<String>, unit: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        active.as_deref().map(str::trim) == Some("active"),
+        "service {unit} failed to become active; inspect systemctl status {unit}"
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Write) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -440,20 +608,22 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
     let openrc_dest = Path::new("/etc/init.d/suzu");
     let unit_name = format!("suzu@{}.service", env.target_user);
 
-    // 1. Stop running service before replacing binary
-    match env.init {
-        LinuxInit::Systemd => {
-            let _ = run_cmd_quiet("systemctl", &["stop", &unit_name]);
+    if !opts.no_service {
+        setup_service_config(env, opts, out)?;
+        // 1. Stop running service before replacing binary
+        match env.init {
+            LinuxInit::Systemd => {
+                let _ = run_cmd_quiet("systemctl", &["stop", &unit_name]);
+            }
+            LinuxInit::OpenRc => {
+                let _ = run_cmd_quiet("rc-service", &["suzu", "stop"]);
+            }
+            LinuxInit::Runit => {
+                let _ = run_cmd_quiet("sv", &["down", "suzu"]);
+            }
+            LinuxInit::None => {}
         }
-        LinuxInit::OpenRc => {
-            let _ = run_cmd_quiet("rc-service", &["suzu", "stop"]);
-        }
-        LinuxInit::Runit => {
-            let _ = run_cmd_quiet("sv", &["down", "suzu"]);
-        }
-        LinuxInit::None => {}
     }
-
     // 2. Ensure suzu-hw group and serial group memberships
     if command_exists("groupadd") {
         let _ = run_cmd_quiet("groupadd", &["--system", "suzu-hw"]);
@@ -529,12 +699,12 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
                 std::fs::write(systemd_dest, SYSTEMD_UNIT_TEMPLATE)
                     .with_context(|| format!("failed to write {}", systemd_dest.display()))?;
                 std::fs::set_permissions(systemd_dest, std::fs::Permissions::from_mode(0o644))?;
-                run_cmd_checked("systemctl", &["daemon-reload"])?;
-                run_cmd_checked("systemctl", &["enable", "--now", &unit_name])?;
-                let active = command_stdout("systemctl", &["is-active", &unit_name])
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|| "started".to_string());
-                writeln!(out, "==> Service {unit_name}: {active}")?;
+                activate_systemd(
+                    &unit_name,
+                    |args| run_cmd_checked("systemctl", args),
+                    |args| command_stdout("systemctl", args),
+                )?;
+                writeln!(out, "==> Service {unit_name} active")?;
             }
             LinuxInit::OpenRc => {
                 let script = render_openrc_script(&env.target_user);
@@ -543,6 +713,7 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
                 std::fs::set_permissions(openrc_dest, std::fs::Permissions::from_mode(0o755))?;
                 run_cmd_checked("rc-update", &["add", "suzu", "default"])?;
                 run_cmd_checked("rc-service", &["suzu", "start"])?;
+                run_cmd_checked("rc-service", &["suzu", "status"])?;
                 writeln!(out, "==> OpenRC service suzu started")?;
             }
             LinuxInit::Runit => {
@@ -579,7 +750,7 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
                         "==> Enabled runit service /var/service/suzu (runsvdir starts it within 5s)"
                     )?;
                 } else {
-                    let _ = run_cmd_quiet("sv", &["up", "suzu"]);
+                    run_cmd_checked("sv", &["up", "suzu"])?;
                     writeln!(out, "==> runit service suzu started")?;
                 }
             }
@@ -645,6 +816,73 @@ fn group_exists(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activation_propagates_command_failures() {
+        for failure in 0..=3 {
+            let mut calls = 0;
+            let result = activate_systemd(
+                "unit",
+                |_| {
+                    calls += 1;
+                    anyhow::ensure!(calls != failure, "stub failed");
+                    Ok(())
+                },
+                |args| {
+                    assert_eq!(args, ["is-active", "unit"]);
+                    (failure != 3).then(|| "active".into())
+                },
+            );
+            assert_eq!(result.is_ok(), failure == 0);
+            assert_eq!(calls, if failure == 1 { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn service_activation_requires_success_and_preserves_policy() {
+        assert!(check_active(None, "unit").is_err());
+        assert!(check_active(Some("inactive".into()), "unit").is_err());
+        assert!(check_active(Some("active\n".into()), "unit").is_ok());
+        assert!(
+            service_path(LinuxInit::Systemd, "alice")
+                .unwrap()
+                .ends_with("alice/suzu.toml")
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dest) = (
+            tmp.path().join("user.toml"),
+            tmp.path().join("service.toml"),
+        );
+        // Direct elevation without a known XDG path cannot silently enable defaults.
+        assert!(
+            select_import(&dest, &src, None, false)
+                .unwrap_err()
+                .to_string()
+                .contains("--use-default-config")
+        );
+        let xdg = tmp.path().join("custom-xdg.toml");
+        std::fs::write(&xdg, "auto_update=false").unwrap();
+        assert!(check_user_policy(&dest, &xdg).is_err());
+        assert_eq!(
+            select_import(&dest, &src, Some(&xdg), false)
+                .unwrap()
+                .unwrap(),
+            "auto_update=false"
+        );
+        assert!(select_import(&dest, &src, None, true).unwrap().is_none());
+        let body = "auto_update = false\nignored_ports = ['ttyS0']\n";
+        std::fs::write(&src, body).unwrap();
+        assert!(select_import(&dest, &src, None, true).is_err());
+        assert_eq!(
+            select_import(&dest, &src, Some(&src), false)
+                .unwrap()
+                .unwrap(),
+            body
+        );
+        std::fs::write(&dest, body).unwrap();
+        assert!(select_import(&dest, &src, None, true).unwrap().is_none());
+        assert!(select_import(&dest, &src, Some(&src), false).is_err());
+    }
 
     #[test]
     fn udev_rules_have_modemmanager_ignore_and_no_world_write() {
@@ -722,6 +960,8 @@ mod tests {
             dry_run: true,
             uninstall: false,
             user: None,
+            import_config: None,
+            use_default_config: false,
             no_service: false,
             service: false,
             auto_start: false,

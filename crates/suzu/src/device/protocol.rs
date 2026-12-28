@@ -5,10 +5,15 @@ use std::collections::BTreeMap;
 /// Parsed `hi <chip-id> <board> <fw-ver> [key=val ...]` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HiMessage {
+    pub counted: bool,
+    pub evtms: bool,
     pub chip_id: String,
     pub board: String,
     pub fw_version: String,
     pub hz: Option<u16>,
+    pub entries: Option<usize>,
+    pub key: Option<usize>,
+    pub val: Option<usize>,
     pub max_line: Option<usize>,
     pub want: Option<Vec<String>>,
     pub faces: Option<Vec<String>>,
@@ -69,6 +74,13 @@ pub fn parse_device_cfg(line: &str) -> Option<DeviceConfigReport> {
 /// Logical frame dispatched from `composer` to a `device` handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceFrame {
+    CountedSnap(BTreeMap<String, String>),
+    TimedEvt {
+        level: String,
+        key: String,
+        text: String,
+        expires_at: std::time::Instant,
+    },
     Snap(BTreeMap<String, String>),
     Put {
         key: String,
@@ -114,15 +126,22 @@ pub fn parse_hi(line: &str) -> Option<HiMessage> {
         return None;
     }
     let mut hz = None;
+    let (mut entries, mut key, mut val) = (None, None, None);
     let mut max_line = None;
     let mut want = None;
     let mut faces = None;
 
+    let (mut counted, mut evtms) = (false, false);
     for token in parts {
         let Some((k, v)) = token.split_once('=') else {
             continue;
         };
         match k {
+            "entries" => entries = v.parse().ok().filter(|n| (1..=64).contains(n)),
+            "key" => key = v.parse().ok().filter(|n| (8..=64).contains(n)),
+            "val" => val = v.parse().ok().filter(|n| (16..=256).contains(n)),
+            "counted" => counted = v == "1",
+            "evtms" => evtms = v == "1",
             "hz" => {
                 if let Ok(n) = v.parse::<u16>()
                     && n > 0
@@ -160,6 +179,11 @@ pub fn parse_hi(line: &str) -> Option<HiMessage> {
     }
 
     Some(HiMessage {
+        entries,
+        key,
+        val,
+        counted,
+        evtms,
         chip_id,
         board,
         fw_version,
@@ -175,16 +199,37 @@ pub fn parse_hi(line: &str) -> Option<HiMessage> {
 pub fn encode_frame(frame: &DeviceFrame, max_line: usize) -> Vec<String> {
     let max_line = max_line.max(16);
     match frame {
-        DeviceFrame::Snap(entries) => {
-            let mut out = Vec::with_capacity(entries.len() + 2);
-            out.push("snap\n".into());
-            for (k, v) in entries {
-                if let Some(line) = fit_put(k, v, max_line) {
-                    out.push(line);
-                }
+        DeviceFrame::TimedEvt {
+            level,
+            key,
+            text,
+            expires_at,
+        } => {
+            let remaining = expires_at.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return vec![];
             }
-            out.push("end\n".into());
-            out
+            let ms = remaining.as_millis().clamp(1, 60000);
+            fit_evt(&format!("evtms {ms}"), level, key, text, max_line)
+                .into_iter()
+                .collect()
+        }
+        DeviceFrame::CountedSnap(entries) | DeviceFrame::Snap(entries) => {
+            let mut rows: Vec<_> = entries
+                .iter()
+                .filter_map(|(k, v)| fit_put(k, v, max_line))
+                .collect();
+            let header = if matches!(frame, DeviceFrame::CountedSnap(_)) {
+                for row in &mut rows {
+                    row.replace_range(..3, "row");
+                }
+                format!("snap {}\n", rows.len())
+            } else {
+                "snap\n".into()
+            };
+            rows.insert(0, header);
+            rows.push("end\n".into());
+            rows
         }
         DeviceFrame::Put { key, value } => fit_put(key, value, max_line).into_iter().collect(),
         DeviceFrame::Del { key } => {
@@ -195,9 +240,9 @@ pub fn encode_frame(frame: &DeviceFrame, max_line: usize) -> Vec<String> {
                 Vec::new()
             }
         }
-        DeviceFrame::Evt { level, key, text } => {
-            fit_evt(level, key, text, max_line).into_iter().collect()
-        }
+        DeviceFrame::Evt { level, key, text } => fit_evt("evt", level, key, text, max_line)
+            .into_iter()
+            .collect(),
         DeviceFrame::Id => vec!["id\n".into()],
         DeviceFrame::Bye => vec!["bye\n".into()],
         DeviceFrame::Boot => vec!["boot\n".into()],
@@ -212,17 +257,20 @@ fn fit_put(key: &str, value: &str, max_line: usize) -> Option<String> {
     }
     let budget = max_line - prefix.len() - 1;
     let fitted = truncate_utf8(value, budget);
+    if fitted.is_empty() || fitted.contains('\0') {
+        return None;
+    }
     Some(format!("{prefix}{fitted}\n"))
 }
 
-fn fit_evt(level: &str, key: &str, text: &str, max_line: usize) -> Option<String> {
+fn fit_evt(verb: &str, level: &str, key: &str, text: &str, max_line: usize) -> Option<String> {
     if text.is_empty() {
-        let line = format!("evt {level} {key}\n");
+        let line = format!("{verb} {level} {key}\n");
         return (line.len() <= max_line).then_some(line);
     }
-    let prefix = format!("evt {level} {key} ");
+    let prefix = format!("{verb} {level} {key} ");
     if prefix.len() + 1 > max_line {
-        let bare = format!("evt {level} {key}\n");
+        let bare = format!("{verb} {level} {key}\n");
         return (bare.len() <= max_line).then_some(bare);
     }
     let budget = max_line - prefix.len() - 1;
@@ -255,6 +303,22 @@ fn is_valid_token(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counted_snapshot_counts_only_representable_rows() {
+        let mut entries = BTreeMap::from([
+            ("key-too-long-for-the-line".into(), "1".into()),
+            ("empty".into(), String::new()),
+            ("nul".into(), "a\0b".into()),
+        ]);
+        assert_eq!(
+            encode_frame(&DeviceFrame::CountedSnap(entries.clone()), 16),
+            ["snap 0\n", "end\n"]
+        );
+        entries.insert("cpu".into(), "12".into());
+        let lines = encode_frame(&DeviceFrame::CountedSnap(entries), 16);
+        assert_eq!(lines, ["snap 1\n", "row cpu 12\n", "end\n"]);
+    }
 
     #[test]
     fn rejects_boot_noise_inside_hello_and_accepts_dev_versions() {

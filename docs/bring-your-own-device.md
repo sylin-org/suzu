@@ -97,7 +97,7 @@ For [RP2040 UF2 packs](../devices/rp2040-matrix/board.toml), set `flash_method =
 | `spi_attach` | bool | No | `false` | When `true`, sends ROM `SPI_ATTACH` and ramps baud rate to `460800` (set `true` on ESP32, `false` on ESP8266). |
 | `erase_workaround` | bool | No | `false` | Enables the esptool ESP8266 ROM sector-erase size workaround (`true` on ESP8266, `false` on ESP32). |
 | `post_reset_ms` | integer | No | `300` | Delay in ms after the post-flash hard reset pulse (`200` on ESP8266). |
-| `firmware` | string | Yes | Existing file in `<board-dir>/` | Validated for ESP image magic (`0xE9`, `>= 4096` bytes) or 512-byte UF2 block magic. |
+| `firmware` | string | Yes | Existing file in `<board-dir>/` | Must pass the same image validation as the flasher (see below). |
 | `firmware_version` | string | Yes | Strict `MAJOR.MINOR.PATCH` | Numeric semver used for `auto_update` comparisons and `--firmware-src` checks. |
 | `default_want` | string[] | Yes | Non-empty prefix list | Include `"badge."` if the board renders status badges. |
 | `default_hz` | integer | Yes | `1` to `60` | Default composer update rate in Hz. |
@@ -158,7 +158,7 @@ cargo run --locked -- boards --devices-dir devices
 cargo test --locked --all-targets
 ```
 
-`suzu validate` checks the `board.toml` schema, folder-name match, semver version, capability bounds, binary format magic (`0xE9` + `>= 4096` bytes for ESP, 512-byte UF2 block magic for RP2040), overlay loading, and (when `--firmware-src` is passed or `firmware/<board-id>/src/main.cpp` exists) verifies that `main.cpp` contains either the literal `"<board-id> <firmware_version>"` or both `"\"<board-id>\""` and `"\"<firmware_version>\""`.
+`suzu validate` checks the `board.toml` schema, folder-name match, semver version, capability bounds, firmware structure and checksums, overlay loading, and (when `--firmware-src` is passed or `firmware/<board-id>/src/main.cpp` exists) verifies that `main.cpp` contains either the literal `"<board-id> <firmware_version>"` or both `"\"<board-id>\""` and `"\"<firmware_version>\""`.
 
 #### Inspect the simulated wire transcript
 
@@ -167,6 +167,8 @@ Run `suzu validate <board-dir> --simulate` on one pack or pass the parent direct
 ```sh
 cargo run --locked --bin suzu -- validate devices --firmware-src firmware --simulate
 ```
+
+ESP checks cover the chip family, flash offset, segment boundaries, checksums and any appended image digest. The bundled T-Display layout requires a merged bootloader, partition table and application. The OLED layout requires the ESP8266 bootloader and application with the eboot size and CRC fields. For RP2040 use 512-byte UF2 blocks with distinct, aligned 256-byte flash pages and either no family flag or the RP2040 family ID.
 
 For each valid pack the simulator starts with a synthetic device `hi` and prints the host’s `snap` through `end`, followed by changes as a backup pauses for approval. Look for the warning, `id` and `bye`. The greeting can omit optional fields to fit a small line. Omitted capabilities come from the pack.
 

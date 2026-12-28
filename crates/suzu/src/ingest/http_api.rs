@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{FromRequest, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -55,6 +55,7 @@ pub fn unix_now_ms() -> u64 {
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/v1/info", get(handle_info))
+        .route("/api/v1/run", post(handle_run))
         .route("/api/v1/cmd", post(handle_cmd))
         .route("/api/v1/state", get(handle_state))
         .route("/api/v1/log", get(handle_log))
@@ -63,7 +64,14 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/devices/{id}/id", post(handle_identify))
         .route("/api/v1/devices/{id}/identify", post(handle_identify))
         .route("/api/v1/devices/{id}/config", post(handle_device_config))
-        .route("/api/v1/devices/{target}/flash", post(handle_flash))
+        .route(
+            "/api/v1/devices/{target}/flash/verified",
+            post(handle_flash),
+        )
+        .route(
+            "/api/v1/devices/{target}/flash",
+            get(preview_flash).post(handle_flash),
+        )
         .with_state(state)
 }
 
@@ -309,16 +317,28 @@ async fn handle_identify(
     }
 }
 
+/// Missing fields leave the setting untouched. Explicit JSON null removes it.
+fn patch_field<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeviceConfigUpdate {
     /// UI brightness percentage (`0..=100`), converted to the `0..=255` firmware scale.
-    brightness: Option<u8>,
+    #[serde(default, deserialize_with = "patch_field")]
+    brightness: Option<Option<u8>>,
     /// Optional raw firmware brightness (`0..=255`). Mutually exclusive with `brightness`.
-    brightness_raw: Option<u8>,
-    rotation: Option<u16>,
-    quiet: Option<bool>,
-    face: Option<String>,
+    #[serde(default, deserialize_with = "patch_field")]
+    brightness_raw: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "patch_field")]
+    rotation: Option<Option<u16>>,
+    #[serde(default, deserialize_with = "patch_field")]
+    quiet: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "patch_field")]
+    face: Option<Option<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -333,13 +353,16 @@ struct DeviceConfigResponse {
 
 async fn handle_device_config(
     State(state): State<ApiState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
-    Json(patch): Json<DeviceConfigUpdate>,
+    request: axum::extract::Request,
 ) -> Response {
-    if let Err(resp) = check_origin(&headers) {
+    if let Err(resp) = check_origin(request.headers()) {
         return resp;
     }
+    let Json(patch) = match Json::<DeviceConfigUpdate>::from_request(request, &state).await {
+        Ok(patch) => patch,
+        Err(rejection) => return rejection.into_response(),
+    };
     let mut updates = Vec::new();
     if patch.brightness.is_some() && patch.brightness_raw.is_some() {
         return (
@@ -349,7 +372,7 @@ async fn handle_device_config(
             .into_response();
     }
     if let Some(pct) = patch.brightness {
-        if pct > 100 {
+        if pct.is_some_and(|n| n > 100) {
             return (
                 StatusCode::BAD_REQUEST,
                 "err brightness must be between 0 and 100\n",
@@ -358,29 +381,22 @@ async fn handle_device_config(
         }
         updates.push((
             format!("@{id}/cfg.brightness"),
-            brightness_pct_to_u8(pct).to_string(),
+            pct.map(|n| brightness_pct_to_u8(n).to_string()),
         ));
     }
     if let Some(raw) = patch.brightness_raw {
-        updates.push((format!("@{id}/cfg.brightness"), raw.to_string()));
+        updates.push((format!("@{id}/cfg.brightness"), raw.map(|n| n.to_string())));
     }
     if let Some(r) = patch.rotation {
-        if !matches!(r, 0 | 90 | 180 | 270) {
-            return (
-                StatusCode::BAD_REQUEST,
-                "err rotation must be 0, 90, 180, or 270\n",
-            )
-                .into_response();
-        }
-        updates.push((format!("@{id}/cfg.rotation"), r.to_string()));
+        updates.push((format!("@{id}/cfg.rotation"), r.map(|n| n.to_string())));
     }
     if let Some(q) = patch.quiet {
-        updates.push((format!("@{id}/cfg.quiet"), if q { "1" } else { "0" }.into()));
+        updates.push((
+            format!("@{id}/cfg.quiet"),
+            q.map(|q| u8::from(q).to_string()),
+        ));
     }
     if let Some(face) = patch.face {
-        if !crate::device::protocol::valid_face(&face) {
-            return (StatusCode::BAD_REQUEST, "err invalid face token\n").into_response();
-        }
         updates.push((format!("@{id}/cfg.face"), face));
     }
 
@@ -392,36 +408,29 @@ async fn handle_device_config(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn apply_config(state: ApiState, updates: Vec<(String, String)>) -> Response {
+fn apply_config(state: ApiState, updates: Vec<(String, Option<String>)>) -> Response {
     // Persist user intent to suzu.toml if a config path is configured, reporting
     // write failures explicitly so callers know when a change is RAM-only.
     let (saved, config_path, save_err) = match state.config.lock() {
         Ok(mut guard) => {
             let patch = updates
                 .iter()
-                .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+                .map(|(k, v)| (k.as_str(), v.as_deref()))
                 .collect::<Vec<_>>();
-            if let Err(err) = state.store.apply_at(&patch, Instant::now()) {
-                return (StatusCode::BAD_REQUEST, format!("err {err}\n")).into_response();
-            }
-            for (k, v) in updates {
-                guard.0.keys.insert(k, v);
-            }
-            if let Some(path) = guard.1.clone() {
-                let path_str = Some(path.display().to_string());
-                match guard.0.save_atomic(&path) {
-                    Ok(()) => (true, path_str, None),
-                    Err(err) => (
-                        false,
-                        path_str,
-                        Some(format!(
-                            "applied in RAM only; failed to save {}: {err:#}",
-                            path.display()
-                        )),
-                    ),
+            let (cfg, path) = &mut *guard;
+            let path_text = path.as_ref().map(|p| p.display().to_string());
+            match cfg.commit(&state.store, path.as_deref(), &patch) {
+                Err(err) => {
+                    return (StatusCode::BAD_REQUEST, format!("err {err}\n")).into_response();
                 }
-            } else {
-                (false, None, None)
+                Ok(Ok(saved)) => (saved, path_text, None),
+                Ok(Err(err)) => (
+                    false,
+                    path_text,
+                    Some(format!(
+                        "applied in RAM only; failed to save configuration: {err:#}"
+                    )),
+                ),
             }
         }
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -446,13 +455,59 @@ fn apply_config(state: ApiState, updates: Vec<(String, String)>) -> Response {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FlashRequest {
+    plan: Option<crate::device::FlashPlan>,
     board: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RunReport {
+    id: String,
+    owner: String,
+    action: String,
+    text: String,
+}
+
+async fn handle_run(State(state): State<ApiState>, request: axum::extract::Request) -> Response {
+    if let Err(resp) = check_origin(request.headers()) {
+        return resp;
+    }
+    let Json(report) = match Json::<RunReport>::from_request(request, &state).await {
+        Ok(report) => report,
+        Err(rejection) => return rejection.into_response(),
+    };
+    match state
+        .store
+        .report_run(&report.id, &report.owner, &report.action, &report.text)
+    {
+        Ok(interval) => interval.to_string().into_response(),
+        Err("run cleared") => StatusCode::CONFLICT.into_response(),
+        Err(reason) => (StatusCode::BAD_REQUEST, reason).into_response(),
+    }
+}
+
+async fn preview_flash(State(state): State<ApiState>, Path(target): Path<String>) -> Response {
+    if state.serial_mode == SerialMode::Disabled {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match tokio::task::spawn_blocking(move || {
+        state
+            .devices
+            .preview_flash(&target, state.firmware_dir.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(plan)) => ([("cache-control", "no-store")], Json(plan)).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 async fn handle_flash(
     State(state): State<ApiState>,
     headers: HeaderMap,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Path(target): Path<String>,
     body: String,
 ) -> Response {
@@ -466,14 +521,11 @@ async fn handle_flash(
         )
             .into_response();
     }
-    let board = if body.trim().is_empty() {
-        None
+    let request = if body.trim().is_empty() {
+        FlashRequest::default()
     } else {
         match serde_json::from_str::<FlashRequest>(&body) {
-            Ok(req) => req
-                .board
-                .map(|b| b.trim().to_string())
-                .filter(|b| !b.is_empty()),
+            Ok(req) => req,
             Err(err) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -485,9 +537,22 @@ async fn handle_flash(
         }
     };
 
+    if uri.path().ends_with("/verified") && request.plan.is_none() {
+        return (StatusCode::BAD_REQUEST, "err expected a current flash plan").into_response();
+    }
     match state
         .devices
-        .flash_target(&target, board.as_deref(), state.firmware_dir.as_deref())
+        .flash_checked(
+            &target,
+            request
+                .board
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            state.firmware_dir.as_deref(),
+            None,
+            request.plan,
+        )
         .await
     {
         Ok(summary) => (
@@ -556,6 +621,8 @@ async fn handle_events(
                 max_entries: 64,
                 max_key: 64,
                 max_val: 256,
+                counted: false,
+                evtms: false,
                 faces: vec!["default".into()],
             },
         });
@@ -570,6 +637,10 @@ async fn handle_events(
 
         let stream = async {
             // Send initial state, log, and device inventory.
+            let mut heartbeat = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                Duration::from_secs(10),
+            );
             let mut last_log = None;
             let initial = snap_rx.borrow_and_update().clone();
             if !send_snapshot_events(&tx, &initial, &mut last_log).await {
@@ -581,6 +652,9 @@ async fn handle_events(
 
             loop {
                 tokio::select! {
+                    _=heartbeat.tick()=>{
+                        if !send_json_event(&tx,"heartbeat",&unix_now_ms()).await{return;}
+                    }
                     changed = snap_rx.changed() => {
                         if changed.is_err() {
                             return;
@@ -664,13 +738,16 @@ mod tests {
     }
 
     fn app_with_mode(serial_mode: SerialMode) -> Router {
+        app_with_devices(serial_mode, DeviceManager::new(BoardManifest::embedded()))
+    }
+
+    fn app_with_devices(serial_mode: SerialMode, devices: DeviceManager) -> Router {
         let store = SnapshotStore::new(
             "nas-01".into(),
             BTreeMap::new(),
             Duration::from_secs(6),
             &BTreeMap::new(),
         );
-        let devices = DeviceManager::new(BoardManifest::embedded());
         let (_tx, rx) = watch::channel(false);
         router(ApiState {
             store,
@@ -873,6 +950,58 @@ mod tests {
         assert!(text.starts_with("err "), "expected 'err ...', got {text:?}");
     }
 
+    #[tokio::test]
+    async fn verified_flash_rejects_a_plan_from_a_previous_session() {
+        let devices = DeviceManager::new(BoardManifest::embedded());
+        let attach = || {
+            devices.attach_serial(
+                "esp32-aabbcc".into(),
+                "esp32-tdisplay".into(),
+                "0.1.0".into(),
+                "in-memory".into(),
+                Default::default(),
+            )
+        };
+        let _first = attach();
+        let app = app_with_devices(SerialMode::Automatic, devices.clone());
+        let path = "/api/v1/devices/esp32-aabbcc/flash";
+        let preview = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), StatusCode::OK);
+        assert_eq!(preview.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(preview.into_body(), 4096)
+            .await
+            .unwrap();
+        let plan: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            plan["images"]["esp32-tdisplay"]["sha256"]
+                .as_str()
+                .unwrap()
+                .len(),
+            64
+        );
+        devices.detach("esp32-aabbcc");
+        let _replacement = attach();
+        let req = Request::post(format!("{path}/verified"))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::json!({"plan":plan}).to_string()))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("target changed")
+        );
+        assert!(devices.inventory().updates.is_empty());
+    }
+
     #[test]
     fn strict_loopback_origin_parser_rejects_prefix_spoofing() {
         for good in [
@@ -909,6 +1038,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_checks_origin_before_decoding_json() {
+        for body in ["{", r#"{"rotation":"bad"}"#] {
+            let req = Request::post("/api/v1/devices/Unit.1/config")
+                .header("origin", "https://evil.example")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            assert_eq!(
+                test_app().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_checks_origin_before_decoding_json() {
+        let app = test_app();
+        for (body, local_status) in [
+            ("{", StatusCode::BAD_REQUEST),
+            ("{}", StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            for (origin, expected) in [
+                ("https://evil.example", StatusCode::FORBIDDEN),
+                ("http://localhost:7899", local_status),
+            ] {
+                let req = Request::post("/api/v1/run")
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn every_mutating_route_enforces_origin_and_allows_absent_origin() {
         let store = SnapshotStore::new(
             "nas-01".into(),
@@ -935,7 +1100,17 @@ mod tests {
             started_at_unix_ms: 1_700_000_000_000,
         });
 
-        let routes: [(&str, &str, &str); 5] = [
+        let routes: [(&str, &str, &str); 7] = [
+            (
+                "/api/v1/run",
+                "application/json",
+                r#"{"id":"test","owner":"aa","action":"running","text":"build"}"#,
+            ),
+            (
+                "/api/v1/devices/no-such-dev/flash/verified",
+                "application/json",
+                "{}",
+            ),
             ("/api/v1/cmd", "text/plain", "info test ok\n"),
             ("/api/v1/devices/esp8266-test/id", "text/plain", ""),
             ("/api/v1/devices/esp8266-test/identify", "text/plain", ""),
@@ -980,7 +1155,7 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "missing Origin must be allowed on {uri}"
             );
-            if !uri.ends_with("/flash") {
+            if !uri.contains("/flash") {
                 assert_eq!(resp.status(), StatusCode::OK, "expected 200 on {uri}");
             }
         }
@@ -1048,6 +1223,32 @@ mod tests {
             assert!(Arc::ptr_eq(&before, &store.current()));
             assert!(!good_cfg_path.exists());
         }
+        store.set("cfg.quiet", "true").unwrap();
+        for (patch, value) in [
+            (r#"{"quiet":false}"#, "0"),
+            (r#"{"rotation":90}"#, "0"),
+            (r#"{"quiet":null}"#, "1"),
+        ] {
+            let req = Request::post("/api/v1/devices/esp8266-a1/config")
+                .header("content-type", "application/json")
+                .body(Body::from(patch))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                store.current().resolved_for_device("esp8266-a1")["cfg.quiet"],
+                value
+            );
+        }
+        assert!(
+            !Config::load(Some(&good_cfg_path))
+                .unwrap()
+                .0
+                .keys
+                .contains_key("@esp8266-a1/cfg.quiet")
+        );
         // 100% -> 255 in snapshot and saved to suzu.toml
         let req = Request::builder()
             .method("POST")
@@ -1098,10 +1299,12 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(r#"{"brightness":101}"#))
             .unwrap();
-        assert_eq!(
-            app.clone().oneshot(req_bad).await.unwrap().status(),
-            StatusCode::BAD_REQUEST
-        );
+        let response = app.clone().oneshot(req_bad).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"err brightness must be between 0 and 100\n");
 
         // Save failure: point config_path at an existing directory so atomic rename fails.
         let unwritable_path = dir.path().join("is-a-directory");

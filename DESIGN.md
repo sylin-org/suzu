@@ -85,7 +85,7 @@ Pulse and the dashboard receive the names and remaining lifetimes. Serial displa
 
 1. Unnamed Idle: fresh power-on with ambient animation and no server name.
 2. Monitor (with timed overlays): live host metrics and hostname, with smooth marquee scrolling for long names and subtle pixel-orbit on OLEDs for burn-in protection.
-3. Named Idle: entered immediately on a graceful `bye` or after 30 s of host silence while USB stays powered. Metrics drop and ambient idle resumes while `host.name` stays in RAM until power loss or unplug.
+3. Named Idle: entered immediately on a graceful `bye` or after 30 s of host silence while USB stays powered. Metrics drop and ambient idle resumes while the hostname and display preferences stay in RAM until power loss or unplug.
 
 ### Embedded boards, runtime overlays, and device overrides
 
@@ -95,7 +95,9 @@ Each board lives in `devices/<board-id>/` (`board.toml` plus firmware binary) an
 
 - Unknown or `candidate` ports are never auto-flashed without user confirmation (`suzu setup`, explicit `suzu setup auto`, or Flash in `/app/`).
 - Before erasing or writing flash, Suzu checks target compatibility (`READ_REG` chip magic on ESP8266/ESP32 inside one ROM session, or `INFO_UF2.TXT` on RP2040). When switching an RP2040 from serial to bootloader mode, existing mounts are excluded and ambiguous new volumes are rejected. Chip family alone cannot confirm display wiring.
-- Confirmed Suzu devices that send a valid `hi` with an older numeric firmware version than the active manifest auto-update hands-free, serialized through a global `flash_lock`, an exclusive `PortLease`, and a one-shot per-`(chip_id, target_version)` claim. Disable this with `--no-auto-update` or `auto_update = false`.
+- Confirmed ESP displays that send a valid `hi` with an older numeric firmware version than the active manifest auto-update hands-free, serialized through a global `flash_lock`, an exclusive `PortLease`, and a one-shot per-`(chip_id, target_version)` claim. Disable this with `--no-auto-update` or `auto_update = false`.
+
+The blocking updater owns its permit and lease through the last device operation, even after the caller disconnects. The service rechecks the session generation and the ESP factory MAC suffix. RP2040 updates require manual selection because a BOOTSEL volume cannot establish the same unit identity. The service records a transfer as confirmed only after a new greeting matches the expected chip, board and version within 30 seconds.
 
 ### Cross-platform serial hygiene
 

@@ -68,6 +68,9 @@ pub struct Config {
     pub alerts: AlertsConfig,
     pub ttl_secs: BTreeMap<String, u64>,
     pub keys: BTreeMap<String, String>,
+    /// Distinguish a lazy first save from a vanished configuration.
+    #[serde(skip)]
+    pub file_present: bool,
 }
 
 impl Default for Config {
@@ -89,6 +92,7 @@ impl Default for Config {
             alerts: AlertsConfig::default(),
             ttl_secs,
             keys: BTreeMap::new(),
+            file_present: false,
         }
     }
 }
@@ -130,14 +134,42 @@ impl Config {
         let Some(path) = resolved else {
             return Ok((Self::default(), None));
         };
-        if !path.exists() {
+        if !path.try_exists()? {
             return Ok((Self::default(), Some(path)));
         }
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let cfg: Self =
+        let mut cfg: Self =
             toml::from_str(&raw).with_context(|| format!("parsing config {}", path.display()))?;
+        cfg.validate()?;
+        cfg.file_present = true;
         Ok((cfg, Some(path)))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        for key in ["sys.cpu", "sys.mem", "sys.gpu", "sys.disk", "sys.hot"] {
+            if self
+                .ttl_for_key(key)
+                .is_some_and(|ttl| self.sample_interval() >= ttl)
+            {
+                anyhow::bail!("sample_ms must be shorter than the TTL of {key}");
+            }
+        }
+        let a = &self.alerts;
+        if a.enabled
+            && [a.cpu_warn, a.mem_warn, a.disk_warn, a.gpu_warn]
+                .into_iter()
+                .flatten()
+                .any(|limit| !(1..=100).contains(&limit) || a.hysteresis >= limit)
+        {
+            anyhow::bail!("alert thresholds must be 1..100 and above hysteresis");
+        }
+        for (key, value) in &self.keys {
+            crate::snapshot::validate_key(key)
+                .and_then(|_| crate::snapshot::normalized_value(key, value))
+                .map_err(|e| anyhow::anyhow!("invalid setting {key}: {e}"))?;
+        }
+        Ok(())
     }
 
     pub fn listen_addr(&self) -> Result<SocketAddr> {
@@ -194,21 +226,177 @@ impl Config {
         crate::snapshot::ttl_for(&self.ttl_secs, key)
     }
 
+    /// Both API and button writers hold the same config lock. Publish once,
+    /// then report persistence separately so a failed save stays visible.
+    pub fn commit(
+        &mut self,
+        store: &crate::snapshot::SnapshotStore,
+        path: Option<&Path>,
+        patch: &[(&str, Option<&str>)],
+    ) -> Result<Result<bool>, &'static str> {
+        store.apply_at(patch, std::time::Instant::now())?;
+        let saved = match path {
+            Some(path) => self.save_patch(path, patch).map(|_| true),
+            None => Ok(false),
+        };
+        // Keep the comparison base at the last successful disk version.
+        // A transient write failure must not turn a retry into a conflict.
+        if saved.is_err() {
+            return Ok(saved);
+        }
+        self.file_present |= path.is_some();
+        for &(key, value) in patch {
+            match value {
+                Some(v) => {
+                    self.keys.insert(key.to_owned(), v.to_owned());
+                }
+                None => {
+                    self.keys.remove(key);
+                }
+            }
+        }
+        Ok(saved)
+    }
+
+    fn save_patch(&self, path: &Path, patch: &[(&str, Option<&str>)]) -> Result<()> {
+        let original = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.file_present => None,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "cannot reload {}, restore the file before saving",
+                        path.display()
+                    )
+                });
+            }
+        };
+        let body = patch_preferences(original.as_deref().unwrap_or(""), &self.keys, patch)?;
+        write_atomic(path, &body, original.as_deref())
+    }
+
     /// Atomic write-then-rename so a crash never corrupts suzu.toml.
     pub fn save_atomic(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let body = toml::to_string_pretty(self).context("serializing config")?;
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, body)
-            .with_context(|| format!("writing temp config {}", tmp.display()))?;
-        std::fs::rename(&tmp, path)
-            .with_context(|| format!("renaming temp config to {}", path.display()))?;
-        Ok(())
+        let original = if path.try_exists()? {
+            Some(std::fs::read_to_string(path)?)
+        } else {
+            None
+        };
+        write_atomic(path, &toml::to_string_pretty(self)?, original.as_deref())
     }
+}
+
+// Edit only source ranges returned by the existing TOML parser. Reparse
+// and compare the entire document before publishing, including unknown keys.
+fn patch_preferences(
+    text: &str,
+    base: &BTreeMap<String, String>,
+    patch: &[(&str, Option<&str>)],
+) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Layout {
+        keys: Option<toml::Spanned<BTreeMap<String, toml::Spanned<String>>>>,
+    }
+    let Layout { keys } = toml::from_str(text)?;
+    let mut expected = toml::from_str::<toml::Table>(text)?;
+    let table = expected
+        .entry("keys")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        .as_table_mut()
+        .context("expected TOML keys table")?;
+    let mut edits = Vec::new();
+    let mut additions = String::new();
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    for &(key, value) in patch {
+        let current = table.get(key).and_then(toml::Value::as_str);
+        if current != base.get(key).map(String::as_str) && current != value {
+            anyhow::bail!("{key} changed on disk, reload before saving");
+        }
+        let span = keys
+            .as_ref()
+            .and_then(|k| k.get_ref().get(key))
+            .map(|v| v.span());
+        if let Some(v) = value {
+            let next = toml::Value::String(v.to_owned());
+            if let Some(span) = span {
+                edits.push((span, next.to_string()));
+            } else {
+                let name = toml::Value::String(key.to_owned());
+                additions.push_str(&format!("{name} = {next}{newline}"));
+            }
+            table.insert(key.to_owned(), next);
+        } else if let Some(span) = span {
+            table.remove(key);
+            let start = text[..span.start].rfind('\n').map_or(0, |p| p + 1);
+            edits.push((start..span.end, String::new()));
+        }
+    }
+    if let Some(keys) = keys {
+        let span = keys.span();
+        if text[span.clone()].starts_with('{') {
+            // Inline tables occupy a single value, including the braces.
+            edits = vec![(span, toml::Value::Table(table.clone()).to_string())];
+        } else if !additions.is_empty() {
+            let header = &text[span.start..];
+            let at = header.find('\n').map_or(text.len(), |n| span.start + n + 1);
+            if !text[..at].ends_with('\n') {
+                additions.insert_str(0, newline);
+            }
+            edits.push((at..at, additions));
+        }
+    } else {
+        edits.push((
+            text.len()..text.len(),
+            format!("{newline}[keys]{newline}{additions}"),
+        ));
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse((range.start, range.end)));
+    let mut result = text.to_owned();
+    for (range, value) in edits {
+        result.replace_range(range, &value);
+    }
+    anyhow::ensure!(
+        toml::from_str::<toml::Table>(&result)? == expected,
+        "cannot preserve configuration layout"
+    );
+    toml::from_str::<Config>(&result)?.validate()?;
+    Ok(result)
+}
+
+fn write_atomic(path: &Path, body: &str, original: Option<&str>) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = (|| {
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if original.is_some() {
+            if Some(std::fs::read_to_string(path)?.as_str()) != original {
+                anyhow::bail!("configuration changed during save");
+            }
+            std::fs::rename(&tmp, path)?;
+        } else {
+            // Publish without replacing a concurrently created configuration.
+            std::fs::hard_link(&tmp, path)?;
+            std::fs::remove_file(&tmp)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 fn default_root_mount() -> String {
@@ -273,6 +461,109 @@ mod tests {
         assert_eq!(cfg.ttl_for_key("cfg.quiet"), None);
         assert_eq!(cfg.ttl_for_key("@esp8266-a1/cfg.rotation"), None);
         assert_eq!(cfg.ttl_for_key("host.name"), None);
+    }
+
+    #[test]
+    fn validates_timing_at_load_and_preserves_external_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suzu.toml");
+        for text in [
+            "sample_ms=10000",
+            "sample_ms=30000",
+            "[ttl_secs]\n'sys.disk'=1",
+            "[alerts]\ncpu_warn=5\nhysteresis=5",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(Config::load(Some(&path)).is_err());
+        }
+        std::fs::write(&path, "[keys]\n'cfg.quiet'='1' # retain\n").unwrap();
+        let (mut cfg, _) = Config::load(Some(&path)).unwrap();
+        let store = crate::snapshot::SnapshotStore::new(
+            "host".into(),
+            cfg.ttl_secs.clone(),
+            cfg.overlay_duration(),
+            &cfg.keys,
+        );
+        let manual = "auto_update=false # manual policy\nignored_ports=['A']\n[unknown]\nfoo=44\n[keys]\n'cfg.quiet'='1' # retain\n";
+        std::fs::write(&path, manual).unwrap();
+        for v in [Some("1"), Some("0"), None] {
+            assert!(
+                cfg.commit(&store, Some(&path), &[("@Unit.1/cfg.quiet", v)])
+                    .unwrap()
+                    .unwrap()
+            );
+            assert_eq!(
+                store.current().resolved_for_device("Unit.1")["cfg.quiet"],
+                v.unwrap_or("1")
+            );
+        }
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            body.contains("# manual policy")
+                && body.contains("# retain")
+                && body.contains("foo=44")
+        );
+        let (read, _) = Config::load(Some(&path)).unwrap();
+        assert!(!read.auto_update && read.ignored_ports == ["A"]);
+        assert!(!read.keys.contains_key("@Unit.1/cfg.quiet"));
+        std::fs::write(&path, manual.replace("'1'", "'0'")).unwrap();
+        assert!(
+            cfg.commit(&store, Some(&path), &[("cfg.quiet", Some("1"))])
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(Config::load(Some(&path)).unwrap().0.keys["cfg.quiet"], "0");
+    }
+
+    #[test]
+    fn vanished_configuration_is_never_recreated_by_a_patch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suzu.toml");
+        for existing in [true, false] {
+            if existing {
+                std::fs::write(&path, "auto_update=false\nignored_ports=['A']\n").unwrap();
+            }
+            let (mut cfg, _) = Config::load(Some(&path)).unwrap();
+            let store = crate::snapshot::SnapshotStore::new(
+                "host".into(),
+                cfg.ttl_secs.clone(),
+                cfg.overlay_duration(),
+                &cfg.keys,
+            );
+            if !existing {
+                assert!(
+                    cfg.commit(&store, Some(&path), &[("cfg.face", Some("slate"))])
+                        .unwrap()
+                        .unwrap()
+                );
+            }
+            std::fs::remove_file(&path).unwrap();
+            assert!(
+                cfg.commit(&store, Some(&path), &[("@chip/cfg.quiet", Some("1"))])
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(!path.exists());
+            assert_eq!(store.current().metrics["@chip/cfg.quiet"], "1");
+        }
+    }
+
+    #[test]
+    fn patches_preserve_comments_and_surrounding_tables() {
+        for original in [
+            "[keys] # keep\r\n'cfg.face'='old'\r\n[other]\r\nitem=2\r\n",
+            "keys = {'cfg.face'='old'} # keep\n[other]\nitem=2\n",
+        ] {
+            let cfg: Config = toml::from_str(original).unwrap();
+            let next = patch_preferences(
+                original,
+                &cfg.keys,
+                &[("cfg.quiet", Some("1")), ("cfg.face", None)],
+            )
+            .unwrap();
+            assert!(next.contains("# keep") && next.contains("item=2"));
+            assert!(!next.contains("cfg.face"));
+        }
     }
 
     #[test]

@@ -9,7 +9,9 @@ pub mod protocol;
 pub mod pulse;
 pub mod serial;
 pub mod setup;
+mod update;
 pub mod validate;
+pub use update::{Approval, FlashPlan, UpdateStatus};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,9 +22,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 
-use self::flash::{
-    FlashOutcome, esp_slip, load_firmware_bytes, rp2040_uf2, sha256_hex, verify_fingerprint,
-};
+use self::flash::{esp_slip, load_firmware_bytes, rp2040_uf2, sha256_hex, verify_fingerprint};
 use self::manifest::{BoardManifest, BoardSpec, Capabilities};
 use self::protocol::DeviceFrame;
 use self::setup::resolve_unambiguous_slip_board;
@@ -56,7 +56,7 @@ pub enum PortStatus {
     Ignored,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortSummary {
     pub port: String,
     pub vid_pid: Option<String>,
@@ -67,7 +67,12 @@ pub struct PortSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceInventory {
+    /// Opaque per-attachment tokens, indexed by serial endpoint.
+    #[serde(default)]
+    pub targets: BTreeMap<String, String>,
     pub devices: Vec<DeviceSummary>,
+    #[serde(default)]
+    pub updates: Vec<UpdateStatus>,
     pub ports: Vec<PortSummary>,
 }
 
@@ -82,18 +87,36 @@ pub struct ActiveDevice {
 /// Device-initiated config preference reported over serial (e.g. physical button press).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceConfigEvent {
+    pub generation: u64,
     pub chip_id: String,
     pub key: String,
     pub value: String,
 }
 
 struct RegisteredDevice {
+    generation: u64,
     summary: DeviceSummary,
     handle: ActiveDevice,
 }
 
+struct BootRequest {
+    claimed: Arc<std::sync::atomic::AtomicBool>,
+    deadline: std::time::Instant,
+    ack: std::sync::mpsc::SyncSender<std::io::Result<()>>,
+}
+
+impl BootRequest {
+    // The updater may revoke a queued request. A running write owns it
+    // exclusively until the bridge sends its result.
+    fn start(&self) -> bool {
+        std::time::Instant::now() < self.deadline
+            && !self.claimed.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
 struct SerialWorkerEntry {
     id: u64,
+    boot: Option<std::sync::mpsc::SyncSender<BootRequest>>,
     cancel_tx: watch::Sender<bool>,
 }
 
@@ -103,6 +126,9 @@ struct Inner {
     ports: BTreeMap<String, PortSummary>,
     leased_ports: BTreeSet<String>,
     updating_ports: BTreeSet<String>,
+    updates: std::collections::VecDeque<UpdateStatus>,
+    sessions: BTreeMap<u64, (String, String)>,
+    port_generations: BTreeMap<String, u64>,
     attempted_updates: HashSet<(String, String)>,
     serial_workers: BTreeMap<String, SerialWorkerEntry>,
     next_worker_id: u64,
@@ -151,6 +177,10 @@ impl Drop for SerialWorkerGuard {
             .is_some_and(|entry| entry.id == self.id)
         {
             guard.serial_workers.remove(&self.port);
+            if guard.port_generations.remove(&self.port).is_some() {
+                drop(guard);
+                let _ = self.manager.inventory_tx.send(());
+            }
         }
     }
 }
@@ -160,6 +190,7 @@ impl Drop for SerialWorkerGuard {
 pub struct DeviceManager {
     manifest: Arc<BoardManifest>,
     inner: Arc<Mutex<Inner>>,
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
     flash_lock: Arc<Semaphore>,
     attached_tx: broadcast::Sender<ActiveDevice>,
     inventory_tx: broadcast::Sender<()>,
@@ -179,10 +210,18 @@ impl DeviceManager {
                 ports: BTreeMap::new(),
                 leased_ports: BTreeSet::new(),
                 updating_ports: BTreeSet::new(),
+                updates: Default::default(),
+                sessions: Default::default(),
+                port_generations: Default::default(),
                 attempted_updates: HashSet::new(),
                 serial_workers: BTreeMap::new(),
-                next_worker_id: 1,
+                // Avoid recycling approval tokens on daemon restart.
+                next_worker_id: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64,
             })),
+            shutting_down: Default::default(),
             flash_lock: Arc::new(Semaphore::new(1)),
             attached_tx,
             inventory_tx,
@@ -210,8 +249,9 @@ impl DeviceManager {
     }
 
     /// Broadcast a device-initiated config preference (`cfg.rotation`, `cfg.face`, etc.).
-    pub fn report_device_config(&self, chip_id: String, key: String, value: String) {
+    fn report_device_config(&self, generation: u64, chip_id: String, key: String, value: String) {
         let _ = self.device_cfg_tx.send(DeviceConfigEvent {
+            generation,
             chip_id,
             key,
             value,
@@ -228,6 +268,18 @@ impl DeviceManager {
         endpoint: String,
         capabilities: Capabilities,
     ) -> mpsc::Receiver<DeviceFrame> {
+        self.register(id, board, fw_version, endpoint, capabilities)
+            .1
+    }
+
+    fn register(
+        &self,
+        id: String,
+        board: String,
+        fw_version: String,
+        endpoint: String,
+        capabilities: Capabilities,
+    ) -> (u64, mpsc::Receiver<DeviceFrame>) {
         let kind = DeviceKind::Serial;
         let (tx, rx) = mpsc::channel(32);
         let update_available = self
@@ -251,8 +303,21 @@ impl DeviceManager {
             tx,
         };
 
+        let generation;
         {
             let mut guard = self.inner.lock().expect("device lock poisoned");
+            generation = guard.next_worker_id;
+            guard.next_worker_id += 1;
+            if guard.leased_ports.contains(&summary.endpoint) {
+                return (generation, rx);
+            }
+            guard
+                .sessions
+                .insert(generation, (id.clone(), summary.endpoint.clone()));
+            guard
+                .port_generations
+                .insert(summary.endpoint.clone(), generation);
+            guard.observe_greeting(&summary);
             if let Some(port) = guard.ports.get_mut(&summary.endpoint) {
                 port.status = PortStatus::Live;
                 port.detail = Some(format!("{} ({})", summary.id, summary.board));
@@ -260,6 +325,7 @@ impl DeviceManager {
             guard.devices.insert(
                 id,
                 RegisteredDevice {
+                    generation,
                     summary,
                     handle: handle.clone(),
                 },
@@ -267,12 +333,46 @@ impl DeviceManager {
         }
         let _ = self.attached_tx.send(handle);
         let _ = self.inventory_tx.send(());
-        rx
+        (generation, rx)
+    }
+
+    pub fn is_current(&self, id: &str, generation: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .devices
+            .get(id)
+            .is_some_and(|d| d.generation == generation)
     }
 
     pub fn detach(&self, id: &str) {
+        let generation = self
+            .inner
+            .lock()
+            .unwrap()
+            .devices
+            .get(id)
+            .map(|d| d.generation);
+        if let Some(generation) = generation {
+            self.detach_session(id, generation);
+        }
+    }
+
+    fn detach_session(&self, id: &str, generation: u64) {
         let removed = {
             let mut guard = self.inner.lock().expect("device lock poisoned");
+            if let Some((_, port)) = guard.sessions.remove(&generation)
+                && guard.port_generations.get(&port) == Some(&generation)
+            {
+                guard.port_generations.remove(&port);
+            }
+            if !guard
+                .devices
+                .get(id)
+                .is_some_and(|d| d.generation == generation)
+            {
+                return;
+            }
             if let Some(dev) = guard.devices.remove(id) {
                 if dev.summary.kind == DeviceKind::Serial
                     && !guard.leased_ports.contains(&dev.summary.endpoint)
@@ -298,7 +398,50 @@ impl DeviceManager {
 
     pub fn update_ports(&self, ports: Vec<PortSummary>) {
         let mut guard = self.inner.lock().expect("device lock poisoned");
-        guard.ports = ports.into_iter().map(|p| (p.port.clone(), p)).collect();
+        let mut next: BTreeMap<_, _> = ports.into_iter().map(|p| (p.port.clone(), p)).collect();
+        for (name, port) in &mut next {
+            if guard.updating_ports.contains(name) {
+                port.status = PortStatus::Updating;
+                port.detail = Some("updating firmware...".into());
+            } else if let Some(d) = guard.devices.values().find(|d| d.summary.endpoint == *name)
+                && !guard.leased_ports.contains(name)
+            {
+                port.status = PortStatus::Live;
+                port.detail = Some(format!("{} ({})", d.summary.id, d.summary.board));
+            }
+        }
+        for port in &guard.updating_ports {
+            if let Some(old) = guard.ports.get(port) {
+                next.entry(port.clone()).or_insert_with(|| old.clone());
+            }
+        }
+        let mut tokens = BTreeMap::new();
+        for (port, summary) in &next {
+            let old = guard.ports.get(port);
+            let previous = guard.port_generations.get(port).copied();
+            let unchanged = old.is_some_and(|p| {
+                p.status == summary.status
+                    && p.vid_pid == summary.vid_pid
+                    && p.matching_boards == summary.matching_boards
+            });
+            let token = if let Some(prev) = previous.filter(|_| {
+                unchanged
+                    || guard.leased_ports.contains(port)
+                    || (old.is_none() && summary.status == PortStatus::Live)
+            }) {
+                prev
+            } else {
+                let next = guard.next_worker_id;
+                guard.next_worker_id += 1;
+                next
+            };
+            tokens.insert(port.clone(), token);
+        }
+        if guard.ports == next && guard.port_generations == tokens {
+            return;
+        }
+        guard.port_generations = tokens;
+        guard.ports = next;
         drop(guard);
         let _ = self.inventory_tx.send(());
     }
@@ -306,12 +449,18 @@ impl DeviceManager {
     pub fn inventory(&self) -> DeviceInventory {
         let guard = self.inner.lock().expect("device lock poisoned");
         DeviceInventory {
+            targets: guard
+                .port_generations
+                .iter()
+                .map(|(p, g)| (p.clone(), g.to_string()))
+                .collect(),
             devices: guard
                 .devices
                 .values()
                 .map(|d| d.summary.clone())
                 .chain(guard.virtual_devices.values().cloned())
                 .collect(),
+            updates: guard.updates.iter().cloned().collect(),
             ports: guard.ports.values().cloned().collect(),
         }
     }
@@ -351,6 +500,14 @@ impl DeviceManager {
     /// Cancels any active serial worker on that port, blocks discovery from
     /// reopening it while leased, and releases the lease on `Drop`.
     pub fn borrow_port(&self, port: &str) -> Result<PortLease, &'static str> {
+        self.reserve_port(port, None)
+    }
+
+    fn reserve_port(
+        &self,
+        port: &str,
+        intent: Option<&update::Intent>,
+    ) -> Result<PortLease, &'static str> {
         let port = port.trim();
         if port.is_empty() {
             return Err("port name cannot be empty");
@@ -360,8 +517,13 @@ impl DeviceManager {
             if guard.leased_ports.contains(port) {
                 return Err("port is already leased");
             }
+            if let Some(expected) = intent {
+                expected.recheck(&guard)?;
+            }
             guard.leased_ports.insert(port.to_string());
-            if let Some(worker) = guard.serial_workers.get(port) {
+            if intent.is_none()
+                && let Some(worker) = guard.serial_workers.get(port)
+            {
                 let _ = worker.cancel_tx.send(true);
             }
             if let Some(summary) = guard.ports.get_mut(port) {
@@ -381,6 +543,11 @@ impl DeviceManager {
             let mut guard = self.inner.lock().expect("device lock poisoned");
             let removed = guard.leased_ports.remove(port);
             let was_updating = guard.updating_ports.remove(port);
+            if removed && guard.ports.contains_key(port) {
+                let generation = guard.next_worker_id;
+                guard.next_worker_id += 1;
+                guard.port_generations.insert(port.to_owned(), generation);
+            }
             if removed
                 && let Some(summary) = guard.ports.get_mut(port)
                 && (summary.status == PortStatus::Updating
@@ -425,9 +592,10 @@ impl DeviceManager {
     /// Returns `true` at most once per pair to prevent infinite flash loops.
     pub fn try_claim_auto_update(&self, chip_id: &str, target_version: &str) -> bool {
         let mut guard = self.inner.lock().expect("device lock poisoned");
-        guard
-            .attempted_updates
-            .insert((chip_id.to_string(), target_version.to_string()))
+        guard.attempted_updates.len() < 4096
+            && guard
+                .attempted_updates
+                .insert((chip_id.to_string(), target_version.to_string()))
     }
 
     pub fn update_available_for(&self, id: &str) -> Option<String> {
@@ -436,125 +604,6 @@ impl DeviceManager {
             .devices
             .get(id)
             .and_then(|d| d.summary.update_available.clone())
-    }
-
-    /// Flash a target (`chip-id` of a live serial device, or serial port name) with
-    /// silicon-verified firmware, serialized via `flash_lock` and an exclusive `PortLease`.
-    pub async fn flash_target(
-        &self,
-        target: &str,
-        board_override: Option<&str>,
-        firmware_dir: Option<&Path>,
-    ) -> Result<String, String> {
-        let _permit = self
-            .flash_lock
-            .acquire()
-            .await
-            .map_err(|_| "flash lock closed".to_string())?;
-
-        if let Some(board_id) = board_override
-            && self.manifest.by_id(board_id).is_none()
-        {
-            return Err(format!("unknown board '{board_id}'"));
-        }
-
-        let port = self
-            .resolve_port_for_target(target)
-            .ok_or_else(|| format!("target '{target}' did not resolve to a serial port"))?;
-
-        let (live_board, live_tx, vid_pid) = {
-            let guard = self.inner.lock().expect("device lock poisoned");
-            let live = guard
-                .devices
-                .values()
-                .find(|d| d.summary.kind == DeviceKind::Serial && d.summary.endpoint == port)
-                .map(|d| (d.summary.board.clone(), d.handle.tx.clone()));
-            let vid_pid = guard
-                .ports
-                .get(&port)
-                .and_then(|p| p.vid_pid.as_deref())
-                .and_then(parse_vid_pid_str);
-            match live {
-                Some((b, tx)) => (Some(b), Some(tx), vid_pid),
-                None => (None, None, vid_pid),
-            }
-        };
-
-        let is_rp2040 = if let Some(board_id) = board_override {
-            self.manifest
-                .by_id(board_id)
-                .is_some_and(|s| s.flash_method == "rp2040-uf2")
-        } else if let Some(board_id) = live_board.as_deref()
-            && let Some(spec) = self.manifest.by_id(board_id)
-        {
-            spec.flash_method == "rp2040-uf2"
-        } else if let Some((vid, pid)) = vid_pid {
-            vid == 0x2e8a
-                || vid == 0x239a
-                || self
-                    .manifest
-                    .matching_usb(vid, pid)
-                    .iter()
-                    .any(|b| b.flash_method == "rp2040-uf2")
-        } else {
-            false
-        };
-
-        let was_live_rp2040 = is_rp2040 && live_tx.is_some();
-        // Snapshot pre-existing UF2 mounts BEFORE triggering bootloader so we never
-        // accidentally overwrite a different RP2040 that was already mounted in BOOTSEL.
-        let pre_existing_uf2: HashSet<PathBuf> = if is_rp2040 {
-            let expected_id = board_override
-                .or(live_board.as_deref())
-                .and_then(|id| self.manifest.by_id(id))
-                .and_then(|s| s.uf2_board_id.as_deref())
-                .unwrap_or(rp2040_uf2::DEFAULT_UF2_BOARD_ID);
-            rp2040_uf2::find_uf2_volumes(expected_id)
-                .into_iter()
-                .map(|v| v.root)
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        if was_live_rp2040 && let Some(tx) = live_tx {
-            let _ = tx.send(DeviceFrame::Boot).await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-
-        let _lease = self.borrow_port(&port).map_err(str::to_string)?;
-        self.mark_port_updating(&port);
-
-        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let mut waited_for_worker = false;
-        while self.has_serial_worker(&port) && tokio::time::Instant::now() < wait_deadline {
-            waited_for_worker = true;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if waited_for_worker {
-            // Let Windows USB-serial drivers (notably CH340) finish handle teardown.
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-
-        let manifest = self.manifest.clone();
-        let port_owned = port.clone();
-        let board_owned = board_override.map(str::to_string);
-        let dir_owned: Option<PathBuf> = firmware_dir.map(Path::to_path_buf);
-
-        tokio::task::spawn_blocking(move || {
-            flash_target_blocking(
-                &manifest,
-                &port_owned,
-                board_owned.as_deref(),
-                live_board.as_deref(),
-                vid_pid,
-                dir_owned.as_deref(),
-                is_rp2040,
-                was_live_rp2040,
-                &pre_existing_uf2,
-            )
-        })
-        .await
-        .map_err(|e| format!("flash task panicked: {e}"))?
     }
 
     /// Resolve a target identifier (`chip-id` of a live serial device, known port,
@@ -566,6 +615,9 @@ impl DeviceManager {
         }
         let guard = self.inner.lock().expect("device lock poisoned");
         if let Some(dev) = guard.devices.get(target) {
+            if guard.ports.contains_key(target) && target != dev.summary.endpoint {
+                return None;
+            }
             return (dev.summary.kind == DeviceKind::Serial).then(|| dev.summary.endpoint.clone());
         }
         if guard.ports.contains_key(target) || looks_like_port_name(target) {
@@ -609,9 +661,14 @@ impl DeviceManager {
         let id = guard.next_worker_id;
         guard.next_worker_id += 1;
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        guard
-            .serial_workers
-            .insert(port.to_string(), SerialWorkerEntry { id, cancel_tx });
+        guard.serial_workers.insert(
+            port.to_string(),
+            SerialWorkerEntry {
+                id,
+                cancel_tx,
+                boot: None,
+            },
+        );
         Some((
             SerialWorkerGuard {
                 port: port.to_string(),
@@ -628,154 +685,6 @@ fn parse_vid_pid_str(s: &str) -> Option<(u16, u16)> {
     let vid = u16::from_str_radix(v.trim(), 16).ok()?;
     let pid = u16::from_str_radix(p.trim(), 16).ok()?;
     Some((vid, pid))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn flash_target_blocking(
-    manifest: &BoardManifest,
-    port: &str,
-    board_override: Option<&str>,
-    live_board: Option<&str>,
-    vid_pid: Option<(u16, u16)>,
-    firmware_dir: Option<&Path>,
-    is_rp2040: bool,
-    was_live_rp2040: bool,
-    pre_existing_uf2: &HashSet<PathBuf>,
-) -> Result<String, String> {
-    if is_rp2040 {
-        return flash_rp2040_blocking(
-            manifest,
-            port,
-            board_override,
-            live_board,
-            vid_pid,
-            firmware_dir,
-            was_live_rp2040,
-            pre_existing_uf2,
-        )
-        .map_err(|e| format!("{e:#}"));
-    }
-    flash_slip_blocking(
-        manifest,
-        port,
-        board_override,
-        live_board,
-        vid_pid,
-        firmware_dir,
-    )
-    .map_err(|e| format!("{e:#}"))
-}
-
-fn flash_slip_blocking(
-    manifest: &BoardManifest,
-    port: &str,
-    board_override: Option<&str>,
-    live_board: Option<&str>,
-    vid_pid: Option<(u16, u16)>,
-    firmware_dir: Option<&Path>,
-) -> Result<String> {
-    if let Some(id) = board_override {
-        let spec = manifest
-            .by_id(id)
-            .with_context(|| format!("unknown board '{id}'"))?;
-        if spec.flash_method != "esp-slip" {
-            bail!(
-                "board '{}' uses '{}', not esp-slip",
-                spec.id,
-                spec.flash_method
-            );
-        }
-        let image = load_firmware_bytes(spec, firmware_dir)?;
-        let digest = sha256_hex(&image);
-        let outcome = flash::flash_board(port, spec, &image, &mut |_| {})?;
-        return match outcome {
-            FlashOutcome::EspSlip(fp) => Ok(format!(
-                "flashed '{}' ({}) onto {port} ({}, {:#010x}, {} bytes, sha256 {})",
-                spec.id,
-                spec.firmware_version,
-                fp.family,
-                fp.chip_magic,
-                image.len(),
-                &digest[..12]
-            )),
-            FlashOutcome::Rp2040Uf2(_) => unreachable!("esp-slip spec produced uf2 outcome"),
-        };
-    }
-
-    let (spec, fp, image) = esp_slip::flash_port_resolved(
-        port,
-        |fp| {
-            let spec = match resolve_unambiguous_slip_board(manifest, fp, vid_pid) {
-                Ok(spec) => spec,
-                Err(err) => {
-                    if let Some(lb) = live_board
-                        && let Some(spec) = manifest.by_id(lb)
-                        && spec.flash_method == "esp-slip"
-                        && verify_fingerprint(spec, fp).is_ok()
-                    {
-                        spec
-                    } else {
-                        return Err(err);
-                    }
-                }
-            };
-            let image = load_firmware_bytes(spec, firmware_dir)?;
-            Ok((spec, image))
-        },
-        &mut |_| {},
-    )?;
-    let digest = sha256_hex(&image);
-    Ok(format!(
-        "flashed '{}' ({}) onto {port} ({}, {:#010x}, {} bytes, sha256 {})",
-        spec.id,
-        spec.firmware_version,
-        fp.family,
-        fp.chip_magic,
-        image.len(),
-        &digest[..12]
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn flash_rp2040_blocking(
-    manifest: &BoardManifest,
-    port: &str,
-    board_override: Option<&str>,
-    live_board: Option<&str>,
-    vid_pid: Option<(u16, u16)>,
-    firmware_dir: Option<&Path>,
-    was_live_rp2040: bool,
-    pre_existing_uf2: &HashSet<PathBuf>,
-) -> Result<String> {
-    let spec = resolve_rp2040_spec(manifest, board_override, live_board, vid_pid)?;
-    let expected_board_id = spec
-        .uf2_board_id
-        .as_deref()
-        .unwrap_or(rp2040_uf2::DEFAULT_UF2_BOARD_ID);
-    let image = load_firmware_bytes(spec, firmware_dir)?;
-    rp2040_uf2::validate_uf2_image(&image)?;
-    let digest = sha256_hex(&image);
-
-    if !was_live_rp2040 {
-        let _ = rp2040_uf2::trigger_bootloader_serial(port);
-    }
-    let vol = rp2040_uf2::wait_for_new_uf2_volume(
-        expected_board_id,
-        pre_existing_uf2,
-        Duration::from_secs(20),
-    )?;
-    match flash::flash_board(&vol.root, spec, &image, &mut |_| {})? {
-        FlashOutcome::Rp2040Uf2(info) => Ok(format!(
-            "flashed '{}' ({}) onto {} (UF2 {}, {} bytes, sha256 {})",
-            spec.id,
-            spec.firmware_version,
-            info.root.display(),
-            info.board_id.as_deref().unwrap_or(expected_board_id),
-            image.len(),
-            &digest[..12]
-        )),
-        FlashOutcome::EspSlip(_) => unreachable!("rp2040-uf2 spec produced esp-slip outcome"),
-    }
 }
 
 fn resolve_rp2040_spec<'a>(

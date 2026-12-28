@@ -24,12 +24,13 @@ const MAX_LINE_BYTES: usize = 4096;
 
 struct DetachGuard {
     devices: DeviceManager,
+    generation: u64,
     chip_id: String,
 }
 
 impl Drop for DetachGuard {
     fn drop(&mut self) {
-        self.devices.detach(&self.chip_id);
+        self.devices.detach_session(&self.chip_id, self.generation);
     }
 }
 
@@ -116,17 +117,22 @@ pub(crate) async fn run_stream_with_auto_update<R, W>(
     };
 
     // Phase 2: Resolve capabilities, attach to `DeviceManager`, and forward frames.
-    let caps = devices.manifest().resolve_capabilities(
+    let mut caps = devices.manifest().resolve_capabilities(
         &hi.board,
         hi.hz,
         hi.max_line,
         hi.want.as_deref(),
         hi.faces.as_deref(),
     );
+    caps.max_entries = hi.entries.unwrap_or(caps.max_entries);
+    caps.max_key = hi.key.unwrap_or(caps.max_key);
+    caps.max_val = hi.val.unwrap_or(caps.max_val);
+    caps.counted = hi.counted;
+    caps.evtms = hi.evtms;
     let chip_id = hi.chip_id.clone();
     let board = hi.board.clone();
     let fw_version = hi.fw_version.clone();
-    let mut rx = devices.attach_serial(
+    let (generation, mut rx) = devices.register(
         chip_id.clone(),
         hi.board,
         hi.fw_version,
@@ -135,6 +141,7 @@ pub(crate) async fn run_stream_with_auto_update<R, W>(
     );
     let _detach_guard = DetachGuard {
         devices: devices.clone(),
+        generation,
         chip_id: chip_id.clone(),
     };
 
@@ -153,11 +160,17 @@ pub(crate) async fn run_stream_with_auto_update<R, W>(
                 "suzu: auto-updating {upd_chip} ({upd_board}) {upd_fw} -> {target_ver} on {upd_endpoint}..."
             );
             match upd_devices
-                .flash_target(&upd_endpoint, Some(&upd_board), upd_dir.as_deref())
+                .flash_checked(
+                    &upd_chip,
+                    Some(&upd_board),
+                    upd_dir.as_deref(),
+                    Some((generation, &upd_endpoint)),
+                    None,
+                )
                 .await
             {
                 Ok(msg) => {
-                    eprintln!("suzu: auto-update complete for {upd_chip} on {upd_endpoint}: {msg}");
+                    eprintln!("suzu: auto-update result for {upd_chip} on {upd_endpoint}: {msg}");
                 }
                 Err(err) => {
                     eprintln!("suzu: auto-update failed for {upd_chip} on {upd_endpoint}: {err}");
@@ -181,6 +194,7 @@ pub(crate) async fn run_stream_with_auto_update<R, W>(
             }
             frame = rx.recv() => {
                 let Some(frame) = frame else {
+                    let _ = tokio::time::timeout(Duration::from_millis(100),write_frame(&mut writer,&DeviceFrame::Bye,caps.max_line)).await;
                     break;
                 };
                 if !matches!(tokio::time::timeout(Duration::from_secs(1),write_frame(&mut writer, &frame, caps.max_line)).await, Ok(Ok(_))) {
@@ -205,10 +219,11 @@ pub(crate) async fn run_stream_with_auto_update<R, W>(
                         };
                         buf.clear();
                         if re_hi {
+                            let _ = tokio::time::timeout(Duration::from_millis(100),write_frame(&mut writer,&DeviceFrame::Bye,caps.max_line)).await;
                             break;
                         }
                         if let Some(cfg) = dev_cfg {
-                            devices.report_device_config(chip_id.clone(), cfg.key, cfg.value);
+                            devices.report_device_config(generation,chip_id.clone(), cfg.key, cfg.value);
                         }
                     }
                 }
@@ -442,6 +457,7 @@ async fn discover_once(
     }
 
     let mut summaries = Vec::new();
+    let mut pending = Vec::new();
 
     for info in available {
         let SerialPortType::UsbPort(usb) = info.port_type else {
@@ -538,7 +554,7 @@ async fn discover_once(
                 let worker_devices = devices.clone();
                 let worker_shutdown = shutdown.clone();
                 let worker_firmware_dir = firmware_dir.clone();
-                workers.spawn(async move {
+                pending.push(async move {
                     run_serial_worker(
                         serial_port,
                         port_name,
@@ -568,7 +584,12 @@ async fn discover_once(
         }
     }
 
+    // A fast greeting can launch an automatic update immediately. Publish
+    // the USB identities before any new worker can capture its target.
     devices.update_ports(summaries);
+    for worker in pending {
+        workers.spawn(worker);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,7 +620,7 @@ async fn run_serial_worker(
     let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_side);
 
     let (in_tx, mut in_rx) = mpsc::channel::<Vec<u8>>(32);
-    let (out_tx, out_rx) = std_mpsc::channel::<Vec<u8>>();
+    let (out_tx, out_rx) = std_mpsc::sync_channel::<Vec<u8>>(16);
 
     let _rx_pump = AbortOnDrop(tokio::spawn(async move {
         while let Some(chunk) = in_rx.recv().await {
@@ -615,8 +636,16 @@ async fn run_serial_worker(
             match bridge_read.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if out_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
+                    let mut chunk = buf[..n].to_vec();
+                    loop {
+                        match out_tx.try_send(chunk) {
+                            Ok(()) => break,
+                            Err(std_mpsc::TrySendError::Disconnected(_)) => return,
+                            Err(std_mpsc::TrySendError::Full(bytes)) => {
+                                chunk = bytes;
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                        }
                     }
                 }
             }
@@ -624,8 +653,18 @@ async fn run_serial_worker(
     });
 
     let (stop_bridge, blocking_cancel) = watch::channel(false);
+    let (boot_tx, boot_rx) = std_mpsc::sync_channel(1);
+    if let Some(worker) = devices
+        .inner
+        .lock()
+        .unwrap()
+        .serial_workers
+        .get_mut(&port_name)
+    {
+        worker.boot = Some(boot_tx);
+    }
     let io_task = tokio::task::spawn_blocking(move || {
-        blocking_serial_bridge(serial_port, in_tx, out_rx, blocking_cancel);
+        blocking_serial_bridge(serial_port, in_tx, out_rx, blocking_cancel, boot_rx);
     });
 
     run_stream_with_auto_update(
@@ -651,11 +690,22 @@ fn blocking_serial_bridge(
     in_tx: mpsc::Sender<Vec<u8>>,
     out_rx: std_mpsc::Receiver<Vec<u8>>,
     cancel: watch::Receiver<bool>,
+    boot: std_mpsc::Receiver<super::BootRequest>,
 ) {
     let mut read_buf = [0u8; 1024];
     let mut idle_ticks: u8 = 0;
 
     loop {
+        if let Ok(request) = boot.try_recv() {
+            if !request.start() {
+                let _ = request.ack.send(Err(io::ErrorKind::TimedOut.into()));
+                continue;
+            }
+            // A leading newline terminates a partially drained frame.
+            let result = write_and_flush(&mut *port, b"\nboot\n");
+            let _ = request.ack.send(result);
+            break;
+        }
         if !drain_outbound(&mut *port, &out_rx) {
             break;
         }
@@ -873,7 +923,7 @@ mod tests {
         ));
 
         dev_write
-            .write_all(b"hi esp32-77 esp32-tdisplay 0.1.0 hz=20 max=64 want=host.,sys.cpu\n")
+            .write_all(b"hi esp32-77 esp32-tdisplay 0.1.0 hz=20 max=64 entries=8 key=16 val=32 counted=1 evtms=1 want=host.,sys.cpu\n")
             .await
             .unwrap();
         dev_write.flush().await.unwrap();
@@ -884,6 +934,10 @@ mod tests {
             .unwrap();
         assert_eq!(active.id, "esp32-77");
         assert_eq!(active.capabilities.hz, 20);
+        assert_eq!(active.capabilities.max_entries, 8);
+        assert_eq!(active.capabilities.max_key, 16);
+        assert_eq!(active.capabilities.max_val, 32);
+        assert!(active.capabilities.counted && active.capabilities.evtms);
         assert_eq!(active.capabilities.max_line, 64);
         assert_eq!(active.capabilities.want, vec!["host.", "sys.cpu"]);
 
@@ -991,7 +1045,7 @@ mod tests {
         // 2. Re-sending `hi` while live detaches cleanly so composer stops.
         let (host_side, dev_side) = tokio::io::duplex(4096);
         let (host_read, host_write) = tokio::io::split(host_side);
-        let (_dev_read, mut dev_write) = tokio::io::split(dev_side);
+        let (mut dev_read, mut dev_write) = tokio::io::split(dev_side);
         let (_cancel_tx, cancel_rx) = watch::channel(false);
 
         let task = tokio::spawn(run_stream(
@@ -1020,6 +1074,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let mut bytes = Vec::new();
+        dev_read.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"bye\n");
         assert!(devices.inventory().devices.is_empty());
     }
 

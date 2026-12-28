@@ -63,7 +63,7 @@ To inspect a port without writing flash, run:
 suzu setup --probe-only --port <PORT>
 ```
 
-Probing enters the ESP ROM bootloader and resets the board back to normal boot. If you want non-interactive flashing with `suzu setup auto`, unplug unrelated ESP or RP2040 boards first (or pass `--port <PORT>`), because `suzu setup auto` flashes every unambiguous candidate without prompting.
+Probing enters the ESP ROM bootloader and resets the board back to normal boot. Unplug unrelated boards before using `suzu setup auto`. It can flash unambiguous ESP candidates or a single mounted BOOTSEL drive without prompting. To reboot a Matrix over serial, select its port explicitly with `--port <PORT>`.
 
 ### Flashing an RP2040 for the first time
 
@@ -73,13 +73,19 @@ A brand-new Waveshare RP2040-Matrix does not speak Suzu's serial protocol yet, s
 2. Confirm an `RPI-RP2` mass-storage drive mounts on your computer.
 3. Run `suzu setup --port <DRIVE>` with the actual drive or mount path, for example `suzu setup --port E:` or `suzu setup --port /mnt/rp2`. A bootloader volume appears in the OS file manager, outside the dashboard’s serial port list. Select it explicitly when a serial board is also connected. Suzu checks `INFO_UF2.TXT` for `Board-ID: RPI-RP2` and copies `rp2040-matrix.uf2`. The board reboots and attaches as `live` when discovery is enabled.
 
-Once Suzu firmware is running on the RP2040, future updates or re-flashes reboot the board into `RPI-RP2` automatically over serial (`boot\n`), ignoring any pre-existing UF2 drives.
+For a powered Matrix, start an update manually. The service checks the image before asking a live board to reboot into BOOTSEL. Serial updates require the OS to mount the new drive where the service can see it. Disconnect other bootloader devices before starting. Existing drives are excluded. A change in mounted volumes during direct setup confirmation stops the reboot. Suzu requires the same single new matching drive on two consecutive scans. Interactive direct setup asks you to confirm that drive before copying. On a headless host, prefer manual BOOTSEL and an explicit mount path. The service skips unattended Matrix reboots because a shared Board-ID cannot establish which unit mounted.
 
 ## Automatic updates and manual updates
 
-By default (`auto_update = true`), when a confirmed `live` board sends a valid `hi` with a matching board ID and a strictly older numeric firmware version than the active manifest, `suzu serve` updates it automatically. Candidate ports and custom boards (`board = custom`) are never auto-updated.
+By default (`auto_update = true`), when a confirmed `live` ESP display sends a valid `hi` with a matching board ID and a strictly older numeric firmware version than the active manifest, `suzu serve` updates it automatically. Candidate ports and custom boards (`board = custom`) are never auto-updated.
 
-During an update, the port transitions to `updating`, other displays remain live, and each `(chip_id, target_version)` is attempted at most once per daemon run to prevent flash loops. After flashing completes, the board reboots and re-attaches as `live`.
+For a manual update through the daemon, the dashboard and interactive setup show the eligible board names and image hash prefixes before confirmation. A shared USB bridge can match more than one board. The daemon checks the target token and full image and board digests again after queuing. If a device reconnects or its pack changes, review a fresh plan. Duplicate live chip IDs block flashing on both ports until the ambiguity is resolved.
+
+During an update, the port transitions to `updating`, other displays remain live, and each `(chip_id, target_version)` is attempted at most once per daemon run to prevent flash loops. A queued update stops if its original session changes. ESP updates also compare the six hexadecimal digits in the live ID with the ROM factory MAC suffix. Those digits are a consistency check and can collide. Use explicit offline setup for custom identification formats.
+
+Closing a browser tab or losing the CLI connection after handoff leaves the service in charge of the write. Check `suzu list`, `suzu list --json` or Displays before attempting another update. The service keeps the last 32 results in memory. A transfer can be `failed`, `transferred` or `uncertain` (for example a disconnect during the final UF2 write). Only a fresh matching chip, board and version within 30 seconds changes a result to `confirmed`. A transfer alone provides no readback guarantee. An offline setup cannot confirm a running version.
+
+If the drive never appears, look for a BOOTSEL volume and mount it manually or unplug and reconnect the Matrix to resume the installed firmware. If an ESP transfer stops after erase, retry setup with the correct port and board. The writer retries an explicit negative acknowledgement only. A missing acknowledgement leaves the block outcome uncertain.
 
 To disable automatic updates, set `auto_update = false` in `suzu.toml` or start with `suzu serve --no-auto-update`. When disabled, you can update manually at any time via:
 

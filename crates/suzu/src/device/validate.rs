@@ -266,6 +266,8 @@ pub fn validate_board_dir(
                         "esp-slip firmware {} header byte 0 is 0x{:02x}, expected 0xE9",
                         spec.firmware, bytes[0]
                     ));
+                } else if let Err(e) = super::flash::esp_slip::validate_esp_image(&spec, bytes) {
+                    report.errors.push(e.to_string());
                 } else {
                     report.checks.push(format!(
                         "esp-slip image {} ({} bytes, magic 0xE9)",

@@ -59,3 +59,7 @@ expect dirty false
 tick 23000
 expect identifying false
 expect dirty true
+
+# Shared with the Rust composer regression for a 34-byte error key.
+rx 90000 evt error event down (backup.nightly.database-primary-01)
+expect overlay error event down (backup.nightly.database-primary-01)

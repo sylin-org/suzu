@@ -104,6 +104,12 @@ enum Cmd {
         /// Target user account for the Linux background service (defaults to SUDO_USER / current user)
         #[arg(long)]
         user: Option<String>,
+        /// Linux only. Initialize a missing service config from this TOML file.
+        #[arg(long,conflicts_with_all=["no_service","uninstall"])]
+        import_config: Option<PathBuf>,
+        /// Linux only. Confirm a first service start with defaults when the invoking user's XDG path is unavailable.
+        #[arg(long, conflicts_with_all=["import_config","no_service","uninstall"])]
+        use_default_config: bool,
         /// Skip installing or enabling the background service
         #[arg(long)]
         no_service: bool,
@@ -348,6 +354,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             dry_run,
             uninstall,
             user,
+            import_config,
+            use_default_config,
             no_service,
             service,
             auto_start,
@@ -356,6 +364,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             dry_run,
             uninstall,
             user,
+            import_config,
+            use_default_config,
             no_service,
             service,
             auto_start,
@@ -505,7 +515,10 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 println!("{}", serde_json::to_string_pretty(&inv)?);
                 return Ok(ExitCode::SUCCESS);
             }
-            if inv.devices.is_empty() && inv.ports.is_empty() {
+            for update in &inv.updates {
+                println!("{}: {} {}", update.port, update.state, update.message);
+            }
+            if inv.devices.is_empty() && inv.ports.is_empty() && inv.updates.is_empty() {
                 println!("No Suzu devices or candidate ports detected.");
                 return Ok(ExitCode::SUCCESS);
             }
@@ -762,6 +775,7 @@ async fn run_serve(
     let dev_cfg_task = {
         let store = store.clone();
         let config = shared_config.clone();
+        let devices = devices.clone();
         let mut cfg_rx = devices.subscribe_device_config();
         let mut cfg_shut = shutdown_rx.clone();
         tokio::spawn(async move {
@@ -778,22 +792,19 @@ async fn run_serve(
                             Ok(ev) => {
                                 let config = config.clone();
                                 let store = store.clone();
-                                if let Err(err) = tokio::task::spawn_blocking(move || {
+                                let devices = devices.clone();
+                                let task = tokio::task::spawn_blocking(move || {
                                     let scoped_key = format!("@{}/{}", ev.chip_id, ev.key);
-                                    if let Ok(mut guard) = config.lock()
-                                        && store.set(&scoped_key, &ev.value).is_ok()
-                                    {
-                                        guard.0.keys.insert(scoped_key, ev.value);
-                                        if let Some(path) = guard.1.clone()
-                                            && let Err(err) = guard.0.save_atomic(&path)
-                                        {
-                                            eprintln!(
-                                                "suzu: failed to save {}: {err:#}",
-                                                path.display()
-                                            );
-                                        }
+                                    let Ok(mut guard) = config.lock() else { return };
+                                    if !devices.is_current(&ev.chip_id, ev.generation) { return; }
+                                    let (cfg, path) = &mut *guard;
+                                    match cfg.commit(&store, path.as_deref(), &[(&scoped_key, Some(&ev.value))]) {
+                                        Ok(Ok(_)) => {}
+                                        Err(e) => eprintln!("suzu: invalid button setting: {e}"),
+                                        Ok(Err(e)) => eprintln!("suzu: button setting applied in RAM only: {e:#}"),
                                     }
-                                }).await { eprintln!("suzu: device config task failed: {err}"); }
+                                });
+                                if let Err(err) = task.await { eprintln!("suzu: device config task failed: {err}"); }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -828,6 +839,7 @@ async fn run_serve(
     );
 
     let mut http_shut = shutdown_rx.clone();
+    let update_manager = devices.clone();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
@@ -845,6 +857,7 @@ async fn run_serve(
                 }
             } => {}
         }
+        update_manager.stop_admitting_updates();
         let _ = shutdown_tx.send(true);
     });
     // Bound the HTTP drain even if a peer has stopped reading the socket.
@@ -856,6 +869,7 @@ async fn run_serve(
         } => {}
     }
 
+    devices.drain_updates().await;
     let _ = tokio::join!(
         sweep_task,
         sensor_task,
@@ -974,75 +988,89 @@ fn format_run_label(cmd: &[String]) -> String {
 
 fn run_wrapped(host: &str, key: &str, cmd: &[String]) -> Result<ExitCode> {
     let label = format_run_label(cmd);
-    let progress_line = format!("progress {key} {label}\n");
-    let daemon_reachable = suzu::snapshot::validate_key(key).is_ok()
-        && !key.starts_with('@')
-        && http_request_with_timeout(
-            host,
-            "POST",
-            "/api/v1/cmd",
-            Some(&progress_line),
-            Duration::from_millis(300),
-        )
-        .is_ok();
-
-    let (stop_tx, heartbeat) = if daemon_reachable {
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let hb_host = host.to_string();
-        let hb_line = format!("renew {key}\n");
-        let handle = std::thread::spawn(move || {
-            while matches!(
-                rx.recv_timeout(Duration::from_secs(10)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) {
-                let _ = http_request_with_timeout(
-                    &hb_host,
-                    "POST",
-                    "/api/v1/cmd",
-                    Some(&hb_line),
-                    Duration::from_millis(500),
-                );
+    let owner = format!(
+        "{:x}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let valid = suzu::snapshot::validate_key(key).is_ok() && !key.starts_with('@');
+    let report = {
+        let host = host.to_string();
+        let id = key.to_string();
+        move |action: &str, text: &str| -> Option<Duration> {
+            if !valid {
+                return None;
             }
-        });
-        (Some(tx), Some(handle))
-    } else {
-        (None, None)
+            let body =
+                serde_json::json!({"id":id,"owner":owner,"action":action,"text":text}).to_string();
+            let timeout = Duration::from_millis(300);
+            match suzu::http_client::request(
+                &host,
+                "POST",
+                "/api/v1/run",
+                &body,
+                "application/json",
+                timeout,
+                timeout,
+            ) {
+                Ok((409, _)) => None,
+                Ok((200, body)) => Some(Duration::from_millis(
+                    body.trim()
+                        .parse::<u64>()
+                        .unwrap_or(10000)
+                        .clamp(250, 10000),
+                )),
+                _ => Some(Duration::from_secs(2)),
+            }
+        }
     };
+    let (stop_tx, rx) = std::sync::mpsc::channel::<()>();
+    let initial = report("running", &label);
+    let heartbeat = initial.and_then(|mut interval| {
+        let beat = report.clone();
+        std::thread::Builder::new()
+            .name("suzu-run".into())
+            .spawn(move || {
+                while matches!(
+                    rx.recv_timeout(interval),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let Some(next) = beat("running", &label) else {
+                        return false;
+                    };
+                    interval = next;
+                }
+                true
+            })
+            .ok()
+    });
 
     let start = Instant::now();
     let status_res = ProcessCommand::new(&cmd[0]).args(&cmd[1..]).status();
     drop(stop_tx);
-    if let Some(handle) = heartbeat {
-        let _ = handle.join();
-    }
+    // Once the daemon acknowledges a cancellation, keep it local even if
+    // the child outlives the daemon's bounded cancellation history.
+    let report_exit = heartbeat.map_or(initial.is_some(), |handle| handle.join().unwrap_or(true));
+    let finish = |action: &str, text: &str| {
+        if report_exit {
+            let _ = report(action, text);
+        }
+    };
 
     let status = match status_res {
         Ok(s) => s,
         Err(err) => {
-            if daemon_reachable {
-                let _ = http_request_with_timeout(
-                    host,
-                    "POST",
-                    "/api/v1/cmd",
-                    Some(&format!("progress {key} clear\n")),
-                    Duration::from_millis(300),
-                );
-            }
+            finish("clear", "");
             return Err(err).with_context(|| format!("failed to launch '{}'", cmd[0]));
         }
     };
 
     let secs = start.elapsed().as_secs();
     if status.success() {
-        if daemon_reachable {
-            let _ = http_request_with_timeout(
-                host,
-                "POST",
-                "/api/v1/cmd",
-                Some(&format!("progress {key} done ({secs}s)\n")),
-                Duration::from_millis(300),
-            );
-        }
+        finish("done", &format!("({secs}s)"));
         Ok(ExitCode::SUCCESS)
     } else {
         #[cfg(unix)]
@@ -1055,15 +1083,7 @@ fn run_wrapped(host: &str, key: &str, cmd: &[String]) -> Result<ExitCode> {
         };
         #[cfg(not(unix))]
         let code = status.code().unwrap_or(1);
-        if daemon_reachable {
-            let _ = http_request_with_timeout(
-                host,
-                "POST",
-                "/api/v1/cmd",
-                Some(&format!("progress {key} fail exit {code} ({secs}s)\n")),
-                Duration::from_millis(300),
-            );
-        }
+        finish("fail", &format!("exit {code} ({secs}s)"));
         Ok(ExitCode::from(code.clamp(1, 255) as u8))
     }
 }
@@ -1447,6 +1467,8 @@ mod tests {
                 dry_run: false,
                 uninstall: false,
                 user: None,
+                import_config: None,
+                use_default_config: false,
                 no_service: false,
                 service: false,
                 auto_start: false,
@@ -1472,6 +1494,8 @@ mod tests {
                 dry_run: true,
                 uninstall: false,
                 user: Some(ref u),
+                import_config:None,
+                use_default_config:false,
                 no_service: true,
                 service: true,
                 auto_start: true,
@@ -1499,6 +1523,33 @@ mod tests {
         assert!(Cli::try_parse_from(["suzu", "badge", "lock", "off"]).is_ok());
         assert!(Cli::try_parse_from(["suzu", "badge", "clear"]).is_ok());
         assert!(Cli::try_parse_from(["suzu", "badge", "lock", "--ttl", "60"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn cleared_wrapper_skips_exit_report_and_preserves_exit_code() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/api/v1/run",
+            axum::routing::post(move |body: String| async move {
+                tx.send(body).unwrap();
+                axum::http::StatusCode::CONFLICT
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        #[cfg(windows)]
+        let cmd = ["cmd.exe".into(), "/C".into(), "exit 7".into()];
+        #[cfg(not(windows))]
+        let cmd = ["sh".into(), "-c".into(), "exit 7".into()];
+        let code = tokio::task::spawn_blocking(move || run_wrapped(&host, "test", &cmd))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, ExitCode::from(7));
+        assert!(rx.try_recv().unwrap().contains("running"));
+        assert!(rx.try_recv().is_err());
+        server.abort();
     }
 
     #[test]

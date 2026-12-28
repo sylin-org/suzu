@@ -69,7 +69,7 @@ To watch a remote server running Suzu over your own SSH connection, run `suzu pu
 
 ## Install
 
-These instructions cover the [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0). Run `suzu --version` to check your binary. The current checkout is [0.6.0-rc.2](docs/compatibility.md#release-and-development-builds). Build it with `cargo build --locked` and use the binary in `target/debug` for both the service and CLI. Run `suzu doctor` to compare their versions.
+These instructions cover the [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0). Run `suzu --version` to check your binary. The current checkout is [0.6.0-rc.3](docs/compatibility.md#release-and-development-builds). Build it with `cargo build --locked` and use the binary in `target/debug` for both the service and CLI. Run `suzu doctor` to compare their versions.
 
 ### Native executable
 
@@ -193,7 +193,7 @@ All three boards show progress and badges alongside telemetry. Run `suzu boards`
 3. **Serial devices** — Run `suzu list`. A `live` display is ready. For a `candidate` port, verify the board model and port, then run `suzu setup` interactively or click Flash in `/app/`. Suzu checks the chip fingerprint before writing, though a matching USB adapter alone cannot verify display wiring.
 4. Click Identify in `/app/` to blink a live unit, then adjust brightness, rotation, or face. Preferences save to `suzu.toml` on the host, including changes made with physical buttons.
 
-Confirmed Suzu boards auto-update when a newer local firmware image is bundled (disable with `suzu serve --no-auto-update` or `auto_update = false` in `suzu.toml`). For non-interactive flashing, `suzu setup auto` flashes unambiguous candidates without prompting, so unplug unrelated ESP or RP2040 boards first or pass `--port <PORT>`. To inspect a port without writing flash, run `suzu setup --probe-only --port <PORT>` (probing can reset ESP boards).
+Confirmed ESP displays can auto-update when a newer local firmware image is bundled (disable with `suzu serve --no-auto-update` or `auto_update = false` in `suzu.toml`). Matrix updates require manual selection because BOOTSEL identifies a board family shared by many units. Unplug unrelated boards before using `suzu setup auto`. It can flash unambiguous ESP candidates or a single mounted BOOTSEL drive without prompting. To reboot a Matrix over serial, select its port explicitly with `--port <PORT>`. To inspect a port without writing flash, run `suzu setup --probe-only --port <PORT>` (probing can reset ESP boards).
 
 If USB power stays on after the host shuts down or goes silent for 30 seconds, the display drops into an idle animation while keeping the hostname in RAM until power is lost. See [the hardware guide](docs/hardware.md) for exact buying notes, pinouts, first-time RP2040 flashing, OS USB drivers, and blank-screen recovery.
 

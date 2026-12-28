@@ -4,17 +4,17 @@ Run `suzu --version` to check the host version and `suzu boards` to see which pa
 
 ## Release and development builds
 
-The [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0) and the current `0.6.0-rc.2` checkout have different command and firmware support. Use `suzu --version` for the CLI and `/api/v1/info` for the running service. The development `suzu doctor` compares both. Earlier post-release checkouts also reported `0.5.0`, so check the embedded firmware when identifying those builds.
+The [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0) and the current `0.6.0-rc.3` checkout have different command and firmware support. Use `suzu --version` for the CLI and `/api/v1/info` for the running service. The development `suzu doctor` compares both. Earlier post-release checkouts also reported `0.5.0`, so check the embedded firmware when identifying those builds.
 
-| Board | Tagged `v0.5.0` | `0.6.0-rc.2` |
+| Board | Tagged `v0.5.0` | `0.6.0-rc.3` |
 | --- | --- | --- |
-| `esp8266-oled` | `0.1.6` | `0.1.7` |
-| `esp32-tdisplay` | `0.1.9` | `0.1.10` |
-| `rp2040-matrix` | `0.1.2` | `0.1.2` |
+| `esp8266-oled` | `0.1.6` | `0.1.8` |
+| `esp32-tdisplay` | `0.1.9` | `0.1.11` |
+| `rp2040-matrix` | `0.1.2` | `0.1.3` |
 
 When moving from 0.5.0 to 0.6, check these changes.
 
-- **Wrapped commands.** Upgrade the CLI and service together. The new wrapper sends `renew <id>` every ten seconds. A 0.5.0 service rejects it and can let a long task expire. An older wrapper can overwrite a newer waiting state. Child commands still execute in either case.
+- **Wrapped commands.** Upgrade the CLI and service together. Each wrapper sends its own owner ID and label to `POST /api/v1/run` at an interval based on the activity lifetime. A 0.5.0 daemon lacks that route. Child commands still execute in either case.
 - **Software-only sessions.** Start `suzu serve --no-serial` to skip serial discovery and disable firmware writes through that instance. The service reports effective `serial_enabled` and `auto_update` alongside `configured_auto_update`.
 - **Streaming clients.** Cache the last `log` event. A new connection gets the full ring, then updates arrive only when events change. Web and Pulse sessions still appear in the device inventory.
 - **Progress.** A live activity owns the five standard `progress.*` fields, including scoped overrides. Older raw values become visible again after the activity ends if they are still live.
@@ -44,7 +44,7 @@ Suzu still reads existing `suzu.toml` files; missing top-level fields fall back 
 | Activity expiry | `progress` commands expire after 30 seconds by default. If you define a custom `[ttl_secs]` table, include `"progress." = 30` so raw `set progress.*` entries expire on the same schedule (`cfg.*` and `host.name` always remain permanent). |
 | Status badges | Renew badges before they expire. The shared lifetime defaults to 600 seconds even if you omit `"badge."` from `[ttl_secs]`. Active badges use one `badge.active` entry on the wire. |
 | Windows service | On Windows, `suzu install --service` installs a native Windows Service (`Suzu`, config at `C:\ProgramData\Suzu\suzu.toml`) that starts at boot with no console window. |
-| Firmware auto-update | Confirmed boards update automatically when the active pack has a newer firmware version. To hold updates while upgrading, set `auto_update = false` in `suzu.toml` before restarting or start with `suzu serve --no-auto-update`. |
+| Firmware auto-update | Confirmed ESP displays can update automatically when the active pack has a newer firmware version. Use manual setup for RP2040. To hold ESP updates while upgrading, set `auto_update = false` in `suzu.toml` before restarting or start with `suzu serve --no-auto-update`. |
 
 ### Upgrading an installed service
 
@@ -103,13 +103,15 @@ Clients should tolerate added fields and missing optional data. Use `POST /api/v
 
 ### Serial v1
 
+Current packs advertise `counted=1` and `evtms=1`. A host that understands them sends counted repair rows and the remaining alert lifetime. Legacy combinations keep the original snapshot and six-second event formats. Upgrade the service alongside the CLI to use owner-aware `suzu run` reporting and digest-checked setup. Both sides must support flash plans with target tokens and per-board digests. If a preview or verified request fails because the daemon is older, upgrade it before retrying. Setup never falls back to an unchecked request.
+
 An older `hi` without optional capabilities falls back to manifest defaults. The host sends `progress.*`, `badge.active`, and `sys.hot` as ordinary keys, so older firmware can ignore unfamiliar keys. All three boards in the [0.5.0 bundle](#release-and-development-builds) display progress and badges alongside telemetry.
 
 ### Reconnects
 
 On Unix, `SIGTERM` and `SIGINT` both start an orderly shutdown. The serial session sends one best-effort `bye`. A stalled dashboard cannot delay serial shutdown. Pulse retries a lost SSH tunnel with backoff up to 30 seconds, keeping the last hostname while clearing live readings.
 
-A fresh connection receives a full snapshot. Displays clear readings on `bye` or after 30 seconds of silence, though a powered board keeps the hostname in RAM until it loses power.
+A fresh connection receives a full snapshot. Displays clear readings on `bye` or after 30 seconds of silence, though a powered board keeps the hostname in RAM. The new packs also retain brightness, quiet mode, rotation and face until power loss or a host change.
 
 ### Board packs
 

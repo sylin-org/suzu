@@ -22,6 +22,10 @@ fn default_max_val() -> usize {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
+    #[serde(default)]
+    pub counted: bool,
+    #[serde(default)]
+    pub evtms: bool,
     pub want: Vec<String>,
     pub hz: u16,
     pub max_line: usize,
@@ -37,6 +41,8 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
+            counted: false,
+            evtms: false,
             want: vec!["host.".into(), "sys.".into(), "cfg.".into()],
             hz: 2,
             max_line: 128,
@@ -84,6 +90,8 @@ pub struct BoardSpec {
 impl BoardSpec {
     pub fn default_capabilities(&self) -> Capabilities {
         Capabilities {
+            counted: false,
+            evtms: false,
             want: self.default_want.clone(),
             hz: self.default_hz.max(1),
             max_line: self.default_max.max(32),
