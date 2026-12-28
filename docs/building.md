@@ -69,15 +69,62 @@ Each static Linux archive includes a [Guix package and Shepherd service](operati
 
 ### 3. Publish a release (GitHub, crates.io, npm, Homebrew)
 
-`prepare-npm` writes a local package with checksums from the release binaries, runs the launcher tests, and packs the tarball. The other commands default to dry-run plans (though they may contact registries to verify prerequisites), so actual publication or a tap update requires `--execute`. Make sure the matching GitHub Release assets are up before publishing the npm launcher.
+Use a clean checkout and keep repository release immutability enabled. Bump the workspace and lockfile, npm metadata and checksum version together. Merge into `main`, wait for its push CI, then tag that exact commit. Dispatching Release on a branch verifies the build without publishing. The weekly scheduled build skips the FreeBSD archive cache to catch unavailable mirrors.
 
 ```powershell
-.\scripts\build.ps1 -Target all
-.\scripts\publish.ps1 prepare-npm         # Bake SHA-256 checksums, run launcher tests, npm pack
-.\scripts\publish.ps1 crate               # Dry-run crates.io package & verify (--execute to publish)
-.\scripts\publish.ps1 github              # Print GitHub Release plan (--execute to create draft)
-.\scripts\publish.ps1 npm                 # Print npm plan (--execute to publish; checks GitHub Release first)
-.\scripts\publish.ps1 homebrew            # Print Homebrew tap formula plan (--execute to update ../homebrew-tap)
+$tag = 'v' + (Get-Content packaging/npm/package.json -Raw | ConvertFrom-Json).version
+git switch main
+git pull --ff-only
+gh workflow run release.yml --ref main
+# Inspect the successful branch run before tagging.
+git tag -a $tag -m "Suzu $tag"
+git push origin $tag
+gh workflow run release.yml --ref $tag
 ```
+
+Check the tag run and public release before continuing. Only a matching tag on current main with successful main CI can publish. The job verifies all five executables and archives, generates the checksum manifest and checks the remote draft before publishing. A retry accepts identical assets or fills missing draft files. If a rebuilt file differs, recover the original artifacts from that run. Never replace public files. Use a new version to correct an existing release.
+
+From a clean worktree at the exact tag, download the public files into a dedicated directory. All downstream publications use the public checksums. The commands below require authenticated GitHub, Cargo and npm CLIs and a local checkout of the tap. Omit `--execute` to preview a publishing step.
+
+```powershell
+git switch --detach $tag
+$out = "dist/$tag"
+python tools/publish.py --dist $out fetch
+python tools/publish.py --dist $out prepare-npm --require-all-targets
+python tools/publish.py crate --execute
+python tools/publish.py --dist $out npm --execute
+python tools/publish.py --dist $out homebrew --execute
+git -C ../homebrew-tap diff -- Formula/suzu.rb
+git -C ../homebrew-tap commit -m "Update Suzu to $tag" -- Formula/suzu.rb
+git -C ../homebrew-tap push origin main
+```
+
+Complete any npm authentication prompt. Allow registry metadata to propagate, then check a fresh Cargo install, npm launcher and the tap. Compare installed versions with the tag before retrying any publication. On a Linux test host without an existing Suzu formula, run `sh tools/test_homebrew.sh VERSION RAW_BINARY_SHA256` with the corresponding Linux executable digest. It disables automatic cleanup and dependency removal, retains existing taps, and compares installed package versions after cleanup.
+
+### 4. Upgrade an existing fleet
+
+Keep the JSON inventory, credentials and a private state directory outside the repository. The inventory keys under `hosts` are SSH aliases with explicit users, pinned host files, host key aliases, private identities and strict host checking. Use `sudo` or `doas` for noninteractive elevation. For `external`, supply an `admin` command array that accepts the alias and a quoted remote shell command as two extra arguments. The adapter handles authentication and returns the remote exit code. Guix can specify a pinned `guix` executable matching the current system channels. Set `windows` to include the local managed Windows service.
+
+```json
+{
+  "hosts": {
+    "linux-alias": {"elevation": "sudo"},
+    "bsd-alias": {"elevation": "doas"},
+    "guix-alias": {"elevation": "external", "guix": "/path/to/pinned/guix"}
+  },
+  "admin": ["pwsh", "-NoProfile", "-File", "/path/to/local-adapter.ps1"],
+  "windows": true
+}
+```
+
+```powershell
+$plan = @('--inventory', $inventory, '--state', $state, '--tag', $tag)
+python tools/deploy.py @plan
+python tools/deploy.py @plan --apply
+```
+
+The first command downloads and verifies the public release and reads existing services. Use `--host ALIAS` to limit a run. The tool expects managed native installations, the packaged Guix system and profile layout, or a versioned NixOS binary referenced from `/etc/nixos/suzu.nix`. It checks the default loopback API and preserves the existing configuration and automatic update policy. The local Windows installer requests elevation through UAC.
+
+Use a fresh state directory per rollout. Rerun the same command after interruption to resume. Completed hosts are verified again. A failed activation restores the prior executable and declarative inputs and checks the original service. Host rollback never downgrades display firmware. If recovery cannot be verified, inspect the journal and service logs before retrying. Private rollback copies on each host and the local journal must remain available until verification is complete.
 
 [Back to Suzu](../README.md) · [Architecture](../DESIGN.md) · [Roadmap](../ROADMAP.md)

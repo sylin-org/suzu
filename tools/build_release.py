@@ -21,7 +21,9 @@ Shortcuts:
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+from contextlib import contextmanager
 import io
 import os
 import platform
@@ -409,10 +411,17 @@ def build_freebsd_docker(keep_docker_cache: bool) -> Path:
     return dst
 
 
+@contextmanager
+def reproducible_tar(path):
+    with path.open("wb") as output, gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w") as archive:
+            yield archive
+
+
 def package_freebsd_tarball(binary: Path) -> Path:
     archive = DIST_DIR / "suzu-freebsd-x86_64.tar.gz"
     root = "suzu-freebsd-x86_64"
-    with tarfile.open(archive, "w:gz") as tf:
+    with reproducible_tar(archive) as tf:
         add_tar_bytes(tf, f"{root}/suzu", binary.read_bytes(), 0o755)
         for doc in ("README.md", "LICENSE"):
             src = REPO_ROOT / doc
@@ -435,7 +444,7 @@ def add_tar_bytes(tf: tarfile.TarFile, arcname: str, data: bytes, mode: int) -> 
 def package_linux_tarball(target: str, binary: Path, *, static_musl: bool = True) -> Path:
     archive = DIST_DIR / f"suzu-{target}.tar.gz"
     root = f"suzu-{target}"
-    with tarfile.open(archive, "w:gz") as tf:
+    with reproducible_tar(archive) as tf:
         add_tar_bytes(tf, f"{root}/suzu", binary.read_bytes(), 0o755)
         if static_musl:
             # Native builds may require a dynamic loader absent on Guix.
@@ -464,14 +473,9 @@ def package_linux_tarball(target: str, binary: Path, *, static_musl: bool = True
 def package_windows_zip(binary: Path) -> Path:
     archive = DIST_DIR / "suzu-windows-x86_64.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.write(binary, "suzu.exe")
-        install_ps1 = WIN_PKG_DIR / "install.ps1"
-        if install_ps1.is_file():
-            zf.write(install_ps1, "install.ps1")
-        for doc in ("README.md", "LICENSE"):
-            src = REPO_ROOT / doc
-            if src.is_file():
-                zf.write(src, doc)
+        for leaf, src in [("suzu.exe", binary), ("install.ps1", WIN_PKG_DIR / "install.ps1"),
+                          ("README.md", REPO_ROOT / "README.md"), ("LICENSE", REPO_ROOT / "LICENSE")]:
+            zf.writestr(zipfile.ZipInfo(leaf), src.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     return archive
 
 

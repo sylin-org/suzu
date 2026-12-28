@@ -50,7 +50,7 @@ class ReleaseContract(unittest.TestCase):
     def test_missing_and_stale_assets(self):
         with tempfile.TemporaryDirectory() as td, patch.object(publish, "DIST_DIR", Path(td)):
             hashes = dict.fromkeys(publish.RAW_BINARIES, "a" * 64)
-            package = {"version": "1"}
+            package = {"name": "@sylin-org/suzu", "version": "1"}
             sums = dict(package, algorithm="sha256", binaries=hashes)
             path = Path(td) / "test.tgz"
 

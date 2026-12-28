@@ -55,7 +55,7 @@ class FreeBSDRelease(unittest.TestCase):
         self.assertNotIn("contents: write", before)
         self.assertIn("needs: verify", publish)
         self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", publish)
-        self.assertLess(publish.index("sha256sum --check"), publish.index("action-gh-release"))
+        self.assertLess(publish.index("sha256sum --check"), publish.index("tools/publish.py"))
 
 
 class FreeBSDSysroot(unittest.TestCase):

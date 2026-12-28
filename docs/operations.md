@@ -63,10 +63,8 @@ Shepherd uses the same firmware update policy as `suzu serve`. Confirmed ESP dis
 
 ### `suzu install` vs. standalone scripts
 
-`packaging/linux/install.sh` and `packaging/windows/install.ps1` are standalone bootstrap scripts that do not call `suzu install`:
-
-- `packaging/linux/install.sh` downloads a release tarball (or uses `--binary PATH`), checks `SHA256SUMS.txt` when `sha256sum` is available, and installs for systemd or OpenRC (use `suzu install` for runit).
-- `packaging/windows/install.ps1` is a zero-admin per-user installer that strictly verifies `SHA256SUMS.txt` via `Get-FileHash`, installs to `%LOCALAPPDATA%\Programs\Suzu`, and with `-AutoStart` registers a per-user logon Scheduled Task named `SuzuServe` (distinct from the native `LocalSystem` Windows Service `Suzu`).
+- The Linux bootstrap delegates installation and removal to `suzu install`. It requires `sha256sum` for downloads and verifies the archive before extraction. An adjacent executable or `--binary PATH` stays offline. The native installer handles systemd, OpenRC and runit.
+- The Windows bootstrap verifies downloads with `Get-FileHash` and manages a per-user installation under `%LOCALAPPDATA%\Programs\Suzu`. Its optional `-AutoStart` logon task is separate from the native Windows service. Keep the receipt next to the executable. When upgrading a legacy installation without a receipt, pass `-PreviousBinary` with the original executable from its verified archive. The installer will only interrupt an isolated managed console. If the task has no signalable console or another process is using the executable, stop that instance gracefully and retry. Uninstall retains unrecognized files.
 
 ## Passing runtime flags to installed services
 

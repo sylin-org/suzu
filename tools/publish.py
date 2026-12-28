@@ -22,7 +22,6 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -39,17 +38,26 @@ CRATE_DIR = REPO_ROOT / "crates" / "suzu"
 NPM_SRC_DIR = REPO_ROOT / "packaging" / "npm"
 DEFAULT_REPO = "sylin-org/suzu"
 
-RAW_BINARIES = (
-    "suzu-windows-x86_64.exe",
-    "suzu-linux-x86_64",
-    "suzu-linux-i686",
-    "suzu-linux-aarch64",
-    "suzu-freebsd-x86_64",
-)
+if __package__:
+    from . import release_assets, release_gate
+else:
+    import release_assets, release_gate
+
+RAW_BINARIES = release_assets.RAW_BINARIES
+sha256_file = release_assets.sha256_file
 
 
-def sha256_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def public_pins(repo):
+    if not git_is_clean():
+        raise RuntimeError("Publish from a clean worktree at the release tag")
+    return release_gate.public(repo, "v" + verify_version_parity(), git_head_sha())[1]
+
+
+def cmd_fetch(args):
+    tag = args.tag or "v" + verify_version_parity()
+    sha, _ = release_gate.public(args.repo, tag, destination=DIST_DIR)
+    print(f"Verified public release {tag} at {sha} in {DIST_DIR}")
+    return 0
 
 
 def read_workspace_version() -> str:
@@ -131,32 +139,8 @@ def collect_dist_raw_binaries() -> dict[str, str]:
 
 
 def verify_dist_checksums() -> list[Path]:
-    sums_file = DIST_DIR / "SHA256SUMS.txt"
-    if not sums_file.is_file():
-        raise RuntimeError(
-            f"Missing {sums_file}. Run scripts/build.ps1 or scripts/build.sh first."
-        )
-    assets: list[Path] = []
-    for raw_line in sums_file.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        parts = line.split()
-        if len(parts) != 2:
-            raise RuntimeError(f"Malformed line in SHA256SUMS.txt: {line}")
-        expected, name = parts[0].lower(), parts[1]
-        p = DIST_DIR / name
-        if not p.is_file():
-            raise RuntimeError(f"Missing artifact listed in SHA256SUMS.txt: {p}")
-        actual = sha256_file(p)
-        if actual != expected:
-            raise RuntimeError(
-                f"Checksum mismatch for {name}: expected {expected}, got {actual}"
-            )
-        assets.append(p)
-    if not assets:
-        raise RuntimeError("SHA256SUMS.txt contains no artifacts")
-    return assets
+    pins = release_assets.verify(DIST_DIR, verify_version_parity())
+    return [DIST_DIR / name for name in pins]
 
 
 def cmd_prepare_npm(args: argparse.Namespace) -> int:
@@ -165,12 +149,11 @@ def cmd_prepare_npm(args: argparse.Namespace) -> int:
     binaries = collect_dist_raw_binaries()
     if not binaries:
         raise RuntimeError(
-            "No raw suzu binaries found in dist/. Run scripts/build.ps1 -Target fleet first."
+            "No raw suzu binaries found in dist/. Fetch the public release first."
         )
-    if args.require_all_targets:
-        missing = [b for b in RAW_BINARIES if b not in binaries]
-        if missing:
-            raise RuntimeError(f"Missing required target binaries in dist/: {', '.join(missing)}")
+    missing = [b for b in RAW_BINARIES if b not in binaries]
+    if missing:
+        raise RuntimeError(f"Missing required target binaries in dist/: {', '.join(missing)}")
 
     stage_root = DIST_DIR / "npm-package"
     if stage_root.exists():
@@ -213,9 +196,6 @@ def cmd_prepare_npm(args: argparse.Namespace) -> int:
 def cmd_github(args: argparse.Namespace) -> int:
     version = verify_version_parity()
     assets = verify_dist_checksums()
-    missing = set(RAW_BINARIES) - {p.name for p in assets}
-    if missing:
-        raise RuntimeError(f"Missing release assets: {sorted(missing)}")
     sums_file = DIST_DIR / "SHA256SUMS.txt"
     release_files = [*assets, sums_file]
 
@@ -238,36 +218,18 @@ def cmd_github(args: argparse.Namespace) -> int:
         print("Plan only; pass --execute to modify GitHub.")
         return 0
 
-    gh = find_exe("gh")
-    if args.action == "draft":
-        cmd = [
-            gh,
-            "release",
-            "create",
-            tag,
-            "--repo",
-            args.repo,
-            "--title",
-            f"Suzu {tag}",
-            "--generate-notes",
-            "--draft",
-        ]
-        if args.prerelease:
-            cmd.append("--prerelease")
-        cmd.extend(str(p) for p in release_files)
-        subprocess.run(cmd, cwd=REPO_ROOT, check=True)
-        print(f"==> Created GitHub draft release: {tag}")
-    elif args.action == "publish":
-        cmd = [gh, "release", "edit", tag, "--repo", args.repo, "--draft=false"]
-        if args.prerelease:
-            cmd.append("--prerelease")
-        subprocess.run(cmd, cwd=REPO_ROOT, check=True)
-        print(f"==> Published GitHub release: {tag}")
+    if not git_is_clean():
+        raise RuntimeError("Publish from a clean worktree at the release tag")
+    pins = {p.name: sha256_file(p) for p in release_files}
+    release_gate.publish(args.repo, tag, head, DIST_DIR, pins,
+                         args.action == "publish", bool(args.prerelease), args.wait_ci)
     return 0
 
 
 def cmd_crate(args: argparse.Namespace) -> int:
     version = verify_version_parity()
+    if args.execute:
+        public_pins(DEFAULT_REPO)
     cargo = find_exe("cargo")
 
     if not args.allow_dirty and not git_is_clean():
@@ -329,11 +291,7 @@ def verify_release_inventory(tag: str, assets: set[str]) -> None:
     expected = f"v{verify_version_parity()}"
     if tag != expected:
         raise RuntimeError(f"Release tag {tag} does not match {expected}")
-    required = set(RAW_BINARIES)
-    required.update(name.removesuffix(".exe") + (".zip" if name.endswith(".exe") else ".tar.gz")
-                    for name in RAW_BINARIES)
-    if required - assets:
-        raise RuntimeError(f"Missing release assets {sorted(required - assets)}")
+    release_assets.inventory(assets)
 
 
 def verify_npm_package(tgz: Path, version: str) -> dict[str, str]:
@@ -341,7 +299,7 @@ def verify_npm_package(tgz: Path, version: str) -> dict[str, str]:
         manifest = json.load(archive.extractfile("package/checksums.json"))
         package = json.load(archive.extractfile("package/package.json"))
     hashes = manifest.get("binaries", {})
-    if (package.get("version") != version or manifest.get("version") != version
+    if (package.get("name") != read_npm_meta()[0] or package.get("version") != version or manifest.get("version") != version
             or manifest.get("algorithm") != "sha256" or set(hashes) != set(RAW_BINARIES)
             or any(not re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values())):
         raise RuntimeError("Incomplete or inconsistent npm target checksums. Stage all release targets.")
@@ -367,7 +325,6 @@ def cmd_npm(args: argparse.Namespace) -> int:
         )
     pins = verify_npm_package(tgz, version)
     digest = sha256_file(tgz)
-    tag = f"v{version}"
     local_npmrc = Path(args.npm_config) if args.npm_config else (REPO_ROOT / "local" / ".npmrc")
 
     print("npm publication plan")
@@ -377,26 +334,13 @@ def cmd_npm(args: argparse.Namespace) -> int:
     print(f"  sha256:  {digest}")
     print(f"  npmrc:   {local_npmrc if local_npmrc.is_file() else '(default npm auth)'}")
 
+    release = public_pins(args.repo)
+    if any(release[name] != pin for name, pin in pins.items()):
+        raise RuntimeError("Staged npm pins do not match the public manifest")
     if not args.execute:
-        print("Plan only; pass --execute to publish to npm.")
+        print("Plan only. Pass --execute to publish to npm.")
         return 0
-
-    gh = find_exe("gh")
     npm = find_exe("npm")
-
-    # Ghostlight rail: never publish an npm launcher before its GitHub Release assets exist.
-    rel = subprocess.run(
-        [gh, "release", "view", tag, "--repo", args.repo, "--json", "assets"],
-        capture_output=True,
-        text=True,
-    )
-    if rel.returncode != 0:
-        raise RuntimeError(
-            f"GitHub release {tag} does not exist on {args.repo}; "
-            "refusing to publish npm before its release binaries exist."
-        )
-
-    verify_release_pins(json.loads(rel.stdout)["assets"], pins)
     cmd = [npm, "publish", str(tgz), "--access", "public"]
     if local_npmrc.is_file():
         cmd.extend(["--userconfig", str(local_npmrc)])
@@ -405,22 +349,6 @@ def cmd_npm(args: argparse.Namespace) -> int:
     subprocess.run(cmd, cwd=REPO_ROOT, check=True)
     print(f"==> Published @sylin-org/suzu@{version} to npm.")
     return 0
-
-
-def read_dist_tarball_sha(filename: str) -> str:
-    tarball = DIST_DIR / filename
-    if tarball.is_file():
-        return sha256_file(tarball)
-    sums_path = DIST_DIR / "SHA256SUMS.txt"
-    if sums_path.is_file():
-        for line in sums_path.read_text(encoding="utf-8").splitlines():
-            parts = line.strip().split()
-            if len(parts) == 2 and parts[1] == filename:
-                return parts[0]
-    raise RuntimeError(
-        f"Missing {filename} in {DIST_DIR} (and no matching entry in SHA256SUMS.txt). "
-        "Run the release build for Linux x86_64 and aarch64 first."
-    )
 
 
 def render_homebrew_formula(
@@ -473,8 +401,9 @@ end
 
 def cmd_homebrew(args: argparse.Namespace) -> int:
     version = verify_version_parity()
-    sha_x86_64 = read_dist_tarball_sha("suzu-linux-x86_64.tar.gz")
-    sha_aarch64 = read_dist_tarball_sha("suzu-linux-aarch64.tar.gz")
+    pins = public_pins(args.repo)
+    sha_x86_64 = pins["suzu-linux-x86_64.tar.gz"]
+    sha_aarch64 = pins["suzu-linux-aarch64.tar.gz"]
     tap_dir = Path(args.tap_dir).resolve()
     formula_path = tap_dir / "Formula" / "suzu.rb"
     formula = render_homebrew_formula(version, args.repo, sha_x86_64, sha_aarch64)
@@ -502,7 +431,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Plan-by-default release publisher for Suzu (GitHub, crates.io, npm, Homebrew)."
     )
+    p.add_argument("--dist", type=Path, help="Isolated release directory")
     sub = p.add_subparsers(dest="command", required=True)
+
+    fetch = sub.add_parser("fetch", help="Download and verify a public release")
+    fetch.add_argument("--repo", default=DEFAULT_REPO)
+    fetch.add_argument("--tag")
+    fetch.set_defaults(func=cmd_fetch)
 
     p_prep = sub.add_parser(
         "prepare-npm",
@@ -511,7 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument(
         "--require-all-targets",
         action="store_true",
-        help="Fail unless all 4 target binaries exist in dist/.",
+        help="Require all supported targets (now the default).",
     )
     p_prep.set_defaults(func=cmd_prepare_npm)
 
@@ -523,6 +458,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gh.add_argument("--action", choices=("draft", "publish"), default="draft")
     p_gh.add_argument("--prerelease", default="")
     p_gh.add_argument("--execute", action="store_true")
+    p_gh.add_argument("--wait-ci", type=int, default=0)
     p_gh.set_defaults(func=cmd_github)
 
     p_crate = sub.add_parser(
@@ -564,6 +500,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    global DIST_DIR
+    if args.dist:
+        DIST_DIR = args.dist.resolve()
     return args.func(args)
 
 
