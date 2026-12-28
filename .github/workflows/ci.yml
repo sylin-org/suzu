@@ -29,13 +29,30 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Guix release packaging
+        run: python -m unittest discover -s tests
 
       - name: Validate embedded board packs (offline)
-        run: cargo run --bin suzu -- validate devices --firmware-src firmware
+        run: cargo run --locked --offline --bin suzu -- validate devices --firmware-src firmware --simulate
+
+  launcher:
+    name: npm launcher (offline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test packaging/npm/test/launcher.test.js tests/dashboard_flash.test.cjs
 
   rust-i686:
     name: Rust cross-check (linux-i686-musl)
@@ -69,6 +86,11 @@ jobs:
             firmware/suzu_core/test_suzu_core.cpp \
             -o test_suzu_core
           ./test_suzu_core
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Replay negotiated and legacy wire output
+        run: |
+          cargo build --locked --bin suzu
+          python3 tests/replay_simulation.py target/debug/suzu ./test_suzu_core
 
   firmware:
     name: Firmware (${{ matrix.board }})

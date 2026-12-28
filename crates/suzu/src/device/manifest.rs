@@ -22,6 +22,10 @@ fn default_max_val() -> usize {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
+    #[serde(default)]
+    pub counted: bool,
+    #[serde(default)]
+    pub evtms: bool,
     pub want: Vec<String>,
     pub hz: u16,
     pub max_line: usize,
@@ -37,6 +41,8 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
+            counted: false,
+            evtms: false,
             want: vec!["host.".into(), "sys.".into(), "cfg.".into()],
             hz: 2,
             max_line: 128,
@@ -82,8 +88,13 @@ pub struct BoardSpec {
 }
 
 impl BoardSpec {
+    pub(super) fn automatic_eligible(&self, current: &str) -> bool {
+        self.flash_method == "esp-slip" && semver_is_older(current, &self.firmware_version)
+    }
     pub fn default_capabilities(&self) -> Capabilities {
         Capabilities {
+            counted: false,
+            evtms: false,
             want: self.default_want.clone(),
             hz: self.default_hz.max(1),
             max_line: self.default_max.max(32),
@@ -131,7 +142,17 @@ pub struct BoardManifest {
 
 impl BoardManifest {
     pub fn embedded() -> Self {
-        Self::parse(EMBEDDED_MANIFEST).expect("embedded devices/*/board.toml must be valid")
+        let manifest =
+            Self::parse(EMBEDDED_MANIFEST).expect("embedded devices/*/board.toml must be valid");
+        for board in manifest.boards() {
+            assert!(
+                super::flash::embedded_firmware_bytes(&board.id, &board.firmware)
+                    .is_some_and(|b| !b.is_empty()),
+                "missing embedded image for {}",
+                board.id
+            );
+        }
+        manifest
     }
 
     /// Standard runtime overlay directories searched in ascending precedence order
@@ -214,15 +235,59 @@ impl BoardManifest {
                     continue;
                 };
 
-                match parse_overlay_file(&toml_path, &source_dir) {
+                match parse_overlay_file(&toml_path, &source_dir, source_dir != *dir) {
                     Ok(specs) => {
                         for spec in specs {
-                            self.upsert(spec);
+                            let nested = toml_path.file_name().is_some_and(|n| n == "board.toml")
+                                && source_dir != *dir;
+                            if nested
+                                && source_dir.file_name().is_none_or(|n| n != spec.id.as_str())
+                            {
+                                self.boards
+                                    .retain(|s| s.id != spec.id && !source_dir.ends_with(&s.id));
+                                eprintln!(
+                                    "suzu: quarantined {} (folder does not match {})",
+                                    toml_path.display(),
+                                    spec.id
+                                );
+                            } else if let Err(err) =
+                                super::validate::validate_spec(&spec).and_then(|()| {
+                                    super::update::prepare(&spec, None, None)
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string())
+                                })
+                            {
+                                self.boards.retain(|s| s.id != spec.id);
+                                eprintln!("suzu: quarantined {}: {err}", spec.id);
+                            } else {
+                                self.upsert(spec);
+                            }
                         }
                     }
                     Err(err) => {
+                        // A malformed override must not expose an older selection for flashing.
+                        let stem = if source_dir == *dir {
+                            toml_path.file_stem()
+                        } else {
+                            source_dir.file_name()
+                        };
+                        let parsed = std::fs::read_to_string(&toml_path)
+                            .ok()
+                            .and_then(|s| toml::from_str::<toml::Value>(&s).ok());
+                        self.boards.retain(|s| {
+                            let same = |t: &toml::Value| {
+                                t.get("id").and_then(toml::Value::as_str) == Some(&s.id)
+                            };
+                            stem.is_none_or(|n| n != s.id.as_str())
+                                && !parsed.as_ref().is_some_and(|t| {
+                                    same(t)
+                                        || t.get("board")
+                                            .and_then(toml::Value::as_array)
+                                            .is_some_and(|list| list.iter().any(same))
+                                })
+                        });
                         eprintln!(
-                            "suzu: ignoring invalid board overlay '{}': {err}",
+                            "suzu: quarantining invalid board overlay '{}': {err}",
                             toml_path.display()
                         );
                     }
@@ -240,8 +305,13 @@ impl BoardManifest {
         }
     }
 
-    pub fn parse(raw: &str) -> Result<Self, toml::de::Error> {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
         let parsed: RawManifest = toml::from_str(raw)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for spec in &parsed.board {
+            super::validate::validate_spec(spec).map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(ids.insert(&spec.id), "duplicate board ID {}", spec.id);
+        }
         Ok(Self {
             boards: parsed.board,
         })
@@ -270,6 +340,31 @@ impl BoardManifest {
                 b.chip_magic.as_deref().and_then(|s| parse_hex_u32(s).ok()) == Some(chip_magic)
             })
             .collect()
+    }
+
+    pub fn resolve_peer(&self, hi: &super::protocol::HiMessage) -> Capabilities {
+        let mut caps = self.resolve_capabilities(
+            &hi.board,
+            hi.hz,
+            hi.max_line,
+            hi.want.as_deref(),
+            hi.faces.as_deref(),
+        );
+        // Generic presentation defaults are not evidence of a legacy peer's faces.
+        if hi.faces.is_none() && self.by_id(&hi.board).is_none() {
+            caps.faces.clear();
+        }
+        caps.max_entries = hi.entries.unwrap_or(caps.max_entries);
+        caps.max_key = hi.key.unwrap_or(caps.max_key);
+        caps.max_val = hi.val.unwrap_or(caps.max_val);
+        caps.counted = hi.counted;
+        caps.evtms = hi.evtms;
+        caps
+    }
+    pub(crate) fn simulated(spec: &BoardSpec) -> Self {
+        Self {
+            boards: vec![spec.clone()],
+        }
     }
 
     /// Resolve effective capabilities: manifest defaults first, overridden by
@@ -359,14 +454,25 @@ fn is_shared_unix_bin_dir(dir: &Path) -> bool {
     }
 }
 
-fn parse_overlay_file(path: &Path, source_dir: &Path) -> Result<Vec<BoardSpec>, String> {
+fn parse_overlay_file(
+    path: &Path,
+    source_dir: &Path,
+    nested: bool,
+) -> Result<Vec<BoardSpec>, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
     let mut specs = match toml::from_str::<OverlayFile>(&raw) {
+        Ok(OverlayFile::Multi(_)) if nested => {
+            return Err("nested board.toml requires a single board table".into());
+        }
         Ok(OverlayFile::Multi(m)) => m.board,
         Ok(OverlayFile::Single(spec)) => vec![*spec],
         Err(e) => return Err(format!("TOML parse error: {e}")),
     };
+    let mut ids = std::collections::BTreeSet::new();
     for spec in &mut specs {
+        if !ids.insert(&spec.id) {
+            return Err(format!("duplicate board ID {}", spec.id));
+        }
         if spec.id.trim().is_empty() {
             return Err("board `id` cannot be empty".into());
         }
@@ -523,6 +629,18 @@ faces = ["custom"]
         )
         .unwrap();
 
+        let mut image = vec![0u8; 4096];
+        image[..2].copy_from_slice(&[0xe9, 1]);
+        image[12] = 2;
+        image[28..32].copy_from_slice(&4063u32.to_le_bytes());
+        image[4095] = 0xef;
+        std::fs::write(custom_dir.join("esp32s3-amoled.bin"), image).unwrap();
+        std::fs::write(
+            override_dir.join("custom-oled.bin"),
+            crate::device::flash::embedded_firmware_bytes("esp8266-oled", "esp8266-oled.bin")
+                .unwrap(),
+        )
+        .unwrap();
         // Malformed TOML must be skipped cleanly.
         std::fs::write(tmp.path().join("broken.toml"), "not = [valid toml").unwrap();
 
@@ -548,6 +666,70 @@ faces = ["custom"]
                 .by_id("rp2040-matrix")
                 .unwrap()
                 .source_dir
+                .is_none()
+        );
+    }
+    #[test]
+    fn nested_overlays_require_a_single_table_valid_version_and_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("esp8266-oled");
+        std::fs::create_dir(&folder).unwrap();
+        let mut spec = BoardManifest::embedded()
+            .by_id("esp8266-oled")
+            .unwrap()
+            .clone();
+        let valid = toml::to_string(&spec).unwrap();
+        let rejected = |text: &str| {
+            std::fs::write(folder.join("board.toml"), text).unwrap();
+            assert!(
+                BoardManifest::embedded()
+                    .with_overlay_dirs(&[tmp.path().into()])
+                    .by_id("esp8266-oled")
+                    .is_none()
+            );
+        };
+        rejected(&valid);
+        std::fs::write(
+            folder.join(&spec.firmware),
+            crate::device::flash::embedded_firmware_bytes(&spec.id, &spec.firmware).unwrap(),
+        )
+        .unwrap();
+        rejected(&format!("[[board]]\n{valid}"));
+        spec.firmware_version = "+1.2.3".into();
+        rejected(&toml::to_string(&spec).unwrap());
+    }
+
+    #[test]
+    fn invalid_override_cannot_reveal_embedded_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = BoardManifest::embedded()
+            .by_id("esp8266-oled")
+            .unwrap()
+            .clone();
+        spec.firmware_version = "v0.1.8-beta".into();
+        spec.default_hz = 99;
+        let path = dir.path().join("flat.toml");
+        std::fs::write(&path, toml::to_string(&spec).unwrap()).unwrap();
+        let load = || BoardManifest::embedded().with_overlay_dirs(&[dir.path().to_owned()]);
+        assert!(load().by_id(&spec.id).is_none());
+        spec.firmware_version = "0.1.9".into();
+        spec.default_hz = 5;
+        std::fs::write(
+            &path,
+            format!("[[board]]\n{}", toml::to_string(&spec).unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(&spec.firmware),
+            crate::device::flash::embedded_firmware_bytes(&spec.id, &spec.firmware).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(load().by_id(&spec.id).unwrap().default_hz, 5);
+        let duplicate = std::fs::read_to_string(&path).unwrap().repeat(2);
+        std::fs::write(&path, duplicate).unwrap();
+        assert!(load().by_id(&spec.id).is_none());
+        assert!(
+            super::super::flash::embedded_firmware_bytes("esp32-tdisplay", &spec.firmware)
                 .is_none()
         );
     }

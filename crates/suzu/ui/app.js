@@ -57,7 +57,15 @@
 
   function deviceCfg(id, key, fallback) {
     const val = state.snapshot?.metrics?.[`@${id}/cfg.${key}`];
-    return val !== undefined ? val : fallback;
+    return val ?? state.snapshot?.metrics?.[`cfg.${key}`] ?? fallback;
+  }
+
+  function defaultBrightness(board) {
+    return { "esp8266-oled": 178, "esp32-tdisplay": 191, "rp2040-matrix": 76 }[board] ?? 255;
+  }
+
+  function quietPreference(id) {
+    return state.snapshot?.metrics?.[`@${id}/cfg.quiet`] ?? "inherit";
   }
 
   // ----------------------- screen preferences -----------------------
@@ -168,6 +176,13 @@
   }
 
   // -------------------------- top ribbon ----------------------------
+  function noDisplaysMessage() {
+    if (!state.connected) return "Waiting for fresh device inventory";
+    return state.info?.serial_enabled === false
+      ? "Serial disabled · browser and Pulse available"
+      : "No USB displays detected";
+  }
+
   function serialDevices() {
     return (state.inventory.devices || []).filter((d) => d.kind === "serial");
   }
@@ -266,7 +281,7 @@
       chips.push(`<button class="chip" type="button" data-jump-display="port:${esc(p.port)}"><span class="dot warn"></span>${esc(p.port)} <small>${esc(p.status)}</small></button>`);
     }
     if (!chips.length) {
-      chips.push(`<span class="chip"><span class="dot"></span>No USB displays plugged in — virtual &amp; pulse active</span>`);
+      chips.push(`<span class="chip"><span class="dot"></span>${noDisplaysMessage()}</span>`);
     }
     $("glance-shelves").innerHTML = chips.join("");
     $("glance-shelves").querySelectorAll("[data-jump-display]").forEach((btn) => {
@@ -357,15 +372,21 @@
     if (!snap) return null;
     if (snap.activity) return snap.activity;
     const m = snap.metrics || {};
-    const label = m["progress.label"] || m["progress.id"];
-    if (!label) return null;
-    const rawPct = m["progress.pct"];
-    const parsedPct = rawPct !== undefined ? Number(String(rawPct).replace("%", "")) : NaN;
+    const structured = m["progress.label"] || m["progress.id"] || m["progress.state"] || m["progress.pct"];
+    const legacy = structured ? null : Object.keys(m).sort().find(k => k.startsWith("progress.") && k !== "progress.count" && m[k]);
+    if (!structured && !legacy) return null;
+    const raw = String(legacy ? m[legacy] : (m["progress.pct"] ?? "")).replace(/^ +| +$/g, "");
+    const number = /^(\d+)(?:\.(\d+))?%?$/.exec(raw);
+    const pct = number ? Math.min(100, Number(number[1]) + (Number(number[2]?.[0]) >= 5 ? 1 : 0)) : null;
+    const name = legacy?.slice("progress.".length);
+    const label = legacy
+      ? (pct === null ? m[legacy] : (!name || name === "value" ? "PROGRESS" : name))
+      : (m["progress.label"] || m["progress.id"] || "TASK");
     return {
       id: m["progress.id"] || "progress",
-      state: m["progress.state"] || "running",
+      state: ["waiting", "WAIT"].includes(m["progress.state"]) ? "waiting" : "running",
       label,
-      pct: Number.isFinite(parsedPct) ? Math.min(100, Math.max(0, Math.round(parsedPct))) : null,
+      pct,
       active_count: Number(m["progress.count"]) || 1,
     };
   }
@@ -745,9 +766,20 @@
     return { live, ports, boards };
   }
 
+  let lastPane = "";
   function renderDisplays() {
     const rail = $("displays-rail");
     const pane = $("displays-pane");
+    const latest = state.inventory.updates?.at(-1);
+    const update = $("update-outcome");
+    update.hidden = !latest;
+    update.textContent = latest ? [latest.port, latest.state, latest.boot?.replaceAll("_"," "), latest.message].filter(Boolean).join(" · ") : "";
+    if (!state.connected) {
+      lastPane = "";
+      rail.replaceChildren();
+      pane.innerHTML = '<div class="pane-in"><div class="empty">Offline · Waiting for fresh device inventory</div></div>';
+      return;
+    }
     const { live, ports, boards } = allDisplayItems();
     const q = state.displayFilter.trim().toLowerCase();
     const match = (it) => !q || it.name.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q);
@@ -775,7 +807,7 @@
       </div>`);
     }
     if (!fLive.length && !fPorts.length) {
-      parts.push(`<div class="empty">No USB displays detected right now.</div>`);
+      parts.push(`<div class="empty">${noDisplaysMessage()}</div>`);
     }
     if (fBoards.length) {
       const open = state.boardsExpanded || Boolean(q);
@@ -805,6 +837,12 @@
     }
 
     const picked = all.find((it) => it.key === state.selectedDisplayKey);
+    const signature = JSON.stringify([picked, state.feedback.get(picked?.data.id ?? picked?.data.port)]);
+    if (signature === lastPane) {
+      syncDisplaysControlsInPlace();
+      return;
+    }
+    lastPane = signature;
     if (!picked) {
       pane.innerHTML = `<div class="pane-in"><div class="empty">Plug in a supported USB display or pick a board from the catalog to inspect it.</div></div>`;
       return;
@@ -834,8 +872,8 @@
 
   function renderLiveDevicePane(pane, d) {
     const rot = String(deviceCfg(d.id, "rotation", "0"));
-    const bright = brightnessRawToPct(deviceCfg(d.id, "brightness", "255"), 100);
-    const quietOn = deviceCfg(d.id, "quiet", "0") === "1";
+    const bright = brightnessRawToPct(deviceCfg(d.id, "brightness", defaultBrightness(d.board)), 100);
+    const quiet = quietPreference(d.id);
     const faces = (d.capabilities?.faces && d.capabilities.faces.length) ? d.capabilities.faces : ["default"];
     const activeFace = String(deviceCfg(d.id, "face", faces[0]));
     const fb = state.feedback.get(d.id);
@@ -891,11 +929,11 @@
 
         <div class="pane-row">
           <div class="pane-label">Quiet mode<small>Dims panel and pauses idle motion</small></div>
-          <label class="toggle">
-            <input id="act-quiet" type="checkbox" ${quietOn ? "checked" : ""}>
-            <span class="toggle-track"><span class="toggle-thumb"></span></span>
-            <span class="pane-val">${quietOn ? "On" : "Off"}</span>
-          </label>
+          <select class="ghost-button" id="act-quiet" aria-label="Quiet mode">
+            <option value="inherit">Follow host</option>
+            <option value="1">Always quiet</option>
+            <option value="0">Always bright</option>
+          </select>
           <span></span>
         </div>
 
@@ -917,7 +955,7 @@
       }
     });
 
-    $("act-flash").addEventListener("click", () => flashTarget(d.id, false, ""));
+    $("act-flash").addEventListener("click", () => requestFlashConfirm(d.id, d.endpoint, true));
 
     pane.querySelectorAll("[data-dev-rot]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -941,9 +979,11 @@
       postDeviceConfig(d.id, { brightness: b }, `Brightness set to ${b}%`);
     });
 
+    $("act-quiet").value = quiet;
+    $("act-quiet").options[0].textContent = "Follow host (" + (state.snapshot?.quiet ? "quiet" : "bright") + ")";
     $("act-quiet").addEventListener("change", (e) => {
-      const q = Boolean(e.target.checked);
-      postDeviceConfig(d.id, { quiet: q }, `Quiet mode ${q ? "enabled" : "disabled"}`);
+      const choice = e.target.value;
+      postDeviceConfig(d.id, { quiet: choice === "inherit" ? null : choice === "1" }, "Quiet preference updated");
     });
   }
 
@@ -1000,7 +1040,7 @@
 
     const flashBtn = $("act-flash-port");
     if (flashBtn) {
-      flashBtn.addEventListener("click", () => requestFlashConfirm(p.port, boards));
+      flashBtn.addEventListener("click", () => requestFlashConfirm(p.port, p.port, false));
     }
     const copyBtn = $("copy-port-cmd");
     if (copyBtn) {
@@ -1055,6 +1095,16 @@
     if (kind === "ok" || kind === "err") showToast(text);
   }
 
+  function preferenceFeedback(result, okMsg) {
+    let message = okMsg;
+    if (result?.face_support === "unknown") {
+      message = "Face preference staged. Display support is unknown.";
+    } else if (result?.face_support === "incompatible") {
+      message = "Face preference staged. The connected display does not support it.";
+    }
+    return result?.saved === false ? message + " (RAM only)" : message;
+  }
+
   async function postDeviceConfig(id, patch, okMsg) {
     try {
       const res = await fetch(`/api/v1/devices/${encodeURIComponent(id)}/config`, {
@@ -1066,9 +1116,7 @@
       let parsed = null;
       try { parsed = text ? JSON.parse(text) : null; } catch {}
       if (res.ok) {
-        const msg = (parsed && parsed.saved === false)
-          ? `${okMsg} (RAM only — no suzu.toml path)`
-          : okMsg;
+        const msg = preferenceFeedback(parsed, okMsg);
         setDeviceFeedback(id, msg, "ok", false);
       } else {
         const errMsg = (parsed && parsed.error) ? parsed.error : (text || "Config update failed");
@@ -1079,13 +1127,40 @@
     }
   }
 
-  function requestFlashConfirm(port, boards) {
-    state.pendingFlash = { target: port };
+  function currentFlash(req) {
+    if (!state.connected || !req.token || state.inventory.targets?.[req.port] !== req.token) return false;
+    if (req.live) {
+      return serialDevices().some(d => d.id === req.target && d.endpoint === req.port);
+    }
+    return state.inventory.ports.some(p => p.port === req.port && p.status === "candidate");
+  }
+
+  async function requestFlashConfirm(target, port, live) {
+    const req = { target, port, live, token: state.inventory.targets?.[port] };
+    if (!currentFlash(req)) {
+      setDeviceFeedback(target, "Cannot verify this attachment. Refresh inventory or update the daemon.", "err", false);
+      return;
+    }
+    state.pendingFlash = req;
+    try {
+      const res = await fetch('/api/v1/devices/' + encodeURIComponent(target) + '/flash', { cache: "no-store" });
+      if (!res.ok) throw new Error(await res.text());
+      req.plan = await res.json();
+      if (state.pendingFlash !== req || !currentFlash(req)) return;
+      if (req.plan.token !== req.token || !Object.keys(req.plan.images).length) {
+        throw new Error("Target changed. Select the device again.");
+      }
+    } catch (err) {
+      if (state.pendingFlash === req) {
+        state.pendingFlash = null;
+        setDeviceFeedback(target, err.message, "err", false);
+      }
+      return;
+    }
     const dlg = $("confirm-dialog");
-    $("confirm-title").textContent = `Flash Suzu onto ${port}?`;
-    $("confirm-detail").textContent = boards
-      ? `Matches ${boards}. Suzu will fingerprint the chip via ROM bootloader before writing.`
-      : "Suzu will fingerprint the chip via ROM bootloader before writing.";
+    $("confirm-title").textContent = "Flash Suzu onto " + target + "?";
+    const images = Object.entries(req.plan.images).map(([id, a]) => id + " (SHA-256 " + a.sha256.slice(0,12) + "…)").join(", ");
+    $("confirm-detail").textContent = "Use the matching image from " + images + ". Confirm the target and disconnect other bootloader drives before continuing.";
     dlg.returnValue = "";
     dlg.showModal();
   }
@@ -1096,21 +1171,22 @@
     dlg.returnValue = "";
     const req = state.pendingFlash;
     state.pendingFlash = null;
-    if (choice === "flash" && req) {
-      flashTarget(req.target, false, "");
+    if (choice === "flash" && req?.plan && currentFlash(req)) {
+      flashTarget(req.target, req.plan);
     }
   });
 
-  async function flashTarget(target) {
+  async function flashTarget(target, plan) {
+    if (!state.connected) return;
     setDeviceFeedback(target, "Fingerprinting and flashing firmware…", "", true);
     try {
-      const res = await fetch(`/api/v1/devices/${encodeURIComponent(target)}/flash`, {
+      const res = await fetch(`/api/v1/devices/${encodeURIComponent(target)}/flash/verified`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify({ plan }),
       });
       const text = (await res.text()).trim();
-      setDeviceFeedback(target, text || (res.ok ? "Flashed" : "Flash failed"), res.ok ? "ok" : "err", false);
+      setDeviceFeedback(target, text || (res.ok ? "Transfer requested" : "Flash failed"), res.ok ? "ok" : "err", false);
     } catch (err) {
       setDeviceFeedback(target, `err ${err.message}`, "err", false);
     }
@@ -1135,6 +1211,7 @@
     const busy = ports.filter((p) => p.status === "busy").length;
     const candidates = ports.filter((p) => p.status === "candidate").length;
     const hasMetrics = Boolean(state.snapshot && Object.keys(state.snapshot.metrics || {}).some((k) => k.startsWith("sys.")));
+    const diskMissing = hasMetrics && state.snapshot.metrics["sys.disk"] === undefined;
     const hasGpu = Boolean(state.snapshot?.metrics?.["sys.gpu"] !== undefined);
 
     $("status-summary").textContent = state.connected
@@ -1160,15 +1237,17 @@
             ? `${hw.length} live display(s)${candidates ? `, ${candidates} candidate port(s) ready for setup` : ""}.`
             : candidates
               ? `${candidates} candidate USB port(s) detected. Open Displays to flash.`
-              : "No USB hardware plugged in; virtual and pulse displays active.",
+              : noDisplaysMessage(),
       },
       {
-        sev: hasMetrics ? "passing" : "warning",
-        word: hasMetrics ? "Passing" : "Waiting",
+        sev: hasMetrics && !diskMissing ? "passing" : "warning",
+        word: diskMissing ? "Disk unavailable" : hasMetrics ? "Passing" : "Waiting",
         title: "Telemetry",
-        body: hasMetrics
-          ? `Sampling every ${info?.sample_ms || 1000} ms (CPU, RAM, disk${hasGpu ? ", GPU" : ""}).`
-          : "Waiting for first host sample.",
+        body: diskMissing
+          ? `No disk reading for ${info?.disk_mount || "the selected mount"}. Sampling continues.`
+          : hasMetrics
+            ? `Sampling every ${info?.sample_ms || 1000} ms (CPU, RAM, disk${hasGpu ? ", GPU" : ""}).`
+            : "Waiting for first host sample.",
       },
       {
         sev: "passing",
@@ -1189,7 +1268,7 @@
     `).join("");
 
     const since = info?.started_at_unix_ms ? new Date(info.started_at_unix_ms).toLocaleString() : "startup";
-    $("status-colophon").textContent = `Suzu ${info?.version || "0.3.0"} — running since ${since} — loopback only, everything on this page stays on this device.`;
+    $("status-colophon").textContent = `Suzu ${info?.version || "—"} — running since ${since} — loopback only, everything on this page stays on this device.`;
   }
 
   $("refresh-status").addEventListener("click", async () => {
@@ -1222,12 +1301,16 @@
         </div>
         <div class="settings-row">
           <span class="settings-label">Threshold nudges</span>
-          <span class="settings-state"><b>${alerts.enabled ? "Enabled (zero-config)" : "Disabled"}</b><small>${esc(thresh)} · hold ${esc(alerts.hold_secs)}s · cooldown ${esc(alerts.cooldown_secs)}s</small></span>
+          <span class="settings-state"><b>${alerts.enabled ? "Enabled (zero-config)" : "Disabled"}</b><small>${esc(thresh)} · hysteresis ${esc(alerts.hysteresis)} points</small></span>
           <span></span>
         </div>
         <div class="settings-row">
           <span class="settings-label">Auto-update firmware</span>
-          <span class="settings-state"><b>${info.auto_update ? "Enabled" : "Disabled"}</b><small>Confirmed Suzu displays update hands-free on newer builds</small></span>
+          <span class="settings-state"><b>${info.auto_update ? "Enabled" : "Disabled"}</b><small>${info.serial_enabled === false
+            ? "Serial discovery and firmware writes disabled for this session"
+            : !info.auto_update && info.configured_auto_update
+              ? "Disabled for this session by --no-auto-update"
+              : info.auto_update ? "Confirmed ESP displays only · Matrix updates are manual" : "Manual updates only"}</small></span>
           <span></span>
         </div>
         <div class="settings-row">
@@ -1271,7 +1354,7 @@
   // ----------------------------- about ------------------------------
   function renderAbout() {
     const info = state.info;
-    const ver = info?.version || "0.3.0";
+    const ver = info?.version || "—";
     $("about-disc-ver").textContent = ver.split(".").slice(0, 2).join(".");
     const hw = serialDevices().length;
     const facts = [
@@ -1381,7 +1464,7 @@
     pane.querySelectorAll("[data-dev-rot]").forEach((b) => {
       b.classList.toggle("chosen", b.dataset.devRot === rot);
     });
-    const face = deviceCfg(id, "face", null);
+    const face = deviceCfg(id, "face", pane.querySelector("[data-dev-face]")?.dataset.devFace ?? null);
     if (face !== null) {
       pane.querySelectorAll("[data-dev-face]").forEach((b) => {
         b.classList.toggle("chosen", b.dataset.devFace === String(face));
@@ -1390,16 +1473,14 @@
     const brightEl = $("act-bright");
     const brightOut = $("act-bright-val");
     if (brightEl && document.activeElement !== brightEl) {
-      const b = brightnessRawToPct(deviceCfg(id, "brightness", "255"), 100);
+      const b = brightnessRawToPct(deviceCfg(id, "brightness", defaultBrightness(serialDevices().find(d => d.id === id)?.board)), 100);
       brightEl.value = String(b);
       if (brightOut) brightOut.textContent = `${b}%`;
     }
     const quietEl = $("act-quiet");
     if (quietEl && document.activeElement !== quietEl) {
-      const q = deviceCfg(id, "quiet", "0") === "1";
-      quietEl.checked = q;
-      const valSpan = quietEl.parentElement?.querySelector(".pane-val");
-      if (valSpan) valSpan.textContent = q ? "On" : "Off";
+      quietEl.value = quietPreference(id);
+      quietEl.options[0].textContent = "Follow host (" + (state.snapshot?.quiet ? "quiet" : "bright") + ")";
     }
   }
 
@@ -1415,11 +1496,12 @@
   }
 
   function connect() {
-    fetchInfo().then(renderActiveView);
+    let lastEvent = Date.now();
     const es = new EventSource("/api/v1/events?client=web");
+    es.onopen = () => fetchInfo().then(renderActiveView);
 
     es.addEventListener("state", (ev) => {
-      state.connected = true;
+      lastEvent = Date.now();
       state.snapshot = JSON.parse(ev.data);
       if (state.snapshot.host_name) state.rememberedHost = state.snapshot.host_name;
       for (const k of ["sys.cpu", "sys.mem", "sys.disk", "sys.gpu"]) {
@@ -1440,7 +1522,16 @@
     });
 
     es.addEventListener("devices", (ev) => {
-      state.inventory = JSON.parse(ev.data);
+      lastEvent = Date.now();
+      const inventory = JSON.parse(ev.data);
+      if (state.connected && JSON.stringify(state.inventory) === JSON.stringify(inventory)) return;
+      state.connected = true;
+      state.inventory = inventory;
+      if (state.pendingFlash && !currentFlash(state.pendingFlash)) {
+        state.pendingFlash = null;
+        $("confirm-dialog").close();
+      }
+      renderHeroAndMetrics();
       renderTopRibbon();
       renderGlanceShelf();
       if (state.view === "displays") renderDisplays();
@@ -1450,12 +1541,28 @@
 
     const markOffline = () => {
       state.connected = false;
+      state.pendingFlash = null;
+      $("confirm-dialog").close();
+      state.inventory = { devices: [], ports: [] };
+      state.feedback.clear();
+      state.snapshot = null;
+      renderGlanceShelf();
+      if (state.view === "displays") renderDisplays();
+      if (state.view === "about") renderAbout();
       renderTopRibbon();
       renderHeroAndMetrics();
       if (state.view === "status") renderStatus();
     };
     es.addEventListener("bye", markOffline);
     es.onerror = markOffline;
+    es.addEventListener("heartbeat", () => { lastEvent = Date.now(); });
+    const watchdog = setInterval(() => {
+      if (Date.now() - lastEvent < 25000) return;
+      clearInterval(watchdog);
+      es.close();
+      markOffline();
+      connect();
+    }, 5000);
   }
 
   connect();

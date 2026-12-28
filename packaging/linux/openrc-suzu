@@ -8,7 +8,7 @@ command_user="${SUZU_USER:-suzu}:${SUZU_GROUP:-suzu-hw}"
 command_background="yes"
 pidfile="/run/${RC_SVCNAME}.pid"
 stopsig="SIGINT"
-retry="SIGINT/10/SIGTERM/5"
+retry="SIGINT/300"
 output_log="/var/log/suzu/serve.log"
 error_log="/var/log/suzu/serve.err.log"
 umask 0077

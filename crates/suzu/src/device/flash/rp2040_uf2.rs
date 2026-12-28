@@ -28,6 +28,7 @@ pub const UF2_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Metadata extracted from a mounted UF2 bootloader volume (`INFO_UF2.TXT`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Uf2VolumeInfo {
+    pub uncertain: bool,
     pub root: PathBuf,
     pub model: Option<String>,
     pub board_id: Option<String>,
@@ -71,7 +72,12 @@ pub fn verify_uf2_volume(root: &Path, expected_board_id: &str) -> Result<Uf2Volu
             info_path.display()
         )
     })?;
-    let (model, board_id) = parse_info_uf2(&content);
+    check_info(root, expected, &content)
+}
+
+fn check_info(root: &Path, expected: &str, content: &str) -> Result<Uf2VolumeInfo> {
+    let info_path = root.join("INFO_UF2.TXT");
+    let (model, board_id) = parse_info_uf2(content);
     let Some(actual) = board_id.as_deref() else {
         bail!(
             "'{}' is missing a Board-ID line (expected '{expected}') — aborting before writing any bytes",
@@ -79,7 +85,11 @@ pub fn verify_uf2_volume(root: &Path, expected_board_id: &str) -> Result<Uf2Volu
         );
     };
 
-    if actual != expected && !actual.starts_with(expected) {
+    if actual != expected
+        && !actual
+            .strip_prefix(expected)
+            .is_some_and(|suffix| suffix.starts_with('-'))
+    {
         bail!(
             "UF2 Board-ID mismatch at '{}': expected '{expected}', detected '{actual}' — aborting before writing any bytes",
             root.display()
@@ -87,6 +97,7 @@ pub fn verify_uf2_volume(root: &Path, expected_board_id: &str) -> Result<Uf2Volu
     }
 
     Ok(Uf2VolumeInfo {
+        uncertain: false,
         root: root.to_path_buf(),
         model,
         board_id,
@@ -158,6 +169,21 @@ fn collect_grandchild_dirs(parent: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Fail before reboot on hosts where discovery cannot see any mount parent.
+/// A readable parent still does not establish automatic mounting.
+pub fn check_mount_access() -> Result<()> {
+    #[cfg(not(windows))]
+    if !["/media", "/run/media", "/mnt", "/Volumes"]
+        .iter()
+        .any(|path| std::fs::read_dir(path).is_ok())
+    {
+        bail!(
+            "no readable UF2 mount parent; enter BOOTSEL manually and use suzu setup --port <mount>"
+        );
+    }
+    Ok(())
+}
+
 /// Trigger hands-free entry into the `RPI-RP2` bootloader via USB serial:
 /// 1. Send `boot\n` at 115200 baud (supported by Suzu native RP2040 firmware).
 /// 2. Perform a 1200-baud open-then-close touch (Arduino/Pico/CircuitPython).
@@ -167,34 +193,38 @@ pub fn trigger_bootloader_serial(port_name: &str) -> Result<()> {
         bail!("serial port name cannot be empty");
     }
 
-    // Step 1: Suzu native firmware reboots into BOOTSEL upon receiving `boot\n`.
-    {
-        let mut port = serialport::new(port_name, 115_200)
-            .timeout(Duration::from_millis(500))
-            .open()
-            .with_context(|| format!("failed to open '{port_name}' at 115200 baud"))?;
-        let _ = port.write_data_terminal_ready(true);
-        let _ = port.write_all(b"boot\n");
-        let _ = port.flush();
-    }
-
-    // Allow USB CDC device to enumerate into RPI-RP2 if `boot\n` triggered a reboot.
-    std::thread::sleep(Duration::from_millis(200));
-
-    // Step 2: 1200-baud touch for non-Suzu RP2040 sketches (Arduino-Pico / CircuitPython).
-    // If `boot\n` already caused the COM port to vanish, opening at 1200 baud will fail
-    // harmlessly and we proceed to wait for `RPI-RP2`.
-    if let Ok(mut port) = serialport::new(port_name, 1_200)
+    check_mount_access()?;
+    let mut port = serialport::new(port_name, 115_200)
         .timeout(Duration::from_millis(500))
         .open()
-    {
-        let _ = port.write_data_terminal_ready(true);
+        .with_context(|| format!("failed to open '{port_name}' at 115200 baud"))?;
+    let _ = port.write_data_terminal_ready(true);
+    boot_or_touch(port, || {
+        // Give a Suzu board time to reboot before trying the Arduino/CircuitPython touch.
+        std::thread::sleep(Duration::from_millis(200));
+        let mut port = serialport::new(port_name, 1_200)
+            .timeout(Duration::from_millis(500))
+            .open()
+            .with_context(|| format!("failed to open '{port_name}' at 1200 baud"))?;
+        port.write_data_terminal_ready(true)?;
         std::thread::sleep(Duration::from_millis(50));
-        let _ = port.write_data_terminal_ready(false);
+        port.write_data_terminal_ready(false)?;
         std::thread::sleep(Duration::from_millis(50));
-    }
+        Ok(())
+    })
+}
 
-    Ok(())
+fn boot_or_touch(mut port: impl Write, touch: impl FnOnce() -> Result<()>) -> Result<()> {
+    let boot = port.write_all(b"boot\n").and_then(|()| port.flush());
+    drop(port);
+    // A successful boot can make the port disappear. Other sketches may reject
+    // the command entirely but still respond to the 1200-baud touch.
+    match (boot, touch()) {
+        (Err(boot_err), Err(touch_err)) => Err(touch_err.context(format!(
+            "boot command failed ({boot_err}) and 1200-baud touch failed"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Validate that `image` starts with UF2 magic bytes (`UF2\n`, `0x9E5D5157`)
@@ -206,37 +236,77 @@ pub fn validate_uf2_image(image: &[u8]) -> Result<()> {
             image.len()
         );
     }
-    let magic0 = u32::from_le_bytes([image[0], image[1], image[2], image[3]]);
-    let magic1 = u32::from_le_bytes([image[4], image[5], image[6], image[7]]);
-    if magic0 != UF2_MAGIC_START0 || magic1 != UF2_MAGIC_START1 {
-        bail!(
-            "invalid UF2 magic ({magic0:#010x}, {magic1:#010x}; expected {UF2_MAGIC_START0:#010x}, {UF2_MAGIC_START1:#010x}) — refusing to copy corrupt or non-UF2 binary"
-        );
+    let mut pages = HashSet::new();
+    for (index, block) in image.as_chunks::<UF2_BLOCK_SIZE>().0.iter().enumerate() {
+        let word = |off: usize| u32::from_le_bytes(block[off..off + 4].try_into().unwrap());
+        if word(0) != UF2_MAGIC_START0 || word(4) != UF2_MAGIC_START1 || word(508) != 0x0ab16f30 {
+            bail!("invalid UF2 magic at block {index}");
+        }
+        if word(20) as usize != index
+            || word(24) as usize != image.len() / UF2_BLOCK_SIZE
+            || word(16) != 256
+            || !word(12).is_multiple_of(256)
+            || !pages.insert(word(12))
+            || !matches!(word(8), 0 | 0x2000)
+            || (word(8) == 0x2000 && word(28) != 0xe48bff56)
+            || word(12) < 0x10000000
+            || word(12).saturating_add(word(16)) > 0x11000000
+        {
+            bail!("invalid RP2040 UF2 header at block {index}");
+        }
     }
     Ok(())
+}
+
+pub(crate) fn required_board_id(spec: &BoardSpec) -> Result<&str> {
+    spec.uf2_board_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .with_context(|| format!("missing UF2 Board-ID for '{}'", spec.id))
 }
 
 /// Verify `INFO_UF2.TXT`, validate `image`, and write `<root>/<spec.firmware>`.
 ///
 /// RP2040 auto-reboots as soon as the final UF2 block lands, so disconnect errors
-/// on the final write, flush, or sync are treated as clean completion.
+/// on the final write, flush, or sync are reported as uncertain until a new greeting.
 pub fn flash_volume(
     root: &Path,
     spec: &BoardSpec,
     image: &[u8],
     progress: &mut dyn FnMut(FlashProgress),
 ) -> Result<Uf2VolumeInfo> {
-    let Some(expected_board_id) = spec.uf2_board_id.as_deref() else {
-        bail!(
-            "board '{}' ({}) does not define uf2_board_id (flash_method: '{}')",
-            spec.id,
-            spec.name,
-            spec.flash_method
-        );
-    };
+    let expected_board_id = required_board_id(spec)?;
 
     // Mandatory silicon gate BEFORE writing a single byte.
-    let info = verify_uf2_volume(root, expected_board_id)?;
+    // All writers (daemon and direct setup) lock the same existing file.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let mut claim = options
+        .open(root.join("INFO_UF2.TXT"))
+        .context("missing, unreadable or busy INFO_UF2.TXT")?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: claim owns the open file throughout flock. AsRawFd borrows
+        // its live descriptor. flock takes that integer and a valid exclusive
+        // nonblocking operation by value and neither closes nor owns the fd.
+        // On success the lock lasts through the write until claim is dropped.
+        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("cannot claim BOOTSEL drive exclusively");
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    bail!("exclusive BOOTSEL claims unsupported on this platform");
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut claim, &mut content)?;
+    let mut info = check_info(root, expected_board_id.trim(), &content)?;
+    super::validate_filename(spec)?;
     validate_uf2_image(image)?;
 
     let total_blocks = (image.len() / UF2_BLOCK_SIZE) as u32;
@@ -268,11 +338,8 @@ pub fn flash_volume(
                     && (is_volume_disconnected_error(&err)
                         || !root.join("INFO_UF2.TXT").exists()) =>
             {
-                progress(FlashProgress::WritingBlock {
-                    written_blocks: total_blocks,
-                    total_blocks,
-                });
                 progress(FlashProgress::ResettingBoard);
+                info.uncertain = true;
                 return Ok(info);
             }
             Err(err) => {
@@ -290,17 +357,16 @@ pub fn flash_volume(
             });
         }
         progress(FlashProgress::ResettingBoard);
+        info.uncertain = true;
         return Ok(info);
     }
 
-    if let Err(err) = file.sync_all()
-        && !is_volume_disconnected_error(&err)
-        && root.join("INFO_UF2.TXT").exists()
-    {
-        return Err(err)
-            .with_context(|| format!("failed syncing UF2 payload to '{}'", dest_path.display()));
+    if let Err(err) = file.sync_all() {
+        if !is_volume_disconnected_error(&err) && root.join("INFO_UF2.TXT").exists() {
+            return Err(err).with_context(|| format!("failed syncing {}", dest_path.display()));
+        }
+        info.uncertain = true;
     }
-
     progress(FlashProgress::ResettingBoard);
     Ok(info)
 }
@@ -400,11 +466,17 @@ fn wait_for_new_uf2_volume_with(
     mut scan: impl FnMut() -> Vec<Uf2VolumeInfo>,
 ) -> Result<Uf2VolumeInfo> {
     let deadline = Instant::now() + timeout;
+    let mut observed = None;
     loop {
         let current = scan();
-        if let Some(vol) = select_new_uf2_volume(&current, pre_existing, expected_board_id)? {
-            return Ok(vol);
+        let candidate = select_new_uf2_volume(&current, pre_existing, expected_board_id)?;
+        if let Some(prev) = observed {
+            if candidate.as_ref() != Some(&prev) {
+                bail!("BOOTSEL selection changed during mount; use --port <drive>");
+            }
+            return Ok(prev);
         }
+        observed = candidate;
         let now = Instant::now();
         if now >= deadline {
             if !pre_existing.is_empty() {
@@ -435,14 +507,69 @@ mod tests {
     use super::*;
     use crate::device::manifest::BoardManifest;
 
+    #[test]
+    fn bootloader_touch_can_recover_write_or_flush_failure() {
+        struct RejectFlush;
+        impl Write for RejectFlush {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("flush rejected"))
+            }
+        }
+
+        // A zero-length memory sink rejects write_all without touching hardware.
+        let mut touches = 0;
+        let mut touch = || {
+            touches += 1;
+            Ok(())
+        };
+        boot_or_touch(&mut [][..], &mut touch).unwrap();
+        boot_or_touch(RejectFlush, &mut touch).unwrap();
+        assert_eq!(touches, 2);
+
+        let mut sent = Vec::new();
+        boot_or_touch(&mut sent, || bail!("port disappeared")).unwrap();
+        assert_eq!(sent, b"boot\n");
+        let err = boot_or_touch(RejectFlush, || bail!("touch rejected")).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(message.contains("flush rejected") && message.contains("touch rejected"));
+    }
+
     fn make_valid_uf2(blocks: usize) -> Vec<u8> {
         let mut buf = vec![0u8; blocks * UF2_BLOCK_SIZE];
         for i in 0..blocks {
             let off = i * UF2_BLOCK_SIZE;
+            for (at, n) in [
+                (12, 0x10000000u32 + 256 * i as u32),
+                (16, 256),
+                (20, i as u32),
+                (24, blocks as u32),
+                (508, 0x0ab16f30),
+            ] {
+                buf[off + at..off + at + 4].copy_from_slice(&n.to_le_bytes());
+            }
             buf[off..off + 4].copy_from_slice(&UF2_MAGIC_START0.to_le_bytes());
             buf[off + 4..off + 8].copy_from_slice(&UF2_MAGIC_START1.to_le_bytes());
         }
         buf
+    }
+
+    #[test]
+    fn rejects_overlapping_misaligned_short_and_unsupported_uf2_blocks() {
+        for (offset, value) in [
+            (524, 0x10000000u32),
+            (524, 0x10000101),
+            (16, 1),
+            (8, 1),
+            (8, 0x2000),
+            (12, 0xffffff00),
+        ] {
+            let mut bytes = make_valid_uf2(2);
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(validate_uf2_image(&bytes).is_err());
+        }
     }
 
     #[test]
@@ -546,6 +673,32 @@ Board-ID: RPI-RP2\r\n";
     }
 
     #[test]
+    fn concurrent_writer_cannot_create_a_second_target() {
+        let manifest = BoardManifest::embedded();
+        let spec = manifest.by_id("rp2040-matrix").unwrap();
+        let mut other = spec.clone();
+        other.firmware = "other.uf2".into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("INFO_UF2.TXT"), "Board-ID: RPI-RP2").unwrap();
+        let payload = make_valid_uf2(2);
+        let mut attempted = false;
+        flash_volume(dir.path(), spec, &payload, &mut |ev| {
+            if matches!(ev, FlashProgress::ErasingAndWriting { .. }) {
+                attempted = true;
+                assert!(
+                    flash_volume(dir.path(), &other, &payload, &mut |_| panic!(
+                        "second writer"
+                    ))
+                    .is_err()
+                );
+            }
+        })
+        .unwrap();
+        assert!(attempted && !dir.path().join(&other.firmware).exists());
+        flash_volume(dir.path(), &other, &payload, &mut |_| {}).unwrap();
+    }
+
+    #[test]
     fn flash_volume_writes_valid_512_byte_uf2_payload_cleanly() {
         let manifest = BoardManifest::embedded();
         let spec = manifest.by_id("rp2040-matrix").unwrap();
@@ -615,16 +768,19 @@ Board-ID: RPI-RP2\r\n";
         let extra_dir = tempfile::tempdir().unwrap();
 
         let pre_vol = Uf2VolumeInfo {
+            uncertain: false,
             root: pre_dir.path().to_path_buf(),
             model: Some("Raspberry Pi RP2".into()),
             board_id: Some("RPI-RP2".into()),
         };
         let target_vol = Uf2VolumeInfo {
+            uncertain: false,
             root: target_dir.path().to_path_buf(),
             model: Some("Raspberry Pi RP2".into()),
             board_id: Some("RPI-RP2".into()),
         };
         let extra_vol = Uf2VolumeInfo {
+            uncertain: false,
             root: extra_dir.path().to_path_buf(),
             model: Some("Raspberry Pi RP2".into()),
             board_id: Some("RPI-RP2".into()),
@@ -673,6 +829,22 @@ Board-ID: RPI-RP2\r\n";
         );
         assert!(err_timeout.to_string().contains("--port"));
 
+        let mut scans = 0;
+        let delayed = wait_for_new_uf2_volume_with(
+            "RPI-RP2",
+            &pre_existing,
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            || {
+                scans += 1;
+                if scans == 1 {
+                    vec![target_vol.clone()]
+                } else {
+                    vec![target_vol.clone(), extra_vol.clone()]
+                }
+            },
+        );
+        assert!(delayed.unwrap_err().to_string().contains("multiple new"));
         // 4. Two new matching mounts appearing together -> refuse ambiguously
         let err_multi =
             select_new_uf2_volume(&[pre_vol, target_vol, extra_vol], &pre_existing, "RPI-RP2")

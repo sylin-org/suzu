@@ -36,11 +36,11 @@ try {
     for ($i = 0; $i -lt $total; $i++) {
         $item = $Paths[$i]
         $pct = [int][Math]::Floor((($i + 1) * 100) / $total)
-        Send-Suzu "progress backup ${pct}% Backing up $item"
+        Send-Suzu "progress backup ${pct}% Backing up item $($i + 1) of $total"
         if ($Sample) {
             Start-Sleep -Milliseconds 350
         } else {
-            Copy-Item -Recurse -Force -Path $item -Destination $Destination
+            Copy-Item -Recurse -Force -LiteralPath $item -Destination $Destination
         }
     }
     $completed = $true

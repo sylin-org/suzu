@@ -26,7 +26,7 @@ Suzu loads boards in two layers with the same folder layout:
    - Per-user directory at `$XDG_CONFIG_HOME/suzu/devices/` or `~/.config/suzu/devices/` on Unix, and `%APPDATA%\suzu\devices\` on Windows
    - `devices_dir` in `suzu.toml`, then `--devices-dir` on the command line (pass the same flag to `suzu boards` when inspecting it)
 
-A matching `id` in an overlay overrides the built-in board; a new `id` adds a board at startup. Only load packs you trust, because a newer local image can trigger automatic updates on a confirmed device (pass `--no-auto-update` while testing). Run `suzu boards` to inspect the packs found by the CLI. For the packs loaded by the running service, check `boards` in [service info](http://127.0.0.1:7899/api/v1/info).
+A matching `id` in an overlay overrides the built-in board; a new `id` adds a board at startup. Only load packs you trust, because a newer local image can trigger automatic updates on a confirmed ESP display. Run `suzu boards` to inspect the packs found by the CLI. For the packs loaded by the running service, check `boards` in [service info](http://127.0.0.1:7899/api/v1/info).
 
 ## A custom serial device
 
@@ -97,7 +97,7 @@ For [RP2040 UF2 packs](../devices/rp2040-matrix/board.toml), set `flash_method =
 | `spi_attach` | bool | No | `false` | When `true`, sends ROM `SPI_ATTACH` and ramps baud rate to `460800` (set `true` on ESP32, `false` on ESP8266). |
 | `erase_workaround` | bool | No | `false` | Enables the esptool ESP8266 ROM sector-erase size workaround (`true` on ESP8266, `false` on ESP32). |
 | `post_reset_ms` | integer | No | `300` | Delay in ms after the post-flash hard reset pulse (`200` on ESP8266). |
-| `firmware` | string | Yes | Existing file in `<board-dir>/` | Validated for ESP image magic (`0xE9`, `>= 4096` bytes) or 512-byte UF2 block magic. |
+| `firmware` | string | Yes | Existing file in `<board-dir>/` | Must pass the same image validation as the flasher (see below). |
 | `firmware_version` | string | Yes | Strict `MAJOR.MINOR.PATCH` | Numeric semver used for `auto_update` comparisons and `--firmware-src` checks. |
 | `default_want` | string[] | Yes | Non-empty prefix list | Include `"badge."` if the board renders status badges. |
 | `default_hz` | integer | Yes | `1` to `60` | Default composer update rate in Hz. |
@@ -158,11 +158,29 @@ cargo run --locked -- boards --devices-dir devices
 cargo test --locked --all-targets
 ```
 
-`suzu validate` checks the `board.toml` schema, folder-name match, semver version, capability bounds, binary format magic (`0xE9` + `>= 4096` bytes for ESP, 512-byte UF2 block magic for RP2040), overlay loading, and (when `--firmware-src` is passed or `firmware/<board-id>/src/main.cpp` exists) verifies that `main.cpp` contains either the literal `"<board-id> <firmware_version>"` or both `"\"<board-id>\""` and `"\"<firmware_version>\""`.
+`suzu validate` checks the `board.toml` schema, folder-name match, semver version, capability bounds, firmware structure and checksums, overlay loading, and (when `--firmware-src` is passed or `firmware/<board-id>/src/main.cpp` exists) verifies that `main.cpp` contains either the literal `"<board-id> <firmware_version>"` or both `"\"<board-id>\""` and `"\"<firmware_version>\""`.
+
+#### Inspect the simulated wire transcript
+
+Run `suzu validate <board-dir> --simulate` on one pack or pass the parent directory to check several. From a checkout you can include the firmware version check in the same run.
+
+```sh
+cargo run --locked --bin suzu -- validate devices --firmware-src firmware --simulate
+```
+
+ESP checks cover the chip family, flash offset, segment boundaries, checksums and any appended image digest. The bundled T-Display layout requires a merged bootloader, partition table and application. The OLED layout requires the ESP8266 bootloader and application with the eboot size and CRC fields. For RP2040 use 512-byte UF2 blocks with distinct, aligned 256-byte flash pages and either no family flag or the RP2040 family ID.
+
+For each valid pack the simulator starts with a synthetic device `hi` and prints the host’s `snap` through `end`, followed by changes as a backup pauses for approval. Look for the warning, `id` and `bye`. The greeting can omit optional fields to fit a small line. Omitted capabilities come from the pack.
+
+- Compare `entries` and `updated_entries` with the board’s table size. `dropped_oversubscribed_keys` counts eligible keys displaced from the initial snapshot by higher-priority entries. Prefix filtering and overlong keys are excluded from this count.
+- Check that the selected keys match `default_want` and that critical readings survive. A Matrix pack can omit `host.name`. Values are truncated at a UTF-8 boundary to fit both the value and line budgets.
+- Compare `longest_line_bytes` with `max_line`. The count includes the final newline. A framing or capability violation fails validation.
+
+The simulator uses the live composer and wire encoder in memory. It never opens a serial port. Physical wiring, timing on the device, firmware behavior and visual layout still require the bench test below.
 
 ### Step 5: Test the pack on the intended device
 
-Run `cargo run --locked -- boards` to find your overlay directories, copy the `<board-id>/` folder into one of them (so the overlay directory contains `<board-id>/board.toml` and its firmware binary), and start the service with `--no-auto-update` for manual testing. Get approval before restarting a running service.
+Run `cargo run --locked -- boards` to find your overlay directories, copy the `<board-id>/` folder into one of them (so the overlay directory contains `<board-id>/board.toml` and its firmware binary), and start or restart Suzu. Confirmed ESP displays update by default. Check the running version before starting a manual transfer.
 
 ```sh
 cargo run --locked -- doctor                  # confirms daemon, PATH, permissions, and overlay dirs
@@ -170,15 +188,15 @@ cargo run --locked -- boards                  # confirms <board-id> shows as ove
 cargo run --locked -- list                    # confirms board detected as candidate
 ```
 
-Confirm the board model, wiring, and target port with the user, and get explicit approval before flashing.
+Verify the board model, wiring, and target port before first-time setup.
 
-1. Run `cargo run --locked -- setup --port <PORT>`. Setup delegates to the running service unless you pass an explicit `--firmware-dir` or `--devices-dir`; without a daemon, it opens the device directly.
+1. For a board that needs provisioning, run `cargo run --locked -- setup --port <PORT>`. Setup delegates to the running service unless you pass an explicit `--firmware-dir` or `--devices-dir`; without a daemon, it opens the device directly.
 2. Confirm `list` shows the device as `live` with the expected `<chip-id>` and version.
 3. Verify live metrics (`sys.cpu`, `sys.mem`, `sys.disk`, and `sys.gpu` if present) and hot-number blinking (`>= 90%`).
 4. Verify work in progress (`progress build 42% "Compiling"`, `progress build wait "Approve?"`, `progress build done "OK"`).
 5. Verify status badges (`badge lock`, `badge alert`, `badge clear`).
 6. Verify a timed overlay (`warn test "Hello from Suzu"` appears for 6 s, then returns cleanly) and identify (`POST /api/v1/devices/<chip-id>/id` or Identify in `/app/`).
-7. With explicit approval to stop the service, verify that a powered display keeping `host.name` enters `NamedIdle`.
+7. During a Suzu restart, verify that a powered display keeping `host.name` enters `NamedIdle`.
 8. Iterate visually with the user until the face looks right.
 
 ## Firmware example
@@ -231,12 +249,13 @@ Separate offline/simulated checks from physical hardware checks in your PR descr
 Build and simulated checks (no serial access):
 
 - [ ] `cargo run --locked -- validate devices/<board-id> --firmware-src firmware` exits `0`
+- [ ] `suzu validate devices/<board-id> --simulate` passes and the transcript includes the keys the display needs
 - [ ] `suzu_core` desktop transcript suite passes ([Linux/macOS GCC/Clang or Windows MSVC commands](../firmware/suzu_core/README.md#desktop-verification))
 - [ ] `pio run -d firmware -e <board-id>` compiles cleanly with pinned versions in `firmware/platformio.ini`
 - [ ] `cargo run --locked -- boards --devices-dir <temp-dir>` (containing `<board-id>/board.toml` and firmware) loads the folder as a runtime overlay without recompiling Rust
 - [ ] `cargo test --locked --all-targets` passes with the new folder embedded from `devices/<board-id>/`
 
-Physical checks (get approval before flashing or stopping a service):
+**Physical checks for a new board**
 
 - [ ] `cargo run --locked -- setup --probe-only --port <PORT>` matches `chip_magic` / `uf2_board_id`
 - [ ] `cargo run --locked -- setup --port <PORT>` flashes cleanly and the device attaches as `live` in `list`
@@ -247,3 +266,9 @@ After physical testing, include the board pack and its build inputs in the PR:
 - `devices/<board-id>/board.toml` + `devices/<board-id>/<firmware>`
 - `firmware/<board-id>/src/*` + `firmware/platformio.ini` + `tools/build_firmware.py`
 - Entries in the [README USB display table](../README.md#use-a-usb-display), [hardware guide](hardware.md), and [CI firmware matrix](../.github/workflows/ci.yml)
+
+## Pack admission and replay
+
+Both overlay loading and pack validation check metadata and the declared firmware bytes. Supply the image alongside its manifest. ESP images must be at least 4096 bytes and pass the family and layout checks. The writer repeats image validation before erase. Use an exact numeric version triple for a pack. The live greeting decoder also accepts older decorated version strings. A rejected override quarantines its identified board and blocks the embedded fallback for that selection. A later valid overlay can restore that ID. Keep each nested board in its own ID-named folder. Flat manifests can carry multiple board records. Embedded images are selected by board ID and filename together. Keep official images directly in the pack folder with a `.bin` or `.uf2` extension.
+
+Validation with `--simulate` emits legacy and negotiated transcripts per pack. To replay them, run `python tests/replay_simulation.py target/debug/suzu ./test_suzu_core` with the built host and desktop C++ test executable. The harness checks counted replacement, incomplete snapshots, deltas, events and return to idle without serial discovery.

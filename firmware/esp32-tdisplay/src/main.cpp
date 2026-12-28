@@ -111,7 +111,7 @@ uint32_t last_btn_rot_ms = 0;
 bool has_btn_rot = false;
 
 size_t active_face_idx = 0;
-char last_host_face[24] = {};
+char last_host_face[33] = {};
 uint32_t last_btn_face_ms = 0;
 bool has_btn_face = false;
 
@@ -272,10 +272,10 @@ void sync_buttons_and_config(uint32_t now) {
     //    ignoring stale echoes during the brief settle window after a physical click.
     const uint8_t host_rot = static_cast<uint8_t>(core.rotation() & 3u);
     if (host_rot != last_host_rot) {
-        last_host_rot = host_rot;
         const bool settling = has_btn_rot &&
                               static_cast<uint32_t>(now - last_btn_rot_ms) < ECHO_SETTLE_MS;
-        if (!settling) {
+        if (!settling && core.state() == suzu::State::Monitor) {
+            last_host_rot = host_rot;
             active_rot = host_rot;
             local_dirty = true;
         }
@@ -285,11 +285,12 @@ void sync_buttons_and_config(uint32_t now) {
     const char* host_face = core.face();
     const char* face_str = (host_face != nullptr) ? host_face : "";
     if (std::strcmp(face_str, last_host_face) != 0) {
-        std::snprintf(last_host_face, sizeof(last_host_face), "%s", face_str);
         const bool settling = has_btn_face &&
                               static_cast<uint32_t>(now - last_btn_face_ms) < ECHO_SETTLE_MS;
         size_t idx = 0;
-        if (!settling && find_face_index(face_str, idx)) {
+        if (!settling && core.state() == suzu::State::Monitor &&
+            (face_str[0] == '\0' || find_face_index(face_str, idx))) {
+            std::snprintf(last_host_face, sizeof(last_host_face), "%s", face_str);
             active_face_idx = idx;
             local_dirty = true;
         }
@@ -299,6 +300,7 @@ void sync_buttons_and_config(uint32_t now) {
     //    and report upstream so the host persists it in suzu.toml.
     if (btn_rot.poll_pressed(now)) {
         active_rot = static_cast<uint8_t>((active_rot + 1u) & 3u);
+        last_host_rot = 0xff; // recheck the final host value after settling
         last_btn_rot_ms = now;
         has_btn_rot = true;
         static constexpr const char* ROT_LABELS[4] = {"ROT 0", "ROT 90", "ROT 180", "ROT 270"};
@@ -310,6 +312,8 @@ void sync_buttons_and_config(uint32_t now) {
     //    and report upstream so the host persists it in suzu.toml.
     if (btn_face.poll_pressed(now)) {
         active_face_idx = (active_face_idx + 1u) % FACE_COUNT;
+        last_host_face[0] = '!'; // force a post-settle comparison
+        last_host_face[1] = '\0';
         last_btn_face_ms = now;
         has_btn_face = true;
         const char* face_name = FACES[active_face_idx]->name();
@@ -384,7 +388,7 @@ void loop() {
     }
 
     if (core.tick(now)) {
-        Serial.printf("hi %s esp32-tdisplay 0.1.10 faces=aurora,spark,focus\n", chip_id);
+        Serial.printf("hi %s esp32-tdisplay 0.1.11" SUZU_WIRE_CAPS " faces=aurora,spark,focus\n", chip_id);
     }
 
     sample_history(now);

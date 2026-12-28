@@ -518,6 +518,56 @@ void test_badges_parse_and_bitmaps() {
     CHECK(suzu::read_badges(core).count == 0, "badges cleared after del");
 }
 
+void test_idle_repair_and_durations() {
+    suzu::Core core;
+    core.reset(0);
+    core.feed_line("put cfg.brightness 0", 1);
+    core.feed_line("put cfg.quiet 1", 2);
+    core.feed_line("put cfg.rotation 90", 3);
+    core.feed_line("put sys.cpu 42", 4);
+    core.feed_line("bye", 5);
+    CHECK(core.brightness() == 0 && core.quiet() && core.rotation() == 1, "powered idle retains preferences");
+    CHECK(core.get("sys.cpu") == nullptr, "idle clears telemetry");
+    core.feed_line("put sys.cpu 43", 6);
+    core.tick(30007);
+    CHECK(core.brightness() == 0 && core.quiet(), "timeout retains quiet and dark");
+    core.feed_line("snap 1", 31000);
+    core.feed_line("row sys.cpu 10", 31001);
+    CHECK(core.feed_line("end", 31002), "complete counted snapshot commits");
+    CHECK(!core.quiet() && core.get("cfg.brightness") == nullptr, "replacement drops old preferences");
+    core.feed_line("snap 2", 32000);
+    core.feed_line("row sys.cpu 11", 32001);
+    CHECK(!core.feed_line("end", 32002), "missing row");
+    core.feed_line("snap 1", 33000);
+    core.feed_line("row sys.cpu 11", 33001);
+    core.feed_line("row sys.cpu 12", 33002);
+    CHECK(!core.feed_line("end", 33003), "duplicate row");
+    core.feed_line("snap", 34000);
+    core.feed_line("put sys.cpu 11", 34001);
+    core.feed_line("bad row", 34002);
+    CHECK(!core.feed_line("end", 34003), "malformed legacy snapshot");
+    core.feed_line("snap", 35000);
+    core.feed_line("put sys.cpu 12", 35001);
+    core.feed_line("put sys.disk 13", 36000);
+    core.feed_line("end", 36001);
+    CHECK(core.get("sys.disk") == nullptr, "late row cannot become a delta");
+    CHECK(std::string(core.get("sys.cpu")) == "10", "failed snapshots preserve old table");
+    CHECK(!core.feed_line("row sys.cpu 90", 37000), "counted row cannot become a delta");
+    core.feed_line("snap 0", 38000);
+    CHECK(core.feed_line("end", 38001) && core.entry_count() == 0, "next repair recovers");
+    core.feed_line("evtms 900 error db down", 40000);
+    core.tick(40899);
+    CHECK(core.overlay().active, "short duration retained");
+    core.tick(40900);
+    CHECK(!core.overlay().active, "short duration expires");
+    core.feed_line("evtms 60000 error db down", 41000);
+    core.feed_line("evtms 2000 warn disk low", 48000);
+    CHECK(std::string(core.overlay().key) == "db", "long error retains priority");
+    core.feed_line("put cfg.quiet 1", 49000);
+    core.reset(50000);
+    CHECK(!core.quiet(), "power reset clears user preferences");
+}
+
 std::string resolve_transcript_path(const std::string& rel) {
     std::ifstream f1(rel);
     if (f1.good()) {
@@ -553,6 +603,7 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "Running unit tests...\n";
+    test_idle_repair_and_durations();
     test_feed_byte_overlong_and_crlf();
     test_cfg_getters_and_utf8_clamp();
     test_millis_rollover_and_bounce_edge_cases();

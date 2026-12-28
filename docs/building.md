@@ -25,7 +25,7 @@ node --check crates/suzu/ui/app.js
 node --test packaging/npm/test/launcher.test.js
 ```
 
-The [CI workflow](../.github/workflows/ci.yml) also verifies Linux i686 musl compilation and builds all three board environments. To compile a single board without flashing or overwriting the packaged image, run `pio run -d firmware -e esp8266-oled`. See [board development](bring-your-own-device.md) for packaging and physical checks.
+The [CI workflow](../.github/workflows/ci.yml) also checks Linux i686 musl compilation, runs the offline npm launcher tests and builds all three board environments. To compile a single board without flashing or overwriting the packaged image, run `pio run -d firmware -e esp8266-oled`. See [board development](bring-your-own-device.md) for packaging and physical checks.
 
 ## Release builds
 
@@ -45,7 +45,7 @@ The release wrappers require Python 3.10+. Windows builds use MSVC, while Linux 
 
 ### 2. Build release binaries and clean `target/`
 
-The examples below use the development branch. It adds `freebsd-x86_64` to both `fleet` and `all` through a cached Docker builder with `clang`, `lld`, and the official FreeBSD 15.0 amd64 sysroot. The tagged `v0.5.0` scripts build Windows and Linux targets only.
+Suzu 0.6 adds `freebsd-x86_64` to both `fleet` and `all` through a cached Docker builder with `clang`, `lld`, and the official FreeBSD 15.0 amd64 sysroot. Cross-compilation runs on the build machine. The first build downloads `base.txz` from the FreeBSD archive and checks its pinned SHA-256 before extraction. Only the finished executable needs to reach the target. The tagged `v0.5.0` scripts build Windows and Linux targets only.
 
 The build scripts stage binaries, archives, and `SHA256SUMS.txt` in `dist/`, and they clean `target/` by default. Pass `-KeepTarget` or `--keep-target` to keep it, `-CleanOnly` or `--clean-only` to only clean, and `-PurgeCaches` or `--purge-caches` to clear build caches too.
 
@@ -61,7 +61,9 @@ The build scripts stage binaries, archives, and `SHA256SUMS.txt` in `dist/`, and
 ./scripts/build.sh --target all           # Adds linux-aarch64
 ```
 
-Docker builds produce static musl binaries for Linux (x86-64, i686, and ARM64) with no runtime glibc or libudev dependency. The GitHub Actions release workflow builds Windows and Linux targets. Build macOS from source with `cargo install suzu` or `cargo build --locked --release`.
+Docker builds produce static musl binaries for Linux (x86-64, i686, and ARM64) with no runtime glibc or libudev dependency. The manual release workflow builds Windows, Linux and FreeBSD targets. Build macOS from source with `cargo install suzu` or `cargo build --locked --release`.
+
+Each static Linux archive includes a [Guix package and Shepherd service](operations.md#guix-system). The release builder fills in the workspace version and Guix architecture in `suzu.scm`. The recipe reuses the adjacent executable. Local `--native` builds omit it because they may depend on a host-specific dynamic loader.
 
 ### 3. Publish a release (GitHub, crates.io, npm, Homebrew)
 

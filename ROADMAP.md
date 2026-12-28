@@ -1,70 +1,58 @@
 # Suzu roadmap
 
-Suzu makes a computer's current state easy to check. The [design principles](DESIGN.md) set the boundaries for every milestone.
+Suzu shows what a computer is doing and when it needs attention. Each milestone follows the [design principles](DESIGN.md). The [protocol](docs/protocol.md) and [upgrade notes](docs/compatibility.md) describe the interfaces and differences between builds.
 
-## Status in 0.5.0
+## Through 0.5
 
-Several features shipped ahead of their original milestone. The numbered sections below keep the original goals and completion criteria as planning milestones with no fixed dates. See the [current protocol](docs/protocol.md) and [upgrade notes](docs/compatibility.md) for shipped behavior.
+The native executable includes the dashboard, Pulse, board packs and firmware tools. It accepts local updates from the CLI, stdin, HTTP and stdio MCP. The three official board families show telemetry, expiring tasks, badges and timed alerts. [Recipes](examples/README.md) cover builds, backups and approval requests. Offline board validation, firmware builds in CI and shared core transcripts provide a starting point for contributors.
 
-| Goal | Available now | Remaining work |
-| --- | --- | --- |
-| Trustworthy displays | Mount selection safeguards, exact origin checks, save errors, brightness conversion, capacity limits, and live bench verification across all 3 board families | Continue tracking multi-OS edge cases before 1.0. |
-| Work in progress | Expiring activities, command wrapper, Pulse, browser, and native header/ribbon progress on all 3 board families | Keep samples aligned with the command grammar. |
-| Status badges | Eight expiring badges share one `badge.active` entry. The OLED and TFT show icons, the Matrix uses colored corners, and Pulse and the dashboard show names and lifetimes. | Keep the badge set small and let users decide what each icon means. |
-| Integration recipes | [Backup, build, and approval examples](examples/README.md) in shell and PowerShell | Keep samples aligned with the command grammar. |
-| Zero-hardware displays | `suzu pulse` (local or over SSH) and live previews of Slate, Aurora, Spark, and Focus in `/app/` | Use the sample scripts to exercise these views without adding a demo mode to the service. |
-| Board contributions | [Offline validation](docs/bring-your-own-device.md), pinned board dependencies, and firmware builds in CI | Verify new packs on their intended hardware. |
-| Stable interfaces | [Compatibility guide](docs/compatibility.md) and simulated integration tests | Gather release-target and physical-board evidence before declaring 1.0. |
+## 0.6 — Trust and first impressions
 
-## 0.3.x: Make the display trustworthy
+**Released in `0.6.0`.** A first-time user should be able to try Suzu with a real task in five minutes, offline, without a USB display or changes to a running installation.
 
-Start with device selection and honest reporting of failed operations.
+- [x] Preserve waiting states, labels and percentages across wrapper heartbeats. Exercise a 90-second wait, explicit resume, cancellation, expiry and completion.
+- [x] Offer a software-only service that skips serial discovery and refuses firmware writes. Show its effective settings in the API and dashboard.
+- [x] Withdraw the disk reading when an explicitly selected mount vanishes. Recover on remount and keep automatic selection useful on immutable systems.
+- [x] Distinguish development builds from published releases. Make it easy to compare the client and the running service.
+- [x] Lead the quick start with a real wrapped command. Explain how to select a mounted Matrix bootloader when serial boards are also present.
+- [x] Separate dashboard and Pulse connections from serial composition. Handle Unix termination, stalled clients and display reconnects.
+- [x] Validate device settings together, check service account names, withdraw missing GPU samples and give structured activity priority over legacy progress fields.
+- [x] Publish one batch per sensor tick, share the event history across snapshots and send the SSE log only on connection or change.
+- [x] Test both MCP tools, including read-only state, and recover after malformed requests. Test Pulse recovery after a simulated SSH tunnel failure.
+- [x] Keep prompts and filenames out of the example status messages. Test shell and PowerShell recipes with long waits, multiline input and a missing service.
+- [x] Check all five release archives, native binary hashes, the npm launcher and the [upgrade notes](docs/compatibility.md). Exercise software-only first runs with a fresh Windows profile directory and an isolated Linux container.
+- [x] Verify staged upgrades, compare connected display identities and firmware versions across service restarts, and sample process resources.
+- [ ] Show the same task on Slate, a T-Display and Lake with real photographs.
+- [ ] Check full installation and removal on fresh Windows and Linux systems before tagging. Test on a physical Lake and run the Linux ARM64 build on native hardware.
 
-- Firmware targeting: associate the selected RP2040 with its bootloader volume. If identity is ambiguous, stop before writing and explain how to pick the intended volume. Cover pre-existing mounts and multiple matching devices in tests.
-- Local HTTP: parse browser origins and compare the complete host against supported loopback addresses. Test every mutating route, including valid local clients without an `Origin` header.
-- Saved preferences: report write failures to the caller, distinguish a change applied in RAM from one saved to disk, and use one conversion between UI brightness percentages and the 0 to 255 firmware scale.
-- Display limits: budget for entry count and key/value lengths alongside line length. Reserve space for essential settings and host metrics before adding optional data, and apply the same selection rules to deltas and full snapshots.
-- Accurate reporting: make the monitored filesystem explicit, document which metrics each face renders, align the identify route with the API, and reconcile host and firmware overlay timing.
+## 0.7 — Everyday use
 
-Done when simulated ambiguous targets produce zero writes, failed saves are visible, and a Rust-generated snapshot replayed through the C++ core preserves essential readings even when the 16-entry table is oversubscribed. Also test brightness endpoints, timed recovery, and the documented HTTP routes.
+Completed in the source checkout. The installed candidate predates these changes.
 
-## 0.4: Show work in progress
+- [x] Preserve hook labels at a UTF-8 cutoff and run the SSH reconnect regression on Windows and Unix.
+- [x] Separate OS installer implementations while retaining shared prompts, account validation and package parity tests.
+- [x] Add JSON inspection, `suzu health` and `suzu doctor --check` for scripts while preserving human-readable defaults.
+- [x] Provide a looping `suzu pulse --demo` walkthrough without a running service, network connection, settings or USB access.
+- [x] Let board authors inspect a simulated wire transcript and capability budgets with `suzu validate --simulate`.
+- [ ] Improve Windows service diagnostics.
+- [ ] Test Pulse over a real network interruption and try the hooks in independent producer workflows.
+- [ ] Have an independent contributor follow the [board guide](docs/bring-your-own-device.md) to validate and load a pack for an existing transport without changing Rust. Verify the physical board separately.
 
-Build on the existing `progress.*` keys, `suzu run`, and timed events. Both ESP display families already have a progress area.
+Done when users can integrate a recurring task and diagnose common failures using the shipped documentation alone.
 
-- Define how a producer reports a label, an optional percentage, and a short-lived state such as running or waiting for input, reusing existing commands where possible.
-- Specify expiry, refresh, completion, and which activity wins when several compete for one display slot, while keeping urgent alerts visible over routine progress.
-- Show useful progress in Pulse and the browser preview, let smaller devices express activity within their limits, and keep compatibility with existing firmware.
-- Keep `suzu run` a transparent command wrapper that still runs the child and returns its exit status if the daemon is unavailable.
+## 0.8–0.9 — Reliability and compatibility
 
-Done when a local script can show progress, finish, fail, or disappear midway, with every path returning the display to monitoring without manual cleanup and without a job database, scheduler, or background worker.
+- Qualify installation, service startup, upgrades, restarts, optional tools and removal on each supported release target. Record OS, architecture and results without host identifiers.
+- Exercise disconnects, partial updates, older firmware and sustained use. Track resource consumption and verify bounded state and return to monitoring.
+- Document compatibility and migration rules for the CLI, HTTP and serial protocols, board packs and `suzu.toml`.
+- Run independent trials. Ask what people installed, what they still use after a week and what they would miss.
 
-## 0.5: Publish integration recipes
+Done when upgrade and recovery behavior is predictable across the supported matrix. Keep everyday tests free of serial enumeration, opens and writes. Record separately approved bench checks for each official board.
 
-Provide small, readable examples for a backup, a build or test run, and a coding agent waiting for input using the CLI, stdin, local HTTP, or the stdio MCP tool. Keep hooks and tool-specific parsing beside the producer, and leave approval decisions in the originating tool.
+## 1.0 — Stable local interfaces
 
-Done when each recipe works with local sample input over loopback alone, needs no external account, and can be deleted without touching Suzu, while a producer that exits early leaves no stale activity behind.
-
-## 0.6: Let people try Suzu without hardware
-
-Offer an offline demonstration using synthetic data in Pulse or the web display, walking through normal telemetry, progress, a warning, recovery, and idle behavior, plus a short visual walkthrough in the README.
-
-Done when someone with the native binary can try the full sequence without a board, serial discovery, a running production daemon, or changes to their settings, with demo data isolated from any live instance.
-
-## 0.7: Make board contributions repeatable
-
-- Validate local board manifests, firmware presence, declared capabilities, and version agreement offline.
-- Pin firmware build inputs and compile each supported board in CI, keeping the shared core transcript suite fast enough to run on its own.
-- Extend the [board guide](docs/bring-your-own-device.md) with a minimal example, compatibility notes, and a checklist separating simulated checks from physical verification.
-
-Done when a contributor can validate a board pack for an existing transport locally, load it as an overlay, and submit the same folder for embedding without changing Rust or using a hosted registry.
-
-## 1.0: Stabilize the local interfaces
-
-Document compatibility and migration rules for the CLI, HTTP and serial protocols, board packs, and `suzu.toml`. Exercise older firmware, restarts, reconnects, partial updates, and missing optional tools.
-
-Done when a clean Windows or Linux host can run the native release offline, accept local commands, and display useful state without extra services. Every supported release target needs verification evidence, and each official board needs separate, explicitly approved bench checks. Normal automated tests must never enumerate, open, or write serial ports.
+Ship once a clean Windows or Linux host can use the native release offline, report real work and recover from interruptions with the documented interfaces. Require verification evidence for every supported release target and official board.
 
 ## What stays outside Suzu
 
-Accounts, hosted relays, analytics, fleet administration, durable metric history, workflow execution engines, and provider-specific plugins are out of scope. A self-hosted service can still report its state to Suzu through the same local interfaces as a shell script.
+Accounts, hosted relays, analytics, fleet administration, durable metric history, workflow engines and provider-specific plugins stay outside the service. A self-hosted producer can report its state through the same local interfaces as a shell script.

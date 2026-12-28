@@ -12,6 +12,37 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 pub const MAX_KEYS: usize = 512;
+/// A disappearing device must be able to publish again even after producer churn.
+const RESERVED_SLOTS: [&str; 6] = [
+    "host.name",
+    "sys.cpu",
+    "sys.mem",
+    "sys.disk",
+    "sys.hot",
+    "sys.gpu",
+];
+
+pub fn validate_seeds(keys: &BTreeMap<String, String>) -> Result<(), String> {
+    for (key, value) in keys {
+        if is_reserved_badge_key(key) {
+            return Err(format!("{key} is computed and cannot be seeded"));
+        }
+        validate_key(key)
+            .and_then(|_| normalized_value(key, value))
+            .map_err(|e| format!("invalid setting {key}: {e}"))?;
+    }
+    let needed = keys.len()
+        + RESERVED_SLOTS
+            .iter()
+            .filter(|k| !keys.contains_key(**k))
+            .count();
+    if needed > MAX_KEYS {
+        return Err(format!(
+            "configured keys need {needed} slots including host and telemetry, maximum {MAX_KEYS}"
+        ));
+    }
+    Ok(())
+}
 pub const MAX_KEY_BYTES: usize = 64;
 pub const MAX_VALUE_BYTES: usize = 256;
 pub const MAX_EVENT_RING: usize = 50;
@@ -177,7 +208,7 @@ pub struct Snapshot {
     pub overlay: Option<OverlayEvent>,
     pub activity: Option<(Activity, usize)>,
     pub badges: Vec<BadgeEntry>,
-    pub recent_events: VecDeque<LogEntry>,
+    pub recent_events: Arc<VecDeque<LogEntry>>,
 }
 
 impl Snapshot {
@@ -262,16 +293,86 @@ struct Entry {
 struct Inner {
     host_name: String,
     entries: BTreeMap<String, Entry>,
+    // Keep producer cancellations separate from routine wrapper completions.
+    cleared_runs: BTreeMap<String, Instant>,
+    completed_runs: VecDeque<String>,
     activities: BTreeMap<String, Activity>,
     badges: Vec<BadgeEntry>,
     overlay: Option<OverlayEvent>,
-    recent_events: VecDeque<LogEntry>,
+    recent_events: Arc<VecDeque<LogEntry>>,
     next_seq: u64,
     ttl_rules: BTreeMap<String, u64>,
     overlay_duration: Duration,
 }
 
 impl Inner {
+    fn remember_completion(&mut self, key: String) {
+        if self.completed_runs.len() >= MAX_ACTIVITIES * 2 {
+            self.completed_runs.pop_front();
+        }
+        self.completed_runs.push_back(key);
+    }
+
+    fn clear_id(&mut self, id: &str) -> bool {
+        let removed: Vec<_> = self
+            .activities
+            .iter()
+            .filter(|(_, a)| a.id == id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let changed = !removed.is_empty();
+        for k in removed {
+            self.activities.remove(&k);
+            if k != id {
+                // At most 10 s between heartbeats. Allow two missed reports.
+                self.cleared_runs
+                    .insert(k, Instant::now() + Duration::from_secs(30));
+            }
+        }
+        changed
+    }
+
+    fn push_event(
+        &mut self,
+        level: EventLevel,
+        key: &str,
+        clean: String,
+        now: Instant,
+        at_unix_ms: u64,
+    ) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+
+        let ring = Arc::make_mut(&mut self.recent_events);
+        if ring.len() >= MAX_EVENT_RING {
+            ring.pop_front();
+        }
+        ring.push_back(LogEntry {
+            seq,
+            level,
+            key: key.to_string(),
+            text: clean.clone(),
+            at_unix_ms,
+        });
+
+        let should_preempt = match &self.overlay {
+            None => true,
+            Some(active) => active.expires_at <= now || level >= active.level,
+        };
+        if should_preempt {
+            self.overlay = Some(OverlayEvent {
+                seq,
+                level,
+                key: key.to_string(),
+                text: clean,
+                at_unix_ms,
+                expires_at: now + self.overlay_duration,
+            });
+        }
+
+        seq
+    }
+
     fn activity_ttl(&self) -> Duration {
         let secs = self
             .ttl_rules
@@ -306,22 +407,6 @@ impl Inner {
         Some((winner.clone(), count))
     }
 
-    fn ttl_for(&self, key: &str) -> Option<Duration> {
-        let (_, bare) = split_scope(key);
-        if bare == "host.name" || bare.starts_with("cfg.") {
-            return None;
-        }
-        let secs = self
-            .ttl_rules
-            .iter()
-            .filter(|(p, _)| *p != "*" && bare.starts_with(p.as_str()))
-            .max_by_key(|(p, _)| p.len())
-            .map(|(_, s)| *s)
-            .or_else(|| self.ttl_rules.get("*").copied())
-            .unwrap_or(3600);
-        Some(Duration::from_secs(secs.clamp(1, 86_400)))
-    }
-
     fn build_snapshot(&self, now: Instant) -> Arc<Snapshot> {
         let mut metrics = BTreeMap::new();
         for (k, entry) in &self.entries {
@@ -329,28 +414,32 @@ impl Inner {
                 metrics.insert(k.clone(), entry.value.clone());
             }
         }
+        let host_name = metrics
+            .entry("host.name".into())
+            .or_insert_with(|| self.host_name.clone())
+            .clone();
         let activity = self.winning_activity(now);
         // Project the winning activity onto standard `progress.*` keys so existing
         // serial firmwares and simple consumers render it without protocol breakage.
         if let Some((ref act, count)) = activity {
-            metrics
-                .entry("progress.id".into())
-                .or_insert_with(|| act.id.clone());
-            metrics
-                .entry("progress.state".into())
-                .or_insert_with(|| act.state.as_str().into());
-            metrics
-                .entry("progress.label".into())
-                .or_insert_with(|| act.label.clone());
+            metrics.retain(|key, _| {
+                !matches!(
+                    split_scope(key).1,
+                    "progress.id"
+                        | "progress.state"
+                        | "progress.label"
+                        | "progress.pct"
+                        | "progress.count"
+                )
+            });
+            metrics.insert("progress.id".into(), act.id.clone());
+            metrics.insert("progress.state".into(), act.state.as_str().into());
+            metrics.insert("progress.label".into(), act.label.clone());
             if let Some(pct) = act.pct {
-                metrics
-                    .entry("progress.pct".into())
-                    .or_insert_with(|| pct.to_string());
+                metrics.insert("progress.pct".into(), pct.to_string());
             }
             if count > 1 {
-                metrics
-                    .entry("progress.count".into())
-                    .or_insert_with(|| count.to_string());
+                metrics.insert("progress.count".into(), count.to_string());
             }
         }
         let badges: Vec<BadgeEntry> = self
@@ -371,7 +460,7 @@ impl Inner {
             .filter(|e| e.expires_at > now)
             .cloned();
         Arc::new(Snapshot {
-            host_name: self.host_name.clone(),
+            host_name,
             metrics,
             overlay,
             activity,
@@ -385,6 +474,7 @@ impl Inner {
 pub struct SnapshotStore {
     inner: Arc<Mutex<Inner>>,
     tx: watch::Sender<Arc<Snapshot>>,
+    last_sample: Arc<Mutex<Option<Instant>>>,
 }
 
 impl SnapshotStore {
@@ -394,6 +484,17 @@ impl SnapshotStore {
         overlay_duration: Duration,
         initial_keys: &BTreeMap<String, String>,
     ) -> Self {
+        Self::try_new(host_name, ttl_rules, overlay_duration, initial_keys)
+            .expect("invalid initial snapshot")
+    }
+
+    pub fn try_new(
+        host_name: String,
+        ttl_rules: BTreeMap<String, u64>,
+        overlay_duration: Duration,
+        initial_keys: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        validate_seeds(initial_keys)?;
         let mut entries = BTreeMap::new();
         entries.insert(
             "host.name".into(),
@@ -403,33 +504,51 @@ impl SnapshotStore {
             },
         );
         for (k, v) in initial_keys {
-            if !is_reserved_badge_key(k) && validate_key(k).is_ok() && v.len() <= MAX_VALUE_BYTES {
-                entries.insert(
-                    k.clone(),
-                    Entry {
-                        value: sanitize_value(v),
-                        expires_at: None,
-                    },
-                );
-            }
+            entries.insert(
+                k.clone(),
+                Entry {
+                    value: sanitize_value(normalized_value(k, v)?),
+                    expires_at: None,
+                },
+            );
         }
         let inner = Inner {
-            host_name,
+            host_name: sanitize_value(&host_name),
             entries,
+            cleared_runs: BTreeMap::new(),
+            completed_runs: VecDeque::new(),
             activities: BTreeMap::new(),
             badges: Vec::new(),
             overlay: None,
-            recent_events: VecDeque::with_capacity(MAX_EVENT_RING),
+            recent_events: Arc::new(VecDeque::with_capacity(MAX_EVENT_RING)),
             next_seq: 1,
             ttl_rules,
             overlay_duration,
         };
         let initial = inner.build_snapshot(Instant::now());
         let (tx, _rx) = watch::channel(initial);
-        Self {
+        Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
+            last_sample: Default::default(),
             tx,
-        }
+        })
+    }
+
+    pub fn publish_sample_at(
+        &self,
+        updates: &[(&str, Option<&str>)],
+        now: Instant,
+    ) -> Result<bool, &'static str> {
+        let changed = self.apply_at(updates, now)?;
+        *self.last_sample.lock().expect("sample timestamp") = Some(now);
+        Ok(changed)
+    }
+
+    pub fn sample_age(&self, now: Instant) -> Option<Duration> {
+        self.last_sample
+            .lock()
+            .expect("sample timestamp")
+            .map(|at| now.saturating_duration_since(at))
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
@@ -445,43 +564,7 @@ impl SnapshotStore {
     }
 
     pub fn set_at(&self, key: &str, value: &str, now: Instant) -> Result<bool, &'static str> {
-        validate_key(key)?;
-        if is_reserved_badge_key(key) {
-            return Err("badge.active is reserved; use the badge command");
-        }
-        if value.len() > MAX_VALUE_BYTES {
-            return Err("value too long");
-        }
-        let clean = sanitize_value(value);
-        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let is_new = !guard.entries.contains_key(key);
-        if is_new && guard.entries.len() >= MAX_KEYS {
-            return Err("board full");
-        }
-        let expires_at = guard.ttl_for(key).map(|ttl| now + ttl);
-        let changed = match guard.entries.get_mut(key) {
-            Some(existing) => {
-                let diff = existing.value != clean;
-                existing.value = clean;
-                existing.expires_at = expires_at;
-                diff
-            }
-            None => {
-                guard.entries.insert(
-                    key.to_string(),
-                    Entry {
-                        value: clean,
-                        expires_at,
-                    },
-                );
-                true
-            }
-        };
-        if changed {
-            let snap = guard.build_snapshot(now);
-            let _ = self.tx.send_replace(snap);
-        }
-        Ok(changed)
+        self.apply_at(&[(key, Some(value))], now)
     }
 
     pub fn del(&self, key: &str) -> Result<bool, &'static str> {
@@ -489,17 +572,78 @@ impl SnapshotStore {
     }
 
     pub fn del_at(&self, key: &str, now: Instant) -> Result<bool, &'static str> {
-        validate_key(key)?;
-        if is_reserved_badge_key(key) {
-            return Err("badge.active is reserved; use the badge command");
+        self.apply_at(&[(key, None)], now)
+    }
+
+    /// Validate the entire patch before mutation. A missing value withdraws a key.
+    /// Identical samples renew their TTL without waking consumers.
+    pub fn apply_at(
+        &self,
+        updates: &[(&str, Option<&str>)],
+        now: Instant,
+    ) -> Result<bool, &'static str> {
+        for (idx, &(key, value)) in updates.iter().enumerate() {
+            validate_key(key)?;
+            if is_reserved_badge_key(key) {
+                return Err("badge.active is reserved; use the badge command");
+            }
+            if let Some(v) = value {
+                normalized_value(key, v)?;
+            }
+            if updates[..idx].iter().any(|(other, _)| *other == key) {
+                return Err("duplicate key");
+            }
         }
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let removed = guard.entries.remove(key).is_some();
-        if removed {
-            let snap = guard.build_snapshot(now);
-            let _ = self.tx.send_replace(snap);
+        let mut size = guard.entries.len()
+            + RESERVED_SLOTS
+                .iter()
+                .filter(|k| !guard.entries.contains_key(**k))
+                .count();
+        for &(key, value) in updates {
+            if RESERVED_SLOTS.contains(&key) {
+                continue;
+            }
+            match (guard.entries.contains_key(key), value) {
+                (true, None) => size -= 1,
+                (false, Some(_)) => size += 1,
+                _ => {}
+            }
         }
-        Ok(removed)
+        if size > MAX_KEYS {
+            return Err("board full");
+        }
+        let mut changed = false;
+        for &(key, value) in updates {
+            let Some(value) = value else {
+                changed |= guard.entries.remove(key).is_some();
+                continue;
+            };
+            let clean = sanitize_value(normalized_value(key, value)?);
+            let expires_at = ttl_for(&guard.ttl_rules, key).map(|ttl| now + ttl);
+            match guard.entries.get_mut(key) {
+                Some(entry) => {
+                    changed |=
+                        entry.value != clean || entry.expires_at.is_some_and(|exp| exp <= now);
+                    entry.value = clean;
+                    entry.expires_at = expires_at;
+                }
+                None => {
+                    guard.entries.insert(
+                        key.to_owned(),
+                        Entry {
+                            value: clean,
+                            expires_at,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.tx.send_replace(guard.build_snapshot(now));
+        }
+        Ok(changed)
     }
 
     pub fn emit(&self, level: EventLevel, key: &str, text: &str) -> Result<u64, &'static str> {
@@ -520,35 +664,7 @@ impl SnapshotStore {
         }
         let clean = sanitize_value(text);
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let seq = guard.next_seq;
-        guard.next_seq += 1;
-
-        if guard.recent_events.len() >= MAX_EVENT_RING {
-            guard.recent_events.pop_front();
-        }
-        guard.recent_events.push_back(LogEntry {
-            seq,
-            level,
-            key: key.to_string(),
-            text: clean.clone(),
-            at_unix_ms,
-        });
-
-        let should_preempt = match &guard.overlay {
-            None => true,
-            Some(active) => active.expires_at <= now || level >= active.level,
-        };
-        if should_preempt {
-            guard.overlay = Some(OverlayEvent {
-                seq,
-                level,
-                key: key.to_string(),
-                text: clean,
-                at_unix_ms,
-                expires_at: now + guard.overlay_duration,
-            });
-        }
-
+        let seq = guard.push_event(level, key, clean, now, at_unix_ms);
         let snap = guard.build_snapshot(now);
         let _ = self.tx.send_replace(snap);
         Ok(seq)
@@ -585,15 +701,7 @@ impl SnapshotStore {
         {
             return Err("percentage must be 0..=100");
         }
-        let clean_label = {
-            let s = sanitize_value(label);
-            let t = s.trim();
-            if t.is_empty() {
-                id.to_string()
-            } else {
-                t.to_string()
-            }
-        };
+        let clean_label = activity_label(id, label);
 
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
         // Drop already-expired activities before checking capacity.
@@ -619,6 +727,98 @@ impl SnapshotStore {
         Ok(())
     }
 
+    /// A wrapper supplies its label on each heartbeat so daemon restarts
+    /// need no persistent queue. Never promote a renewal over another job.
+    pub fn report_run(
+        &self,
+        id: &str,
+        owner: &str,
+        action: &str,
+        text: &str,
+    ) -> Result<u64, &'static str> {
+        validate_key(id)?;
+        if id.starts_with('@')
+            || owner.is_empty()
+            || owner.len() > 64
+            || !owner.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            || text.len() > MAX_VALUE_BYTES
+        {
+            return Err("invalid run report");
+        }
+        // '/' cannot occur in an unscoped producer key.
+        let key = format!("{id}/{owner}");
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        let now = Instant::now();
+        guard.cleared_runs.retain(|_, until| *until > now);
+        if guard.cleared_runs.contains_key(&key) || guard.completed_runs.contains(&key) {
+            return Err("run cleared");
+        }
+        let ttl = guard.activity_ttl();
+        match action {
+            "running" => {
+                guard.activities.retain(|_, a| a.expires_at > now);
+                if let Some(existing) = guard.activities.get_mut(&key) {
+                    existing.expires_at = now + ttl;
+                } else {
+                    // Reserve space for a future explicit clear without ever
+                    // evicting another cancellation during its heartbeat window.
+                    if guard.activities.len() >= MAX_ACTIVITIES
+                        || guard.activities.len() + guard.cleared_runs.len() >= MAX_ACTIVITIES * 4
+                    {
+                        return Err("too many concurrent activities");
+                    }
+                    guard.activities.insert(
+                        key,
+                        Activity {
+                            id: id.into(),
+                            label: activity_label(id, text),
+                            pct: None,
+                            state: ActivityState::Running,
+                            updated_at: now,
+                            updated_unix_ms: unix_now_ms(),
+                            expires_at: now + ttl,
+                        },
+                    );
+                }
+            }
+            "clear" | "done" | "fail" => {
+                guard.activities.remove(&key);
+                guard.remember_completion(key);
+                if action != "clear" {
+                    let level = if action == "done" {
+                        EventLevel::Ok
+                    } else {
+                        EventLevel::Error
+                    };
+                    guard.push_event(level, id, sanitize_value(text), now, unix_now_ms());
+                }
+            }
+            _ => return Err("invalid run action"),
+        }
+        self.tx.send_replace(guard.build_snapshot(now));
+        Ok((ttl.as_millis() as u64 / 3).clamp(250, 10000))
+    }
+
+    /// Extend only the lifetime. A heartbeat is neither a state change nor
+    /// a reason to steal the display from a more recently updated activity.
+    pub fn renew_activity(&self, id: &str) -> Result<(), &'static str> {
+        self.renew_activity_at(id, Instant::now())
+    }
+
+    fn renew_activity_at(&self, id: &str, now: Instant) -> Result<(), &'static str> {
+        validate_key(id)?;
+        let mut guard = self.inner.lock().expect("snapshot lock poisoned");
+        let ttl = guard.activity_ttl();
+        let activity = guard
+            .activities
+            .get_mut(id)
+            .filter(|a| a.expires_at > now)
+            .ok_or("activity missing or expired")?;
+        activity.expires_at = now + ttl;
+        let _ = self.tx.send_replace(guard.build_snapshot(now));
+        Ok(())
+    }
+
     pub fn clear_activity(&self, id: &str) -> Result<bool, &'static str> {
         self.clear_activity_at(id, Instant::now())
     }
@@ -626,7 +826,7 @@ impl SnapshotStore {
     pub fn clear_activity_at(&self, id: &str, now: Instant) -> Result<bool, &'static str> {
         validate_key(id)?;
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let removed = guard.activities.remove(id).is_some();
+        let removed = guard.clear_id(id);
         if removed {
             let snap = guard.build_snapshot(now);
             let _ = self.tx.send_replace(snap);
@@ -658,36 +858,9 @@ impl SnapshotStore {
         }
         let clean = sanitize_value(text);
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        guard.activities.remove(id);
+        guard.clear_id(id);
 
-        let seq = guard.next_seq;
-        guard.next_seq += 1;
-        if guard.recent_events.len() >= MAX_EVENT_RING {
-            guard.recent_events.pop_front();
-        }
-        guard.recent_events.push_back(LogEntry {
-            seq,
-            level,
-            key: id.to_string(),
-            text: clean.clone(),
-            at_unix_ms,
-        });
-
-        let should_preempt = match &guard.overlay {
-            None => true,
-            Some(active) => active.expires_at <= now || level >= active.level,
-        };
-        if should_preempt {
-            guard.overlay = Some(OverlayEvent {
-                seq,
-                level,
-                key: id.to_string(),
-                text: clean,
-                at_unix_ms,
-                expires_at: now + guard.overlay_duration,
-            });
-        }
-
+        let seq = guard.push_event(level, id, clean, now, at_unix_ms);
         let snap = guard.build_snapshot(now);
         let _ = self.tx.send_replace(snap);
         Ok(seq)
@@ -801,6 +974,21 @@ impl SnapshotStore {
     }
 }
 
+pub fn ttl_for(rules: &BTreeMap<String, u64>, key: &str) -> Option<Duration> {
+    let (_, bare) = split_scope(key);
+    if bare == "host.name" || bare.starts_with("cfg.") {
+        return None;
+    }
+    let secs = rules
+        .iter()
+        .filter(|(p, _)| *p != "*" && bare.starts_with(p.as_str()))
+        .max_by_key(|(p, _)| p.len())
+        .map(|(_, s)| *s)
+        .or_else(|| rules.get("*").copied())
+        .unwrap_or(3600);
+    Some(Duration::from_secs(secs.clamp(1, 86_400)))
+}
+
 pub fn split_scope(key: &str) -> (Option<&str>, &str) {
     if let Some(rest) = key.strip_prefix('@')
         && let Some((scope, bare)) = rest.split_once('/')
@@ -817,7 +1005,7 @@ pub fn validate_key(key: &str) -> Result<(), &'static str> {
             || s.len() > 64
             || !s
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'))
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
     {
         return Err("invalid device scope");
     }
@@ -837,9 +1025,53 @@ pub fn validate_key(key: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+pub fn normalized_value<'a>(key: &str, value: &'a str) -> Result<&'a str, &'static str> {
+    if value.is_empty() || value.contains('\0') {
+        return Err("empty or NUL value; use del to remove a key");
+    }
+    if value.len() > MAX_VALUE_BYTES {
+        return Err("value too long");
+    }
+    match split_scope(key).1 {
+        "cfg.quiet" => match value {
+            "true" | "on" | "1" => Ok("1"),
+            "false" | "off" | "0" => Ok("0"),
+            _ => Err("invalid quiet setting"),
+        },
+        "cfg.rotation" if !matches!(value, "0" | "90" | "180" | "270") => Err("invalid rotation"),
+        "cfg.brightness"
+            if !value.bytes().all(|b| b.is_ascii_digit()) || value.parse::<u8>().is_err() =>
+        {
+            Err("invalid brightness")
+        }
+        "cfg.face"
+            if value.len() > 32
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) =>
+        {
+            Err("invalid face")
+        }
+        _ => Ok(value),
+    }
+}
+
+fn activity_label(id: &str, text: &str) -> String {
+    match sanitize_value(text).trim() {
+        "" => id.to_owned(),
+        label => label.to_owned(),
+    }
+}
+
 fn sanitize_value(s: &str) -> String {
     s.chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\0') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -868,6 +1100,88 @@ mod tests {
             Duration::from_secs(6),
             &BTreeMap::new(),
         )
+    }
+
+    #[test]
+    fn scope_quiet_and_empty_values_are_consistent() {
+        let store = test_store();
+        store.set("@Unit.1/cfg.quiet", "on").unwrap();
+        assert_eq!(
+            store.current().resolved_for_device("Unit.1")["cfg.quiet"],
+            "1"
+        );
+        assert!(
+            !store
+                .current()
+                .resolved_for_device("unit.1")
+                .contains_key("cfg.quiet")
+        );
+        for value in ["true", "on", "1"] {
+            store.set("cfg.quiet", value).unwrap();
+            assert!(store.current().view_at(Instant::now()).quiet);
+        }
+        for value in ["", "\0", "no\0way"] {
+            assert!(store.set("sys.cpu", value).is_err());
+        }
+        assert!(store.set("cfg.rotation", "45").is_err());
+        assert!(store.set("cfg.brightness", "256").is_err());
+    }
+
+    #[test]
+    fn run_labels_are_trimmed_and_fall_back_to_the_id() {
+        for (text, expected) in [
+            ("", "build"),
+            (" \t\n\r\0 ", "build"),
+            ("  step\none  ", "step one"),
+        ] {
+            let store = test_store();
+            store.report_run("build", "aa", "running", text).unwrap();
+            assert_eq!(store.current().activity.as_ref().unwrap().0.label, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_clear_survives_unrelated_completions() {
+        let store = test_store();
+        store.report_run("build", "aa", "running", "one").unwrap();
+        store.clear_activity("build").unwrap();
+        for i in 0..MAX_ACTIVITIES * 3 {
+            store
+                .report_run("other", &format!("{i:x}"), "done", "")
+                .unwrap();
+        }
+        assert_eq!(
+            store.report_run("build", "aa", "running", "one"),
+            Err("run cleared")
+        );
+        assert!(store.current().activity.is_none());
+    }
+
+    #[test]
+    fn wrapper_heartbeats_recover_and_never_finish_a_different_owner() {
+        let store = test_store();
+        let report = |owner, action, label| store.report_run("build", owner, action, label);
+        report("aa", "running", "one").unwrap();
+        report("bb", "running", "two").unwrap();
+        report("aa", "running", "one").unwrap();
+        assert_eq!(store.current().activity.as_ref().unwrap().0.label, "two");
+        report("aa", "done", "done").unwrap();
+        assert_eq!(store.current().activity.as_ref().unwrap().0.label, "two");
+        store.sweep_at(Instant::now() + Duration::from_secs(60));
+        assert!(store.current().activity.is_none());
+        report("bb", "running", "two").unwrap();
+        assert_eq!(store.current().activity.as_ref().unwrap().0.label, "two");
+        store.clear_activity("build").unwrap();
+        assert!(report("bb", "running", "two").is_err());
+        assert!(store.current().activity.is_none());
+        let restarted = test_store();
+        restarted
+            .report_run("build", "cc", "running", "job")
+            .unwrap();
+        assert_eq!(
+            restarted.current().activity.as_ref().unwrap().0.label,
+            "job"
+        );
     }
 
     #[test]
@@ -960,6 +1274,86 @@ mod tests {
         assert_eq!(snap.recent_events.len(), MAX_EVENT_RING);
         assert_eq!(snap.recent_events.front().unwrap().text, "15");
         assert_eq!(snap.recent_events.back().unwrap().text, "64");
+    }
+
+    #[test]
+    fn heartbeat_preserves_wait_priority_and_never_revives_stale_activities() {
+        let s = test_store();
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        s.set_activity_at("job", ActivityState::Waiting, "Approve?", None, start, 123)
+            .unwrap();
+        for tick in 1..=9 {
+            s.renew_activity_at("job", at(tick * 10)).unwrap();
+            let snap = s.current();
+            assert_eq!(snap.metrics["progress.state"], "waiting");
+            assert_eq!(snap.metrics["progress.label"], "Approve?");
+            assert_eq!(snap.activity.as_ref().unwrap().0.updated_unix_ms, 123);
+        }
+        s.set_activity_at(
+            "job",
+            ActivityState::Running,
+            "Resumed",
+            Some(73),
+            at(91),
+            456,
+        )
+        .unwrap();
+        s.set_activity_at("other", ActivityState::Running, "Newer", None, at(92), 457)
+            .unwrap();
+        s.renew_activity_at("job", at(100)).unwrap();
+        assert_eq!(s.current().metrics["progress.id"], "other");
+        s.clear_activity_at("other", at(101)).unwrap();
+        assert!(s.renew_activity_at("other", at(102)).is_err());
+        assert_eq!(s.current().metrics["progress.pct"], "73");
+        assert!(s.renew_activity_at("job", at(130)).is_err());
+        s.sweep_at(at(131));
+        assert!(s.current().activity.is_none());
+    }
+
+    #[test]
+    fn activity_temporarily_owns_all_standard_progress_fields() {
+        let store = test_store();
+        store.set("progress.label", "old").unwrap();
+        store.set("@test/progress.pct", "30").unwrap();
+        store.set("progress.count", "9").unwrap();
+        store
+            .set_activity("job", ActivityState::Running, "current", None)
+            .unwrap();
+        let view = store.current().resolved_for_device("test");
+        assert_eq!(view["progress.label"], "current");
+        assert!(!view.contains_key("progress.pct") && !view.contains_key("progress.count"));
+        store.clear_activity("job").unwrap();
+        assert_eq!(
+            store.current().resolved_for_device("test")["progress.pct"],
+            "30"
+        );
+        assert_eq!(store.current().metrics["progress.label"], "old");
+    }
+
+    #[test]
+    fn batch_is_atomic_even_at_capacity() {
+        let store = test_store();
+        for i in 0..MAX_KEYS - RESERVED_SLOTS.len() {
+            store.set(&format!("k{i}"), "v").unwrap();
+        }
+        let before = store.current();
+        let now = Instant::now();
+        assert_eq!(
+            store.apply_at(&[("k0", Some("changed")), ("new", Some("1"))], now),
+            Err("board full")
+        );
+        assert!(
+            store
+                .apply_at(&[("k0", None), ("k0", Some("v"))], now)
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&before, &store.current()));
+        store
+            .apply_at(&[("new", Some("1")), ("k1", None)], now)
+            .unwrap();
+        assert_eq!(store.current().metrics["k0"], "v");
+        assert_eq!(store.current().metrics["new"], "1");
     }
 
     #[test]
@@ -1117,12 +1511,8 @@ mod tests {
             ("@esp8266-1/badge.active".into(), "heart".into()),
             ("cfg.quiet".into(), "0".into()),
         ]);
-        let store = SnapshotStore::new(
-            "rack-01".into(),
-            BTreeMap::new(),
-            Duration::from_secs(6),
-            &initial,
-        );
+        assert!(validate_seeds(&initial).is_err());
+        let store = test_store();
         assert!(!store.current().metrics.contains_key("badge.active"));
         assert!(
             !store
@@ -1139,5 +1529,64 @@ mod tests {
         assert_eq!(store.set_badge("lock"), Ok("lock"));
         assert!(store.clear_badges() > 0);
         assert!(!store.current().metrics.contains_key("badge.active"));
+    }
+    #[test]
+    fn seeds_and_updates_preserve_headroom_and_identity() {
+        let mut seeds: BTreeMap<_, _> = (0..MAX_KEYS - RESERVED_SLOTS.len())
+            .map(|i| (format!("k{i}"), "1".to_owned()))
+            .collect();
+        seeds.insert("host.name".into(), "alias".into());
+        assert!(validate_seeds(&seeds).is_ok());
+        let store = SnapshotStore::new(
+            "base".into(),
+            BTreeMap::new(),
+            Duration::from_secs(5),
+            &seeds,
+        );
+        assert_eq!(store.current().host_name, "alias");
+        store.set("host.name", "updated").unwrap();
+        assert_eq!(store.current().host_name, "updated");
+        store.del("host.name").unwrap();
+        assert_eq!(store.current().host_name, "base");
+        assert_eq!(store.current().metrics["host.name"], "base");
+        store.set("k0", "2").unwrap();
+        for key in &RESERVED_SLOTS[1..] {
+            store.set(key, "1").unwrap();
+        }
+        store.del("sys.gpu").unwrap();
+        assert!(store.set("extra", "1").is_err());
+        store.set("sys.gpu", "2").unwrap();
+        assert_eq!(store.current().metrics.len(), MAX_KEYS);
+        seeds.insert("extra".into(), "1".into());
+        assert!(validate_seeds(&seeds).is_err());
+        for n in [511, 512, 513] {
+            let too_many = (0..n).map(|i| (format!("k{i}"), "1".to_owned())).collect();
+            assert!(validate_seeds(&too_many).is_err());
+        }
+        assert!(validate_seeds(&BTreeMap::from([("badge.active".into(), "lock".into())])).is_err());
+    }
+    #[test]
+    fn telemetry_heartbeat_survives_unchanged_samples() {
+        let store = test_store();
+        let now = Instant::now();
+        assert_eq!(store.sample_age(now), None);
+        store
+            .publish_sample_at(&[("sys.cpu", Some("10"))], now)
+            .unwrap();
+        let next = now + Duration::from_secs(3);
+        assert!(
+            !store
+                .publish_sample_at(&[("sys.cpu", Some("10"))], next)
+                .unwrap()
+        );
+        assert!(
+            store
+                .publish_sample_at(&[("sys.cpu", Some(""))], next + Duration::from_secs(1))
+                .is_err()
+        );
+        assert_eq!(
+            store.sample_age(next + Duration::from_secs(2)),
+            Some(Duration::from_secs(2))
+        );
     }
 }

@@ -1,5 +1,4 @@
-use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Command as ProcessCommand, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
@@ -20,7 +19,7 @@ use suzu::config::{Config, DEFAULT_LISTEN};
 use suzu::device::DeviceManager;
 use suzu::device::manifest::BoardManifest;
 use suzu::device::{pulse, serial, setup};
-use suzu::ingest::http_api::{self, ApiState};
+use suzu::ingest::http_api::{self, ApiState, SerialMode};
 use suzu::ingest::{http_app, mcp};
 use suzu::sensor;
 use suzu::snapshot::SnapshotStore;
@@ -46,6 +45,9 @@ enum Cmd {
         /// Disable the static web app at /app/* (API /api/v1/* stays enabled)
         #[arg(long)]
         no_ui: bool,
+        /// Skip serial discovery and refuse firmware writes in this service
+        #[arg(long)]
+        no_serial: bool,
         /// Disable automatic firmware updates for confirmed serial devices
         #[arg(long)]
         no_auto_update: bool,
@@ -59,10 +61,14 @@ enum Cmd {
         #[arg(long)]
         service: bool,
     },
-    /// Open the full-screen responsive console display (`suzu pulse`, `suzu pulse this`, or `suzu pulse <ssh-host>`)
+    /// Open the full-screen responsive console display (`suzu pulse`, `suzu pulse --demo`, or `suzu pulse <ssh-host>`)
     Pulse {
         /// Optional target: `this` (local machine), loopback `host:port`, or an SSH host (e.g. `stone-a`)
+        #[arg(conflicts_with = "demo")]
         target: Option<String>,
+        /// Run an offline walkthrough without a service, settings or USB access
+        #[arg(long)]
+        demo: bool,
     },
     /// Open the Suzu web UI (/app/) in the default browser when available
     Launch,
@@ -71,6 +77,18 @@ enum Cmd {
         /// Extra directory of drop-in device folders to inspect
         #[arg(long)]
         devices_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Require a reachable service as well as zero failed checks
+        #[arg(long)]
+        check: bool,
+    },
+    /// Check whether the local Suzu service is reachable and healthy
+    Health {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Set up Suzu on this machine (OS permissions, PATH, and background service)
     Install {
@@ -86,6 +104,12 @@ enum Cmd {
         /// Target user account for the Linux background service (defaults to SUDO_USER / current user)
         #[arg(long)]
         user: Option<String>,
+        /// Linux only. Initialize a missing service config from this TOML file.
+        #[arg(long,conflicts_with_all=["no_service","uninstall"])]
+        import_config: Option<PathBuf>,
+        /// Linux only. Confirm a first service start with defaults when the invoking user's XDG path is unavailable.
+        #[arg(long, conflicts_with_all=["import_config","no_service","uninstall"])]
+        use_default_config: bool,
         /// Skip installing or enabling the background service
         #[arg(long)]
         no_service: bool,
@@ -124,6 +148,9 @@ enum Cmd {
         /// Extra directory of drop-in device folders to include
         #[arg(long)]
         devices_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Validate a board pack folder (or devices/ root) offline without hardware
     Validate {
@@ -133,9 +160,16 @@ enum Cmd {
         /// Optional `firmware/` source root to check `hi` beacon version agreement
         #[arg(long)]
         firmware_src: Option<PathBuf>,
+        /// Print an offline wire transcript using each board's capabilities
+        #[arg(long)]
+        simulate: bool,
     },
     /// List live Suzu devices and detected candidate/busy ports
-    List,
+    List {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Emit an info overlay event
     Info {
         key: String,
@@ -174,6 +208,8 @@ enum Cmd {
         #[arg(trailing_var_arg = true)]
         args: Vec<String>,
     },
+    /// Extend the lifetime of a live activity without changing its state
+    Renew { id: String },
     /// Show, refresh, list, or clear curated status badges (`lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`)
     Badge {
         /// Badge name (or `clear` to remove all; omit to list active badges)
@@ -184,16 +220,24 @@ enum Cmd {
     /// Toggle night/quiet mode (on|off)
     Quiet { mode: String },
     /// Show current snapshot state
-    State,
+    State {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the recent 50-event ring buffer
-    Log,
+    Log {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Wrap a command: emit start + ok/error overlay automatically
     Run {
         key: String,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
-    /// Run stdio MCP server exposing `suzu_cmd`
+    /// Run stdio MCP server exposing `suzu_cmd` and `suzu_state`
     Mcp,
     /// Read newline-delimited commands from stdin
     #[command(name = "-")]
@@ -222,11 +266,19 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
         Cmd::Serve {
             config,
             no_ui,
+            no_serial,
             no_auto_update,
             firmware_dir,
             devices_dir,
             service,
         } => {
+            let serial_mode = if no_serial {
+                SerialMode::Disabled
+            } else if no_auto_update {
+                SerialMode::Manual
+            } else {
+                SerialMode::Automatic
+            };
             if service {
                 #[cfg(windows)]
                 {
@@ -237,7 +289,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                         rt.block_on(run_serve(
                             config,
                             no_ui,
-                            no_auto_update,
+                            serial_mode,
                             firmware_dir,
                             devices_dir,
                             Some(shutdown_rx),
@@ -260,7 +312,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             rt.block_on(run_serve(
                 config,
                 no_ui,
-                no_auto_update,
+                serial_mode,
                 firmware_dir,
                 devices_dir,
                 None,
@@ -268,7 +320,14 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             ))?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Pulse { target } => {
+        Cmd::Pulse { demo: true, .. } => {
+            pulse::run_demo()?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Pulse {
+            target,
+            demo: false,
+        } => {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
@@ -276,14 +335,27 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Launch => run_launch(&cli.host),
-        Cmd::Doctor { devices_dir } => Ok(doctor::run(&cli.host, devices_dir, |h, path| {
-            http_request(h, "GET", path, None)
-        })),
+        Cmd::Doctor {
+            devices_dir,
+            json,
+            check,
+        } => doctor::run(
+            &cli.host,
+            doctor::DoctorOptions {
+                devices_dir,
+                json,
+                check,
+            },
+            |h, path| http_request(h, "GET", path, None),
+        ),
+        Cmd::Health { json } => Ok(run_health(&cli.host, json)),
         Cmd::Install {
             yes,
             dry_run,
             uninstall,
             user,
+            import_config,
+            use_default_config,
             no_service,
             service,
             auto_start,
@@ -292,6 +364,8 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             dry_run,
             uninstall,
             user,
+            import_config,
+            use_default_config,
             no_service,
             service,
             auto_start,
@@ -317,14 +391,42 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             })?;
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Boards { devices_dir } => {
+        Cmd::Boards { devices_dir, json } => {
             let extra: Vec<PathBuf> = devices_dir.into_iter().collect();
             let manifest = BoardManifest::load_with_overlays(&extra);
+            let source = |b: &suzu::device::manifest::BoardSpec| match b.source_dir.as_deref() {
+                Some(dir) => format!("overlay ({})", dir.display()),
+                None => "embedded".into(),
+            };
+            if json {
+                let boards: Vec<_> = manifest
+                    .boards()
+                    .iter()
+                    .map(|b| {
+                        serde_json::json!({
+                            "id":b.id,"name":b.name,"firmware_version":b.firmware_version,
+                            "flash_method":b.flash_method,"vid_pid":b.vid_pid,"faces":b.faces,
+                            "source":source(b)
+                        })
+                    })
+                    .collect();
+                let overlay_dirs: Vec<_> = BoardManifest::default_overlay_dirs()
+                    .into_iter()
+                    .chain(extra)
+                    .map(
+                        |p| serde_json::json!({"path":p.display().to_string(),"exists":p.is_dir()}),
+                    )
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &serde_json::json!({"boards":boards,"overlay_dirs":overlay_dirs})
+                    )?
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             for b in manifest.boards() {
-                let source = match b.source_dir.as_deref() {
-                    Some(dir) => format!("overlay ({})", dir.display()),
-                    None => "embedded".into(),
-                };
+                let source = source(b);
                 println!(
                     "{:<18} {:<8} {:<12} {:<20} {}",
                     b.id,
@@ -346,7 +448,11 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Validate { path, firmware_src } => {
+        Cmd::Validate {
+            path,
+            firmware_src,
+            simulate,
+        } => {
             let reports = suzu::device::validate::validate_path(&path, firmware_src.as_deref());
             let mut failed = 0usize;
             for r in &reports {
@@ -354,13 +460,45 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                     .board_id
                     .as_deref()
                     .unwrap_or_else(|| r.board_dir.to_str().unwrap_or("unknown"));
-                if r.is_ok() {
+                let simulations = if simulate && r.is_ok() {
+                    r.spec
+                        .iter()
+                        .flat_map(|spec| {
+                            [false, true]
+                                .map(|modern| composer::simulate::simulate_profile(spec, modern))
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![]
+                };
+                if r.is_ok() && simulations.iter().all(|s| s.is_ok()) {
                     println!("[OK  ] {:<18} {}", id, r.checks.join(" · "));
                 } else {
                     failed += 1;
                     println!("[FAIL] {:<18} ({})", id, r.board_dir.display());
-                    for err in &r.errors {
+                    for err in r
+                        .errors
+                        .iter()
+                        .chain(simulations.iter().flat_map(|sim| &sim.errors))
+                    {
                         println!("       - {err}");
+                    }
+                }
+                for sim in simulations {
+                    println!(
+                        "--- simulated wire transcript for {id} (offline; does not verify physical wiring) ---"
+                    );
+                    println!(
+                        "entries={}/{} updated_entries={} max_line={} longest_line_bytes={} dropped_oversubscribed_keys={}",
+                        sim.entry_count,
+                        sim.max_entries,
+                        sim.updated_entry_count,
+                        sim.max_line,
+                        sim.longest_line_bytes,
+                        sim.dropped_keys_count
+                    );
+                    for line in sim.lines {
+                        print!("{line}");
                     }
                 }
             }
@@ -376,10 +514,17 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                 ExitCode::FAILURE
             })
         }
-        Cmd::List => {
+        Cmd::List { json } => {
             let body = http_request(&cli.host, "GET", "/api/v1/devices", None)?;
             let inv: suzu::device::DeviceInventory = serde_json::from_str(&body)?;
-            if inv.devices.is_empty() && inv.ports.is_empty() {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&inv)?);
+                return Ok(ExitCode::SUCCESS);
+            }
+            for update in &inv.updates {
+                println!("{}: {} {}", update.port, update.state, update.message);
+            }
+            if inv.devices.is_empty() && inv.ports.is_empty() && inv.updates.is_empty() {
                 println!("No Suzu devices or candidate ports detected.");
                 return Ok(ExitCode::SUCCESS);
             }
@@ -417,6 +562,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             send_cmd_line(&cli.host, &format!("set {key} {}", value.join(" ")))
         }
         Cmd::Del { key } => send_cmd_line(&cli.host, &format!("del {key}")),
+        Cmd::Renew { id } => send_cmd_line(&cli.host, &format!("renew {id}")),
         Cmd::Progress { id, args } => send_cmd_line(&cli.host, &join_evt("progress", &id, &args)),
         Cmd::Badge { name, action } => match name {
             None => {
@@ -455,9 +601,13 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             },
         },
         Cmd::Quiet { mode } => send_cmd_line(&cli.host, &format!("quiet {mode}")),
-        Cmd::State => {
+        Cmd::State { json } => {
             let body = http_request(&cli.host, "GET", "/api/v1/state", None)?;
             let view: suzu::snapshot::SnapshotView = serde_json::from_str(&body)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             println!("host: {}", view.host_name);
             println!("quiet: {}", view.quiet);
             if let Some(ov) = view.overlay {
@@ -492,9 +642,13 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Log => {
+        Cmd::Log { json } => {
             let body = http_request(&cli.host, "GET", "/api/v1/log", None)?;
             let entries: Vec<suzu::snapshot::LogEntry> = serde_json::from_str(&body)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(ExitCode::SUCCESS);
+            }
             if entries.is_empty() {
                 println!("No recent events.");
             } else {
@@ -513,14 +667,23 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
         Cmd::Run { key, cmd } => run_wrapped(&cli.host, &key, &cmd),
         Cmd::Mcp => {
             let host = cli.host.clone();
-            mcp::run_stdio(move |lines| {
-                http_request(&host, "POST", "/api/v1/cmd", Some(lines)).map_err(|e| e.to_string())
+            mcp::run_stdio(move |call| {
+                match call {
+                    mcp::ToolCall::Command(lines) => {
+                        http_request(&host, "POST", "/api/v1/cmd", Some(lines))
+                    }
+                    mcp::ToolCall::State => http_request(&host, "GET", "/api/v1/state", None),
+                }
+                .map_err(|e| e.to_string())
             })?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Stdin => {
             let mut buf = String::new();
-            io::stdin().read_to_string(&mut buf)?;
+            io::stdin()
+                .take(2 * 1024 * 1024 + 1)
+                .read_to_string(&mut buf)?;
+            anyhow::ensure!(buf.len() <= 2 * 1024 * 1024, "command batch too large");
             let reply = http_request(&cli.host, "POST", "/api/v1/cmd", Some(&buf))?;
             print!("{reply}");
             Ok(ExitCode::SUCCESS)
@@ -531,7 +694,7 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
 async fn run_serve(
     config_path: Option<PathBuf>,
     no_ui: bool,
-    no_auto_update: bool,
+    serial_mode: SerialMode,
     firmware_dir: Option<PathBuf>,
     devices_dir: Option<PathBuf>,
     external_shutdown: Option<watch::Receiver<bool>>,
@@ -540,23 +703,26 @@ async fn run_serve(
     let (cfg, resolved_path) = Config::load(config_path.as_deref())?;
     let addr = cfg.listen_addr()?;
 
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
     // Single-instance guard: bind loopback HTTP before touching any serial port.
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {addr} (is another suzu serve running?)"))?;
-    if let Some(notify_ready) = on_ready {
-        notify_ready();
-    }
-
     let host_name = cfg.resolved_host_name();
     let ignored_ports = cfg.ignored_ports.clone();
-    let auto_update = cfg.auto_update && !no_auto_update;
-    let store = SnapshotStore::new(
+    let serial_mode = match serial_mode {
+        SerialMode::Automatic if !cfg.auto_update => SerialMode::Manual,
+        mode => mode,
+    };
+    let store = SnapshotStore::try_new(
         host_name.clone(),
         cfg.ttl_secs.clone(),
         cfg.overlay_duration(),
         &cfg.keys,
-    );
+    )
+    .map_err(anyhow::Error::msg)?;
     let mut overlay_dirs = Vec::new();
     if let Some(dir) = cfg.devices_dir.clone() {
         overlay_dirs.push(dir);
@@ -567,14 +733,16 @@ async fn run_serve(
     let devices = DeviceManager::new(BoardManifest::load_with_overlays(&overlay_dirs));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let mut workers = tokio::task::JoinSet::new();
     // 1. Snapshot TTL & overlay sweeper (1 s)
     let sweep_store = store.clone();
     let mut sweep_shut = shutdown_rx.clone();
-    let sweep_task = tokio::spawn(async move {
+    let sweep_devices = devices.clone();
+    workers.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
-                _ = interval.tick() => { sweep_store.sweep(); }
+                _ = interval.tick() => { sweep_store.sweep(); sweep_devices.expire_confirmations(Instant::now()); }
                 changed = sweep_shut.changed() => {
                     if changed.is_err() || *sweep_shut.borrow() { break; }
                 }
@@ -583,79 +751,84 @@ async fn run_serve(
     });
 
     // 2. Built-in OS telemetry sensor + zero-config threshold nudges
-    let sensor_task = tokio::spawn(sensor::system::run(
+    workers.spawn(sensor::system::run(
         store.clone(),
         cfg.sample_interval(),
-        cfg.resolved_disk_mount(),
+        cfg.disk_target(),
         cfg.alerts.clone(),
         shutdown_rx.clone(),
     ));
 
     // 3. Composer dispatching snapshots to active devices
-    let composer_task = tokio::spawn(composer::run(
+    workers.spawn(composer::run(
         store.clone(),
         devices.clone(),
         shutdown_rx.clone(),
     ));
 
     // 4. USB serial discovery & session workers (strictly after TcpListener::bind)
-    let discovery_task = tokio::spawn(serial::run_discovery(
-        devices.clone(),
-        ignored_ports,
-        auto_update,
-        firmware_dir.clone(),
-        shutdown_rx.clone(),
-    ));
+    if serial_mode != SerialMode::Disabled {
+        workers.spawn(serial::run_discovery(
+            devices.clone(),
+            ignored_ports,
+            serial_mode == SerialMode::Automatic,
+            firmware_dir.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
 
     let shared_config = Arc::new(Mutex::new((cfg, resolved_path)));
 
     // 4b. Persist device-initiated button choices (rotation/face) into snapshot & suzu.toml
-    let dev_cfg_task = {
+    {
         let store = store.clone();
         let config = shared_config.clone();
-        let mut cfg_rx = devices.subscribe_device_config();
+        let devices = devices.clone();
         let mut cfg_shut = shutdown_rx.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
-                tokio::select! {
+                let ev = tokio::select! {
                     biased;
-                    changed = cfg_shut.changed() => {
-                        if changed.is_err() || *cfg_shut.borrow() {
-                            break;
-                        }
+                    _ = cfg_shut.changed() => break,
+                    ev = devices.next_device_config() => ev,
+                };
+                let config = config.clone();
+                let store = store.clone();
+                let devices = devices.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let scoped_key = format!("@{}/{}", ev.chip_id, ev.key);
+                    let mut guard = config.lock().expect("config writer");
+                    if !devices.is_current(&ev.chip_id, ev.generation) {
+                        eprintln!("suzu: discarded stale button setting {scoped_key}");
+                        return;
                     }
-                    evt = cfg_rx.recv() => {
-                        match evt {
-                            Ok(ev) => {
-                                let scoped_key = format!("@{}/{}", ev.chip_id, ev.key);
-                                if store.set(&scoped_key, &ev.value).is_ok()
-                                    && let Ok(mut guard) = config.lock()
-                                {
-                                    guard.0.keys.insert(scoped_key, ev.value);
-                                    if let Some(path) = guard.1.clone()
-                                        && let Err(err) = guard.0.save_atomic(&path)
-                                    {
-                                        eprintln!(
-                                            "suzu: failed to save {}: {err:#}",
-                                            path.display()
-                                        );
-                                    }
-                                }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    let (cfg, path) = &mut *guard;
+                    match cfg.commit(&store, path.as_deref(), &[(&scoped_key, Some(&ev.value))]) {
+                        Ok(suzu::config::SaveOutcome::Saved) => {}
+                        Ok(suzu::config::SaveOutcome::MemoryOnly) => {
+                            eprintln!("suzu: {scoped_key} in RAM only, no config path")
                         }
+                        Ok(suzu::config::SaveOutcome::Failed(e)) => {
+                            eprintln!("suzu: {scoped_key} applied in RAM only: {e:#}")
+                        }
+                        Err(e) => eprintln!("suzu: invalid button setting {scoped_key}: {e}"),
                     }
+                })
+                .await;
+                if let Err(error) = result {
+                    eprintln!("suzu: config writer failed: {error}");
+                    break;
                 }
             }
-        })
-    };
+        });
+    }
 
     // 5. Ingest HTTP router: /api/v1/* + optional static /app/*
     let api_router = http_api::router(ApiState {
         store: store.clone(),
         devices: devices.clone(),
         config: shared_config,
+        serial_mode,
         firmware_dir,
         shutdown: shutdown_rx.clone(),
         started_at_unix_ms: http_api::unix_now_ms(),
@@ -674,38 +847,55 @@ async fn run_serve(
     );
 
     let mut http_shut = shutdown_rx.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            match external_shutdown {
-                Some(mut ext) => {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = async {
-                            while !*ext.borrow() {
-                                if ext.changed().await.is_err() {
-                                    break;
-                                }
-                            }
-                        } => {}
-                    }
-                }
-                None => {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
-            }
-            let _ = shutdown_tx.send(true);
-            let _ = http_shut.changed().await;
-        })
-        .await?;
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = http_shut.wait_for(|v| *v).await;
+    });
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    if let Some(notify_ready) = on_ready {
+        notify_ready();
+    }
 
-    let _ = tokio::join!(
-        sweep_task,
-        sensor_task,
-        composer_task,
-        discovery_task,
-        dev_cfg_task
-    );
-    Ok(())
+    let mut result = Ok(());
+    let mut server_done = false;
+    tokio::select! {
+        done=&mut server=>{server_done=true;result=done.map_err(anyhow::Error::from);}
+        worker=workers.join_next()=>{result=Err(anyhow::anyhow!("background worker exited unexpectedly: {worker:?}"));}
+        _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                #[cfg(unix)]
+                terminate.recv().await;
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            } => {}
+            _ = async {
+                if let Some(mut ext) = external_shutdown {
+                    let _ = ext.wait_for(|stop| *stop).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+    }
+    devices.stop_admitting_updates();
+    let _ = shutdown_tx.send(true);
+    if !server_done && let Ok(Err(err)) = tokio::time::timeout(Duration::from_secs(2), server).await
+    {
+        result = Err(err.into());
+    }
+    devices.drain_updates().await;
+    while let Some(joined) = workers.join_next().await {
+        if let Err(err) = joined {
+            eprintln!("suzu: worker failure during shutdown: {err}");
+            result = Err(err.into());
+        }
+    }
+    while let Some(lost) = devices.pop_device_config() {
+        eprintln!(
+            "suzu: shutdown before saving {} for {}",
+            lost.key, lost.chip_id
+        );
+    }
+    result
 }
 
 fn app_url_for_host(host: &str) -> Result<String> {
@@ -798,7 +988,7 @@ fn open_in_browser(url: &str) -> Result<bool> {
 }
 
 fn format_run_label(cmd: &[String]) -> String {
-    let joined = cmd.join(" ");
+    let joined = cmd.join(" ").replace(['\r', '\n'], " ");
     let trimmed = joined.trim();
     if trimmed.len() <= 48 {
         return trimmed.to_string();
@@ -812,73 +1002,89 @@ fn format_run_label(cmd: &[String]) -> String {
 
 fn run_wrapped(host: &str, key: &str, cmd: &[String]) -> Result<ExitCode> {
     let label = format_run_label(cmd);
-    let progress_line = format!("progress {key} {label}\n");
-    let daemon_reachable = http_request_with_timeout(
-        host,
-        "POST",
-        "/api/v1/cmd",
-        Some(&progress_line),
-        Duration::from_millis(300),
-    )
-    .is_ok();
-
-    let (stop_tx, heartbeat) = if daemon_reachable {
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let hb_host = host.to_string();
-        let hb_line = progress_line.clone();
-        let handle = std::thread::spawn(move || {
-            while matches!(
-                rx.recv_timeout(Duration::from_secs(10)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) {
-                let _ = http_request_with_timeout(
-                    &hb_host,
-                    "POST",
-                    "/api/v1/cmd",
-                    Some(&hb_line),
-                    Duration::from_millis(500),
-                );
+    let owner = format!(
+        "{:x}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let valid = suzu::snapshot::validate_key(key).is_ok() && !key.starts_with('@');
+    let report = {
+        let host = host.to_string();
+        let id = key.to_string();
+        move |action: &str, text: &str| -> Option<Duration> {
+            if !valid {
+                return None;
             }
-        });
-        (Some(tx), Some(handle))
-    } else {
-        (None, None)
+            let body =
+                serde_json::json!({"id":id,"owner":owner,"action":action,"text":text}).to_string();
+            let timeout = Duration::from_millis(300);
+            match suzu::http_client::request(
+                &host,
+                "POST",
+                "/api/v1/run",
+                &body,
+                "application/json",
+                timeout,
+                timeout,
+            ) {
+                Ok((409, _)) => None,
+                Ok((200, body)) => Some(Duration::from_millis(
+                    body.trim()
+                        .parse::<u64>()
+                        .unwrap_or(10000)
+                        .clamp(250, 10000),
+                )),
+                _ => Some(Duration::from_secs(2)),
+            }
+        }
     };
+    let (stop_tx, rx) = std::sync::mpsc::channel::<()>();
+    let initial = report("running", &label);
+    let heartbeat = initial.and_then(|mut interval| {
+        let beat = report.clone();
+        std::thread::Builder::new()
+            .name("suzu-run".into())
+            .spawn(move || {
+                while matches!(
+                    rx.recv_timeout(interval),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let Some(next) = beat("running", &label) else {
+                        return false;
+                    };
+                    interval = next;
+                }
+                true
+            })
+            .ok()
+    });
 
     let start = Instant::now();
     let status_res = ProcessCommand::new(&cmd[0]).args(&cmd[1..]).status();
     drop(stop_tx);
-    if let Some(handle) = heartbeat {
-        let _ = handle.join();
-    }
+    // Once the daemon acknowledges a cancellation, keep it local even if
+    // the child outlives the daemon's bounded cancellation history.
+    let report_exit = heartbeat.map_or(initial.is_some(), |handle| handle.join().unwrap_or(true));
+    let finish = |action: &str, text: &str| {
+        if report_exit {
+            let _ = report(action, text);
+        }
+    };
 
     let status = match status_res {
         Ok(s) => s,
         Err(err) => {
-            if daemon_reachable {
-                let _ = http_request_with_timeout(
-                    host,
-                    "POST",
-                    "/api/v1/cmd",
-                    Some(&format!("progress {key} clear\n")),
-                    Duration::from_millis(300),
-                );
-            }
+            finish("clear", "");
             return Err(err).with_context(|| format!("failed to launch '{}'", cmd[0]));
         }
     };
 
     let secs = start.elapsed().as_secs();
     if status.success() {
-        if daemon_reachable {
-            let _ = http_request_with_timeout(
-                host,
-                "POST",
-                "/api/v1/cmd",
-                Some(&format!("progress {key} done ({secs}s)\n")),
-                Duration::from_millis(300),
-            );
-        }
+        finish("done", &format!("({secs}s)"));
         Ok(ExitCode::SUCCESS)
     } else {
         #[cfg(unix)]
@@ -891,15 +1097,7 @@ fn run_wrapped(host: &str, key: &str, cmd: &[String]) -> Result<ExitCode> {
         };
         #[cfg(not(unix))]
         let code = status.code().unwrap_or(1);
-        if daemon_reachable {
-            let _ = http_request_with_timeout(
-                host,
-                "POST",
-                "/api/v1/cmd",
-                Some(&format!("progress {key} fail exit {code} ({secs}s)\n")),
-                Duration::from_millis(300),
-            );
-        }
+        finish("fail", &format!("exit {code} ({secs}s)"));
         Ok(ExitCode::from(code.clamp(1, 255) as u8))
     }
 }
@@ -912,10 +1110,100 @@ fn join_evt(level: &str, key: &str, text: &[String]) -> String {
     }
 }
 
+struct SingleLine<'a>(&'a str);
+impl<'a> SingleLine<'a> {
+    fn checked(line: &'a str) -> Result<Self> {
+        anyhow::ensure!(
+            !line.contains(['\r', '\n']),
+            "single command contains a line break"
+        );
+        Ok(Self(line))
+    }
+}
 fn send_cmd_line(host: &str, line: &str) -> Result<ExitCode> {
+    let SingleLine(line) = SingleLine::checked(line)?;
     let reply = http_request(host, "POST", "/api/v1/cmd", Some(&format!("{line}\n")))?;
     print!("{reply}");
     Ok(ExitCode::SUCCESS)
+}
+
+#[derive(serde::Deserialize)]
+struct HealthInfo {
+    version: String,
+    host_name: String,
+    // Older services did not expose both effective flags.
+    serial_enabled: Option<bool>,
+    auto_update: Option<bool>,
+}
+
+fn probe_health(host: &str) -> Result<HealthInfo> {
+    let body =
+        http_request_with_timeout(host, "GET", "/api/v1/info", None, Duration::from_secs(2))?;
+    serde_json::from_str(&body).context("invalid service info")
+}
+
+fn health_output(host: &str, json: bool, result: Result<HealthInfo>) -> (ExitCode, String) {
+    let client = env!("CARGO_PKG_VERSION");
+    match result {
+        Ok(info) => {
+            let matched = info.version == client;
+            let message = if json {
+                let payload = serde_json::json!({
+                    "healthy": true,
+                    "host": host,
+                    "service_version": info.version,
+                    "client_version": client,
+                    "version_match": matched,
+                    "host_name": info.host_name,
+                    "serial_enabled": info.serial_enabled,
+                    "auto_update": info.auto_update,
+                });
+                serde_json::to_string_pretty(&payload).expect("serialize health JSON")
+            } else {
+                let serial = match info.serial_enabled {
+                    Some(true) => "on",
+                    Some(false) => "off",
+                    None => "unknown",
+                };
+                let suffix = if matched {
+                    String::new()
+                } else {
+                    format!(" (cli={client})")
+                };
+                format!(
+                    "ok host={} version={} serial={serial}{suffix}",
+                    info.host_name, info.version
+                )
+                .replace(['\n', '\r'], " ")
+            };
+            (ExitCode::SUCCESS, message)
+        }
+        Err(error) => {
+            let reason = error.to_string().replace(['\r', '\n'], " ");
+            let message = if json {
+                let payload = serde_json::json!({
+                    "healthy": false,
+                    "host": host,
+                    "client_version": client,
+                    "error": reason,
+                });
+                serde_json::to_string_pretty(&payload).expect("serialize health JSON")
+            } else {
+                format!("unhealthy ({host}): {reason}")
+            };
+            (ExitCode::FAILURE, message)
+        }
+    }
+}
+
+fn run_health(host: &str, json: bool) -> ExitCode {
+    let (code, message) = health_output(host, json, probe_health(host));
+    if json || code == ExitCode::SUCCESS {
+        println!("{message}");
+    } else {
+        eprintln!("{message}");
+    }
+    code
 }
 
 /// Instant synchronous loopback HTTP/1.1 client — zero Tokio overhead for CLI verbs.
@@ -930,42 +1218,19 @@ fn http_request_with_timeout(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<String> {
-    use std::net::ToSocketAddrs;
-    let clean_host = host.trim_start_matches("http://").trim_end_matches('/');
-    let addr = clean_host
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut it| it.next())
-        .with_context(|| format!("invalid suzu address '{clean_host}'"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).with_context(|| {
-        format!("could not connect to suzu at {clean_host} — is `suzu serve` running?")
-    })?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-
-    let payload = body.unwrap_or("");
-    let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {clean_host}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
-    stream.write_all(req.as_bytes())?;
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    let text = String::from_utf8_lossy(&raw);
-    let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
-        bail!("malformed HTTP response from {clean_host}");
-    };
-    let status_code: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(500);
-    if status_code >= 400 {
+    let (status_code, resp_body) = suzu::http_client::request(
+        host,
+        method,
+        path,
+        body.unwrap_or(""),
+        "text/plain; charset=utf-8",
+        timeout,
+        timeout,
+    )?;
+    if !(200..300).contains(&status_code) {
         bail!("HTTP {status_code}: {}", resp_body.trim());
     }
-    Ok(resp_body.to_string())
+    Ok(resp_body)
 }
 
 #[cfg(test)]
@@ -992,6 +1257,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Cmd::Boards {
+                json: false,
                 devices_dir: Some(_),
             }
         ));
@@ -1035,6 +1301,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Cmd::Serve {
+                no_serial: false,
                 no_auto_update: false,
                 firmware_dir: None,
                 ..
@@ -1060,32 +1327,156 @@ mod tests {
     }
 
     #[test]
+    fn software_only_mode_can_also_disable_the_ui() {
+        let cli = Cli::try_parse_from(["suzu", "serve", "--no-serial", "--no-ui"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Serve {
+                no_serial: true,
+                no_ui: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn parses_pulse_target_variants() {
         let cli = Cli::try_parse_from(["suzu", "pulse"]).unwrap();
-        assert!(matches!(cli.command, Cmd::Pulse { target: None }));
+        assert!(matches!(
+            cli.command,
+            Cmd::Pulse {
+                target: None,
+                demo: false
+            }
+        ));
 
         let cli = Cli::try_parse_from(["suzu", "pulse", "this"]).unwrap();
         assert!(matches!(
             cli.command,
-            Cmd::Pulse { target: Some(ref t) } if t == "this"
+            Cmd::Pulse { target: Some(ref t),demo:false } if t == "this"
         ));
 
         let cli = Cli::try_parse_from(["suzu", "pulse", "stone-a"]).unwrap();
         assert!(matches!(
             cli.command,
-            Cmd::Pulse { target: Some(ref t) } if t == "stone-a"
+            Cmd::Pulse { target: Some(ref t),demo:false } if t == "stone-a"
         ));
+    }
+
+    #[test]
+    fn pulse_demo_is_offline_only() {
+        assert!(matches!(
+            Cli::try_parse_from(["suzu", "pulse", "--demo"])
+                .unwrap()
+                .command,
+            Cmd::Pulse {
+                target: None,
+                demo: true
+            }
+        ));
+        for args in [["--demo", "stone-a"], ["this", "--demo"]] {
+            assert!(Cli::try_parse_from(["suzu", "pulse", args[0], args[1]]).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_validate_simulation() {
+        let cli = Cli::try_parse_from(["suzu", "validate", "devices", "--simulate"]).unwrap();
+        assert!(
+            matches!(cli.command,Cmd::Validate{path,firmware_src:None,simulate:true} if path==std::path::Path::new("devices"))
+        );
+    }
+
+    #[test]
+    fn parses_inspection_options() {
+        let parse = |s: &str| Cli::try_parse_from(s.split_whitespace()).unwrap().command;
+        assert!(matches!(
+            parse("suzu state --json"),
+            Cmd::State { json: true }
+        ));
+        assert!(matches!(
+            parse("suzu list --json"),
+            Cmd::List { json: true }
+        ));
+        assert!(matches!(parse("suzu log --json"), Cmd::Log { json: true }));
+        assert!(matches!(
+            parse("suzu boards --json"),
+            Cmd::Boards { json: true, .. }
+        ));
+        assert!(matches!(
+            parse("suzu doctor --json --check"),
+            Cmd::Doctor {
+                json: true,
+                check: true,
+                ..
+            }
+        ));
+        assert!(matches!(parse("suzu health"), Cmd::Health { json: false }));
+        assert!(matches!(
+            parse("suzu health --json"),
+            Cmd::Health { json: true }
+        ));
+    }
+
+    #[tokio::test]
+    async fn health_uses_loopback_info_and_reports_a_closed_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (_stop, shutdown) = watch::channel(false);
+        let app = http_api::router(ApiState {
+            store: SnapshotStore::new(
+                "probe-test".into(),
+                Default::default(),
+                Duration::from_secs(5),
+                &Default::default(),
+            ),
+            devices: DeviceManager::new(BoardManifest::embedded()),
+            config: Arc::new(Mutex::new((Config::default(), None))),
+            serial_mode: SerialMode::Disabled,
+            firmware_dir: None,
+            shutdown,
+            started_at_unix_ms: 0,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let probe = || {
+            let addr = host.clone();
+            tokio::task::spawn_blocking(move || health_output(&addr, true, probe_health(&addr)))
+        };
+        let (code, line) = probe().await.unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let status: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(status["healthy"], true);
+        assert_eq!(status["host_name"], "probe-test");
+        assert_eq!(status["version_match"], true);
+        assert_eq!(status["serial_enabled"], false);
+        assert_eq!(status["auto_update"], false);
+        server.abort();
+        let _ = server.await;
+        let (code, line) = probe().await.unwrap();
+        assert_eq!(code, ExitCode::FAILURE);
+        let status: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(status["healthy"], false);
+        assert!(status["error"].is_string());
     }
 
     #[test]
     fn parses_doctor_cli_flags() {
         let cli = Cli::try_parse_from(["suzu", "doctor"]).unwrap();
-        assert!(matches!(cli.command, Cmd::Doctor { devices_dir: None }));
+        assert!(matches!(
+            cli.command,
+            Cmd::Doctor {
+                devices_dir: None,
+                json: false,
+                check: false
+            }
+        ));
 
         let cli = Cli::try_parse_from(["suzu", "doctor", "--devices-dir", "extra"]).unwrap();
         assert!(matches!(
             cli.command,
             Cmd::Doctor {
+                json: false,
+                check: false,
                 devices_dir: Some(_)
             }
         ));
@@ -1101,6 +1492,8 @@ mod tests {
                 dry_run: false,
                 uninstall: false,
                 user: None,
+                import_config: None,
+                use_default_config: false,
                 no_service: false,
                 service: false,
                 auto_start: false,
@@ -1126,6 +1519,8 @@ mod tests {
                 dry_run: true,
                 uninstall: false,
                 user: Some(ref u),
+                import_config:None,
+                use_default_config:false,
                 no_service: true,
                 service: true,
                 auto_start: true,
@@ -1153,6 +1548,33 @@ mod tests {
         assert!(Cli::try_parse_from(["suzu", "badge", "lock", "off"]).is_ok());
         assert!(Cli::try_parse_from(["suzu", "badge", "clear"]).is_ok());
         assert!(Cli::try_parse_from(["suzu", "badge", "lock", "--ttl", "60"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn cleared_wrapper_skips_exit_report_and_preserves_exit_code() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/api/v1/run",
+            axum::routing::post(move |body: String| async move {
+                tx.send(body).unwrap();
+                axum::http::StatusCode::CONFLICT
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        #[cfg(windows)]
+        let cmd = ["cmd.exe".into(), "/C".into(), "exit 7".into()];
+        #[cfg(not(windows))]
+        let cmd = ["sh".into(), "-c".into(), "exit 7".into()];
+        let code = tokio::task::spawn_blocking(move || run_wrapped(&host, "test", &cmd))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(code, ExitCode::from(7));
+        assert!(rx.try_recv().unwrap().contains("running"));
+        assert!(rx.try_recv().is_err());
+        server.abort();
     }
 
     #[test]
@@ -1208,5 +1630,41 @@ mod tests {
         assert!(app_url_for_host("").is_err());
         assert!(app_url_for_host("127.0.0.1:7899 /bad").is_err());
         assert!(app_url_for_host("file:///etc/passwd").is_err());
+    }
+    #[test]
+    fn single_verb_framing() {
+        for bad in ["set a one\nset b two", "info a\rb", "del key\r\nquiet on"] {
+            assert!(SingleLine::checked(bad).is_err());
+        }
+        assert!(SingleLine::checked("set key café").is_ok());
+    }
+
+    #[tokio::test]
+    async fn serial_disabled_service_drains_on_external_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.toml");
+        std::fs::write(&path, "listen = '127.0.0.1:0'\n").unwrap();
+        let (stop, signal) = watch::channel(false);
+        let (ready, notified) = tokio::sync::oneshot::channel();
+        let service = run_serve(
+            Some(path),
+            true,
+            SerialMode::Disabled,
+            None,
+            None,
+            Some(signal),
+            Some(Box::new(move || {
+                ready.send(()).unwrap();
+            })),
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (result, ()) = tokio::join!(service, async {
+                notified.await.unwrap();
+                stop.send(true).unwrap();
+            });
+            result.unwrap();
+        })
+        .await
+        .expect("server and workers should drain on shutdown");
     }
 }

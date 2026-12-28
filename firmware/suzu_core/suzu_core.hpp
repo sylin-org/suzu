@@ -20,6 +20,13 @@ namespace suzu {
 #define SUZU_MAX_VAL 64
 #endif
 
+// Advertise the exact table compiled into this board, including overrides.
+#define SUZU_STR_INNER(n) #n
+#define SUZU_STR(n) SUZU_STR_INNER(n)
+#define SUZU_WIRE_CAPS " counted=1 evtms=1 entries=" SUZU_STR(SUZU_MAX_ENTRIES) \
+    " key=" SUZU_STR(SUZU_MAX_KEY) " val=" SUZU_STR(SUZU_MAX_VAL) \
+    " max=" SUZU_STR(SUZU_MAX_LINE_BYTES)
+
 inline constexpr size_t MAX_LINE_BYTES = SUZU_MAX_LINE_BYTES;
 inline constexpr size_t MAX_ENTRIES = SUZU_MAX_ENTRIES;
 inline constexpr size_t MAX_KEY = SUZU_MAX_KEY;
@@ -151,6 +158,11 @@ private:
         size_t count;
     };
 
+    bool parse_line(const char* line, size_t len, uint32_t now_ms);
+    bool discard_rows_ = false;
+    bool counted_ = false;
+    uint32_t expected_ = 0;
+    uint32_t overlay_ms_ = OVERLAY_MS;
     bool process_line(const char* line, size_t len, uint32_t now_ms);
     void enter_monitor(uint32_t now_ms);
     void enter_idle(uint32_t now_ms);

@@ -7,7 +7,7 @@
 //! In a published crates.io `.crate` tarball, `tools/publish.py` stages it under
 //! `.crate-assets/devices/` inside this crate directory.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -22,30 +22,6 @@ fn copy_asset(src: &Path, dst: &Path) {
             dst.display()
         )
     });
-}
-
-fn parse_firmware_field(toml_text: &str, path: &Path) -> String {
-    for raw_line in toml_text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("firmware") {
-            let rest = rest.trim_start();
-            if let Some(val) = rest.strip_prefix('=') {
-                let val = val.trim();
-                if let Some(stripped) = val.strip_prefix('"').and_then(|s| s.split('"').next())
-                    && !stripped.is_empty()
-                {
-                    return stripped.to_string();
-                }
-            }
-        }
-    }
-    panic!(
-        "board manifest {} is missing a string `firmware = \"...\"` field",
-        path.display()
-    );
 }
 
 fn main() {
@@ -92,7 +68,7 @@ fn main() {
     fs::create_dir_all(&fw_out_dir).expect("create OUT_DIR/fw");
 
     let mut combined_manifest = String::from("# Auto-generated from devices/*/board.toml\n");
-    let mut embedded_firmwares: BTreeMap<String, String> = BTreeMap::new();
+    let mut embedded_firmwares = BTreeSet::new();
 
     for dir in &board_dirs {
         println!("cargo:rerun-if-changed={}", dir.display());
@@ -112,27 +88,47 @@ fn main() {
             combined_manifest.push('\n');
         }
 
-        let fw_name = parse_firmware_field(&raw, &toml_path);
-        let fw_src = dir.join(&fw_name);
-        if fw_src.is_file() {
-            copy_asset(&fw_src, &fw_out_dir.join(&fw_name));
-            embedded_firmwares.insert(fw_name.clone(), fw_name);
+        // Keep the directory in the key. TOML is interpreted once by the host.
+        let board = dir.file_name().unwrap().to_str().expect("UTF-8 board name");
+        let dest = fw_out_dir.join(board);
+        fs::create_dir_all(&dest).expect("embedded firmware folder");
+        let mut found = false;
+        for entry in fs::read_dir(dir).expect("read board folder") {
+            let entry = entry.expect("read board file");
+            let path = entry.path();
+            if !entry.file_type().unwrap().is_file()
+                || !matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("bin" | "uf2")
+                )
+            {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .expect("UTF-8 firmware name");
+            copy_asset(&path, &dest.join(name));
+            assert!(embedded_firmwares.insert((board.to_owned(), name.to_owned())));
+            found = true;
         }
+        assert!(found, "missing firmware in {}", dir.display());
     }
 
     fs::write(out_dir.join("embedded_boards.toml"), combined_manifest)
         .expect("write OUT_DIR/embedded_boards.toml");
 
     let mut code = String::from(
-        "/// Return compiled-in firmware bytes for embedded `devices/*/` artifacts.\n\
-         pub fn embedded_firmware_bytes(filename: &str) -> Option<&'static [u8]> {\n\
-         \x20   match filename {\n",
+        "pub(super) fn embedded_firmware_bytes(board:&str, filename:&str)->Option<&'static [u8]>{match (board,filename){\n",
     );
-    for fw_name in embedded_firmwares.keys() {
-        let _ = writeln!(
+    for (board, name) in embedded_firmwares {
+        let rel = format!("/fw/{board}/{name}");
+        writeln!(
             code,
-            "        {fw_name:?} => Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/fw/{fw_name}\"))),"
-        );
+            "({board:?},{name:?})=>Some(include_bytes!(concat!(env!(\"OUT_DIR\"),{rel:?}))),"
+        )
+        .unwrap();
     }
     code.push_str("        _ => None,\n    }\n}\n");
 

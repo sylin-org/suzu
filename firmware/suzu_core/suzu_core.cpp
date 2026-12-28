@@ -78,6 +78,7 @@ void Core::reset(uint32_t now_ms) {
     entries_ = Table{};
     staging_ = Table{};
     in_snap_ = false;
+    discard_rows_ = counted_ = false;
     snap_start_ms_ = 0;
 
     has_host_name_ = false;
@@ -105,6 +106,7 @@ bool Core::feed_byte(uint8_t b, uint32_t now_ms) {
     }
     if (b == '\n') {
         if (line_overflow_) {
+            if (in_snap_) discard_rows_ = true;
             line_overflow_ = false;
             line_len_ = 0;
             return false;
@@ -141,6 +143,7 @@ bool Core::feed_line(const char* line, uint32_t now_ms) {
             break;
         }
         if (len >= MAX_LINE_BYTES) {
+            if (in_snap_) discard_rows_ = true;
             return false;
         }
         buf[len++] = c;
@@ -150,6 +153,16 @@ bool Core::feed_line(const char* line, uint32_t now_ms) {
 }
 
 bool Core::process_line(const char* line, size_t len, uint32_t now_ms) {
+    if (in_snap_ && static_cast<uint32_t>(now_ms - snap_start_ms_) >= SNAP_TIMEOUT_MS) {
+        abandon_snap();
+        discard_rows_ = true;
+    }
+    const bool ok = parse_line(line, len, now_ms);
+    if (!ok && in_snap_) discard_rows_ = true;
+    return ok;
+}
+
+bool Core::parse_line(const char* line, size_t len, uint32_t now_ms) {
     if (len == 0) {
         return false;
     }
@@ -162,16 +175,27 @@ bool Core::process_line(const char* line, size_t len, uint32_t now_ms) {
         return false;
     }
 
-    // Parameterless verbs
-    if (verb_len == len) {
-        if (verb_eq(line, verb_len, "snap")) {
-            enter_monitor(now_ms);
-            staging_ = Table{};
-            in_snap_ = true;
-            snap_start_ms_ = now_ms;
-            return true;
+    if (verb_eq(line, verb_len, "snap")) {
+        const bool counted = verb_len != len;
+        uint32_t expected = 0;
+        if (counted && (!parse_uint(line + verb_len + 1, expected) || expected > MAX_ENTRIES)) {
+            return false;
         }
+        abandon_snap();
+        counted_ = counted;
+        expected_ = expected;
+        enter_monitor(now_ms);
+        in_snap_ = true;
+        snap_start_ms_ = now_ms;
+        return true;
+    }
+
+    if (verb_len == len) {
         if (verb_eq(line, verb_len, "end")) {
+            if (discard_rows_ || (in_snap_ && counted_ && staging_.count != expected_)) {
+                abandon_snap();
+                return false;
+            }
             const State prev_state = state_;
             enter_monitor(now_ms);
             if (in_snap_) {
@@ -214,9 +238,11 @@ bool Core::process_line(const char* line, size_t len, uint32_t now_ms) {
     }
 
     // Verbs with arguments (line[verb_len] == ' ')
-    const size_t arg_start = verb_len + 1;
-
-    if (verb_eq(line, verb_len, "put")) {
+    size_t arg_start = verb_len + 1;
+    const bool row = verb_eq(line, verb_len, "row");
+    if (row || verb_eq(line, verb_len, "put")) {
+        // Counted rows are never interpreted as deltas, even if snap was lost.
+        if (discard_rows_ || row != (in_snap_ && counted_)) return false;
         size_t key_end = arg_start;
         while (key_end < len && line[key_end] != ' ') {
             ++key_end;
@@ -235,8 +261,10 @@ bool Core::process_line(const char* line, size_t len, uint32_t now_ms) {
         enter_monitor(now_ms);
 
         if (in_snap_) {
+            const size_t before = staging_.count;
+            if (raw_val_len > MAX_VAL) return false;
             upsert(staging_, line + arg_start, key_len, line + val_start, val_len);
-            return true;
+            return staging_.count == before + 1; // reject overflow and duplicates
         }
 
         if (upsert(entries_, line + arg_start, key_len, line + val_start, val_len)) {
@@ -283,7 +311,19 @@ bool Core::process_line(const char* line, size_t len, uint32_t now_ms) {
         return true;
     }
 
-    if (verb_eq(line, verb_len, "evt")) {
+    uint32_t duration = OVERLAY_MS;
+    const bool timed = verb_eq(line, verb_len, "evtms");
+    if (timed) {
+        duration = 0;
+        while (arg_start < len && line[arg_start] != ' ') {
+            const char c = line[arg_start++];
+            if (c < '0' || c > '9') return false;
+            duration = duration * 10 + static_cast<uint32_t>(c - '0');
+            if (duration > 60000) return false;
+        }
+        if (duration == 0 || ++arg_start >= len) return false;
+    }
+    if (timed || verb_eq(line, verb_len, "evt")) {
         size_t lvl_end = arg_start;
         while (lvl_end < len && line[lvl_end] != ' ') {
             ++lvl_end;
@@ -320,7 +360,7 @@ bool Core::process_line(const char* line, size_t len, uint32_t now_ms) {
 
         const bool active_unexpired =
             overlay_.active &&
-            static_cast<uint32_t>(now_ms - overlay_.start_ms) < OVERLAY_MS;
+            static_cast<uint32_t>(now_ms - overlay_.start_ms) < overlay_ms_;
 
         if (!active_unexpired ||
             static_cast<uint8_t>(new_level) >= static_cast<uint8_t>(overlay_.level)) {
@@ -332,6 +372,7 @@ bool Core::process_line(const char* line, size_t len, uint32_t now_ms) {
                 std::memcpy(overlay_.text, text_ptr, text_len);
             }
             overlay_.text[text_len] = '\0';
+            overlay_ms_ = duration;
             overlay_.start_ms = now_ms;
             dirty_ = true;
         }
@@ -344,9 +385,10 @@ bool Core::process_line(const char* line, size_t len, uint32_t now_ms) {
 bool Core::tick(uint32_t now_ms) {
     if (in_snap_ && static_cast<uint32_t>(now_ms - snap_start_ms_) >= SNAP_TIMEOUT_MS) {
         abandon_snap();
+        discard_rows_ = true;
     }
 
-    if (overlay_.active && static_cast<uint32_t>(now_ms - overlay_.start_ms) >= OVERLAY_MS) {
+    if (overlay_.active && static_cast<uint32_t>(now_ms - overlay_.start_ms) >= overlay_ms_) {
         overlay_.active = false;
         dirty_ = true;
     }
@@ -387,7 +429,16 @@ void Core::enter_idle(uint32_t now_ms) {
     const bool had_visible = (state_ != target) || (entries_.count > 0) ||
                              overlay_.active || identifying_;
 
-    entries_ = Table{};
+    // Retain only user choices while powered. A complete snapshot replaces them.
+    size_t kept = 0;
+    for (size_t i = 0; i < entries_.count; ++i) {
+        const char* key = entries_.items[i].key;
+        if (std::strcmp(key, "cfg.brightness") == 0 || std::strcmp(key, "cfg.quiet") == 0 ||
+            std::strcmp(key, "cfg.rotation") == 0 || std::strcmp(key, "cfg.face") == 0) {
+            entries_.items[kept++] = entries_.items[i];
+        }
+    }
+    entries_.count = kept;
     overlay_ = Overlay{};
     identifying_ = false;
     state_ = target;
@@ -400,6 +451,7 @@ void Core::enter_idle(uint32_t now_ms) {
 }
 
 void Core::abandon_snap() {
+    discard_rows_ = counted_ = false;
     in_snap_ = false;
     staging_.count = 0;
 }

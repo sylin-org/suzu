@@ -27,15 +27,15 @@ $stages = @(
     @{ Pct = 90; Label = "Unit tests";   Action = { Start-Sleep -Milliseconds 300 } }
 )
 
-foreach ($stage in $stages) {
-    Send-Suzu "progress ci $($stage.Pct)% $($stage.Label)"
-    try {
+$finished = $false
+try {
+    foreach ($stage in $stages) {
+        Send-Suzu "progress ci $($stage.Pct)% $($stage.Label)"
         & $stage.Action
-    } catch {
-        Send-Suzu "progress ci fail $($stage.Label) failed"
-        throw
     }
+    Send-Suzu "progress ci done All checks passed"
+    $finished = $true
+    Write-Output "Sample build & test pipeline passed."
+} finally {
+    if (-not $finished) { Send-Suzu "progress ci fail Checks interrupted" }
 }
-
-Send-Suzu "progress ci done All checks passed"
-Write-Output "Sample build & test pipeline passed."

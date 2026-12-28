@@ -47,6 +47,8 @@ run_stage() {
 }
 
 if [ "${1:-}" = "--sample" ] || [ "$#" -eq 0 ]; then
+    trap 'suzu_send "progress ci clear"; exit 130' INT
+    trap 'suzu_send "progress ci clear"; exit 143' TERM
     run_stage 20 "Format check" sh -c 'sleep 0.3 2>/dev/null || sleep 1'
     run_stage 55 "Lint"         sh -c 'sleep 0.3 2>/dev/null || sleep 1'
     run_stage 90 "Unit tests"   sh -c 'sleep 0.3 2>/dev/null || sleep 1'

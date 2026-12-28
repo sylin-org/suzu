@@ -9,7 +9,7 @@
 param(
     [switch]$Sample,
     [switch]$FromStdin,
-    [ValidateSet("start", "running", "resume", "wait", "waiting", "approval", "done", "complete", "fail", "error", "clear", "stop")]
+    [ValidateSet("start", "running", "resume", "wait", "waiting", "approval", "done", "complete", "fail", "error", "clear", "stop", "renew")]
     [string]$Action = "running",
     [string]$Label = "",
     [string]$AgentId = "agent",
@@ -17,6 +17,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($AgentId -cnotmatch '\A[a-z0-9][a-z0-9._-]{0,63}\z') { exit 2 }
 
 function Send-Suzu([string]$Line) {
     try {
@@ -28,9 +30,14 @@ function Send-Suzu([string]$Line) {
 }
 
 function Invoke-Dispatch([string]$Act, [string]$Text) {
+    $Text = ($Text -replace '[\p{Cc}\p{Zl}\p{Zp}]', ' ').Trim()
+    if ($Text.Length -gt 48) {
+        $Text = $Text.Substring(0, 48)
+        if ([char]::IsHighSurrogate($Text[47])) { $Text = $Text.Substring(0, 47) }
+    }
     switch ($Act.ToLowerInvariant()) {
         { $_ -in "start", "resume", "running" } {
-            $msg = if ($Text) { $Text } else { "Working" }
+            $msg = if ($Text) { "Working $Text" } else { "Working" }
             Send-Suzu "progress $AgentId $msg"
         }
         { $_ -in "wait", "waiting", "approval" } {
@@ -45,6 +52,7 @@ function Invoke-Dispatch([string]$Act, [string]$Text) {
             $msg = if ($Text) { $Text } else { "Task failed" }
             Send-Suzu "progress $AgentId fail $msg"
         }
+        "renew" { Send-Suzu "renew $AgentId" }
         { $_ -in "clear", "stop" } {
             Send-Suzu "progress $AgentId clear"
         }
@@ -53,21 +61,25 @@ function Invoke-Dispatch([string]$Act, [string]$Text) {
 
 if ($FromStdin) {
     $raw = [Console]::In.ReadToEnd()
-    $parsed = $raw | ConvertFrom-Json
-    $ev = if ($parsed.event) { [string]$parsed.event } else { "running" }
-    $txt = if ($parsed.prompt) { [string]$parsed.prompt } elseif ($parsed.label) { [string]$parsed.label } else { "" }
-    Invoke-Dispatch $ev $txt
+    try { $parsed = $raw | ConvertFrom-Json -ErrorAction Stop } catch { exit 0 }
+    if ($parsed.event -is [string]) { Invoke-Dispatch $parsed.event "" }
     exit 0
 }
 
 if ($Sample) {
-    Invoke-Dispatch "start"  "Inspecting workspace"
-    Start-Sleep -Milliseconds 350
-    Invoke-Dispatch "wait"   "Approve file edit?"
-    Start-Sleep -Milliseconds 500
-    Invoke-Dispatch "resume" "Running tests"
-    Start-Sleep -Milliseconds 350
-    Invoke-Dispatch "done"   "Ready for review"
+    $finished = $false
+    try {
+        Invoke-Dispatch "start"  "Inspecting workspace"
+        Start-Sleep -Milliseconds 350
+        Invoke-Dispatch "wait"   "Approve file edit?"
+        Start-Sleep -Milliseconds 500
+        Invoke-Dispatch "resume" "Running tests"
+        Start-Sleep -Milliseconds 350
+        Invoke-Dispatch "done"   "Ready for review"
+        $finished = $true
+    } finally {
+        if (-not $finished) { Invoke-Dispatch "clear" "" }
+    }
     Write-Output "Sample agent hook lifecycle complete."
     exit 0
 }

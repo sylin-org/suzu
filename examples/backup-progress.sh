@@ -35,14 +35,16 @@ on_exit() {
         fi
     fi
 }
-trap on_exit EXIT INT TERM
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ "${1:-}" = "--sample" ] || [ "$#" -eq 0 ]; then
     set -- "docs" "photos" "configs" "projects"
     SAMPLE=1
 else
     SAMPLE=0
-    mkdir -p "$DEST"
+    mkdir -p -- "$DEST"
 fi
 
 total=$#
@@ -50,11 +52,11 @@ idx=0
 for item in "$@"; do
     idx=$((idx + 1))
     pct=$((idx * 100 / total))
-    suzu_send "progress backup ${pct}% Backing up ${item}"
+    suzu_send "progress backup ${pct}% Backing up item ${idx} of ${total}"
     if [ "$SAMPLE" -eq 1 ]; then
         sleep 0.4 2>/dev/null || sleep 1
     else
-        cp -R "$item" "$DEST/"
+        cp -R -- "$item" "$DEST/"
     fi
 done
 

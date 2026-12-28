@@ -111,17 +111,17 @@ void apply_brightness(const suzu::Core& core) {
 void emit_hi() {
     Serial.print("hi ");
     Serial.print(g_chip_id);
-    Serial.print(" esp8266-oled 0.1.7 faces=");
+    Serial.print(" esp8266-oled 0.1.8" SUZU_WIRE_CAPS " faces=");
     Serial.println(g_active_face.id());
 }
 
 void sync_button_and_rotation(uint32_t now) {
     const uint8_t host_rot = static_cast<uint8_t>(g_core.rotation() & 3u);
     if (host_rot != g_last_host_rot) {
-        g_last_host_rot = host_rot;
         const bool settling = g_has_btn_rot &&
                               static_cast<uint32_t>(now - g_last_btn_rot_ms) < ECHO_SETTLE_MS;
-        if (!settling) {
+        if (!settling && g_core.state() == suzu::State::Monitor) {
+            g_last_host_rot = host_rot;
             g_active_rot = host_rot;
             g_local_dirty = true;
         }
@@ -129,6 +129,7 @@ void sync_button_and_rotation(uint32_t now) {
 
     if (g_btn_rot.poll_pressed(now)) {
         g_active_rot = static_cast<uint8_t>((g_active_rot + 1u) & 3u);
+        g_last_host_rot = 0xff; // recheck the final host value after settling
         g_last_btn_rot_ms = now;
         g_has_btn_rot = true;
         g_local_dirty = true;

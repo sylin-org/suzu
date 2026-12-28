@@ -27,6 +27,23 @@ const ESP32_EFUSE_BLK0_RDATA1: u32 = 0x3FF5_A004;
 const ESP32_EFUSE_BLK0_RDATA2: u32 = 0x3FF5_A008;
 
 const CHECKSUM_MAGIC: u8 = 0xEF;
+#[derive(Debug)]
+struct Rejected {
+    op: u8,
+    status: u8,
+    reason: u8,
+}
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ROM opcode {:#04x} failed: status {} reason {}",
+            self.op, self.status, self.reason
+        )
+    }
+}
+impl std::error::Error for Rejected {}
+
 const WRITE_BLOCK_ATTEMPTS: u32 = 3;
 const RESPONSE_SKIP_LIMIT: usize = 20;
 const NOISE_CAP: usize = 2048;
@@ -188,6 +205,21 @@ fn parse_flash_offset(spec: &BoardSpec) -> Result<u32> {
         }),
         None => Ok(0x0),
     }
+}
+
+pub(crate) fn validate_esp_image(spec: &BoardSpec, image: &[u8]) -> Result<u32> {
+    let offset = parse_flash_offset(spec)?;
+    anyhow::ensure!(
+        image.len() >= 4096,
+        "ESP image header or firmware is too small ({} bytes)",
+        image.len()
+    );
+    anyhow::ensure!(
+        image.first() == Some(&0xe9),
+        "ESP image header must start with 0xE9"
+    );
+    super::esp_image::validate(spec, image, offset)?;
+    Ok(offset)
 }
 
 /// Decode ESP32 factory MAC from eFuse `BLK0_RDATA1` (`0x3FF5_A004`, lower 32 bits)
@@ -360,11 +392,12 @@ impl<S: Read + Write> SlipSession<S> {
                     continue;
                 }
                 if resp.status != 0 {
-                    bail!(
-                        "ROM opcode {op:#04x} failed: status {} reason {}",
-                        resp.status,
-                        resp.data.get(1).copied().unwrap_or(0)
-                    );
+                    return Err(Rejected {
+                        op,
+                        status: resp.status,
+                        reason: resp.data.get(1).copied().unwrap_or(0),
+                    }
+                    .into());
                 }
                 return Ok(resp);
             }
@@ -507,7 +540,10 @@ impl<S: Read + Write> SlipSession<S> {
         for _ in 0..WRITE_BLOCK_ATTEMPTS {
             match self.command(FLASH_DATA, &payload, checksum, self.timeouts.block_ms) {
                 Ok(_) => return Ok(()),
-                Err(e) => last = Some(e),
+                // A timeout leaves an uncorrelated reply in flight. FLASH_DATA
+                // replies contain no sequence, so only retry an explicit NAK.
+                Err(e) if e.is::<Rejected>() => last = Some(e),
+                Err(e) => return Err(e.context(format!("block {seq} delivery uncertain"))),
             }
         }
         Err(last.unwrap())
@@ -525,7 +561,18 @@ impl<S: Read + Write> SlipSession<S> {
             bail!("cannot flash empty firmware image");
         }
         let fp = self.read_fingerprint()?;
+        self.flash_verified(spec, image, fp, progress)
+    }
+
+    fn flash_verified(
+        &mut self,
+        spec: &BoardSpec,
+        image: &[u8],
+        fp: ChipFingerprint,
+        progress: &mut dyn FnMut(FlashProgress),
+    ) -> Result<ChipFingerprint> {
         verify_fingerprint(spec, &fp)?;
+        let offset = validate_esp_image(spec, image)?;
         progress(FlashProgress::Verified {
             family: fp.family,
             chip_magic: fp.chip_magic,
@@ -540,7 +587,6 @@ impl<S: Read + Write> SlipSession<S> {
             );
         }
 
-        let offset = parse_flash_offset(spec)?;
         if spec.spi_attach {
             self.spi_attach()?;
         }
@@ -741,7 +787,7 @@ where
         std::thread::sleep(Duration::from_millis(50));
         let _ = port.clear(ClearBuffer::Input);
     }
-    let res = SlipSession::new(&mut *port).flash_after_sync(spec, &image, progress);
+    let res = SlipSession::new(&mut *port).flash_verified(spec, &image, fp, progress);
     if res.is_ok() {
         progress(FlashProgress::ResettingBoard);
     }
@@ -759,26 +805,9 @@ pub fn flash_port(
     image: &[u8],
     progress: &mut dyn FnMut(FlashProgress),
 ) -> Result<ChipFingerprint> {
-    progress(FlashProgress::SyncingRom);
-    let mut port = open_and_sync_port(port_name)?;
-    if spec.spi_attach
-        && SlipSession::new(&mut *port)
-            .change_baudrate(460_800)
-            .is_ok()
-    {
-        let _ = port.set_baud_rate(460_800);
-        std::thread::sleep(Duration::from_millis(50));
-        let _ = port.clear(ClearBuffer::Input);
-    }
-    let res = SlipSession::new(&mut *port).flash_after_sync(spec, image, progress);
-    if res.is_ok() {
-        progress(FlashProgress::ResettingBoard);
-    }
-    let _ = apply_line_script(&mut *port, &run_firmware_script());
-    if res.is_ok() {
-        std::thread::sleep(Duration::from_millis(spec.post_reset_delay_ms()));
-    }
-    res
+    validate_esp_image(spec, image)?;
+    let (_, fp, _) = flash_port_resolved(port_name, |_| Ok((spec, image.to_vec())), progress)?;
+    Ok(fp)
 }
 
 #[cfg(test)]
@@ -808,6 +837,7 @@ mod tests {
         ops_seen: Vec<u8>,
         flash_begin_calls: Vec<(u32, u32, u32, u32)>,
         written_blocks: Vec<(u32, Vec<u8>)>,
+        delayed_block: Option<u32>,
         fail_block_once: Option<u32>,
     }
 
@@ -832,6 +862,7 @@ mod tests {
                 ops_seen: Vec::new(),
                 flash_begin_calls: Vec::new(),
                 written_blocks: Vec::new(),
+                delayed_block: None,
                 fail_block_once: None,
             }
         }
@@ -896,6 +927,10 @@ mod tests {
                         let seq = u32::from_le_bytes(payload[4..8].try_into().unwrap());
                         let data = &payload[16..];
                         assert_eq!(u32::from(xor_checksum(data)), expected_csum);
+                        if self.delayed_block == Some(seq) {
+                            self.delayed_block = None;
+                            continue;
+                        }
                         if self.fail_block_once == Some(seq) {
                             self.fail_block_once = None;
                             self.push_reply(FLASH_DATA, 0, 1);
@@ -964,6 +999,57 @@ mod tests {
         assert_eq!(decode_esp32_mac(0, 0xFFFF_0000), None);
     }
 
+    fn test_image(size: usize, esp32: bool) -> Vec<u8> {
+        let mut image = vec![0; size];
+        image[..2].copy_from_slice(&[0xe9, 1]);
+        let hdr = if esp32 { 24 } else { 8 };
+        image[hdr + 4..hdr + 8].copy_from_slice(&((size - hdr - 9) as u32).to_le_bytes());
+        image[1024.min(size - 2)] = 0x5a;
+        image[size - 1] = 0xef ^ 0x5a;
+        image
+    }
+
+    #[test]
+    fn rejects_truncated_corrupt_and_wrong_board_images_before_erase() {
+        let manifest = BoardManifest::embedded();
+        for (id, magic, other) in [
+            ("esp8266-oled", CHIP_MAGIC_ESP8266, "esp32-tdisplay"),
+            ("esp32-tdisplay", CHIP_MAGIC_ESP32, "esp8266-oled"),
+        ] {
+            let spec = manifest.by_id(id).unwrap();
+            let good = crate::device::flash::load_firmware_bytes(spec, None).unwrap();
+            validate_esp_image(spec, &good).unwrap();
+            let wrong =
+                crate::device::flash::load_firmware_bytes(manifest.by_id(other).unwrap(), None)
+                    .unwrap();
+            let mut corrupt = good.clone();
+            corrupt[good.len() - 64] ^= 1;
+            for image in [&good[..16], &good[..good.len() - 1], &wrong, &corrupt] {
+                let mut session = SlipSession::with_timeouts(FakeRom::new(magic), fast_timeouts());
+                assert!(session.flash_stream(spec, image, &mut |_| {}).is_err());
+                assert!(!session.io.ops_seen.contains(&SPI_ATTACH));
+                assert!(session.io.flash_begin_calls.is_empty());
+            }
+            let mut bad = spec.clone();
+            bad.flash_offset = Some("0xfffff000".into());
+            assert!(validate_esp_image(&bad, &good).is_err());
+        }
+    }
+
+    #[test]
+    fn invalid_image_header_stops_before_erase() {
+        let manifest = BoardManifest::embedded();
+        let spec = manifest.by_id("esp32-tdisplay").unwrap();
+        for data in [&[0xe9, 1][..], &[0xaa; 256], &[0; 256]] {
+            let mut session =
+                SlipSession::with_timeouts(FakeRom::new(CHIP_MAGIC_ESP32), fast_timeouts());
+            let error = session.flash_stream(spec, data, &mut |_| {}).unwrap_err();
+            assert!(error.to_string().contains("image header"));
+            assert!(!session.io.ops_seen.contains(&SPI_ATTACH));
+            assert!(session.io.flash_begin_calls.is_empty());
+        }
+    }
+
     #[test]
     fn mismatch_aborts_before_any_flash_begin_is_sent() {
         let manifest = BoardManifest::embedded();
@@ -983,16 +1069,67 @@ mod tests {
     }
 
     #[test]
+    fn short_custom_pack_rejected_before_admission_and_erase() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = BoardManifest::embedded()
+            .by_id("esp8266-oled")
+            .unwrap()
+            .clone();
+        spec.id = "review-esp".into();
+        let pack = dir.path().join(&spec.id);
+        std::fs::create_dir(&pack).unwrap();
+        std::fs::write(pack.join("board.toml"), toml::to_string(&spec).unwrap()).unwrap();
+        let image = test_image(1024, false);
+        std::fs::write(pack.join(&spec.firmware), &image).unwrap();
+        assert!(
+            BoardManifest::embedded()
+                .with_overlay_dirs(&[dir.path().into()])
+                .by_id(&spec.id)
+                .is_none()
+        );
+        assert!(crate::device::update::prepare(&spec, Some(&pack), None).is_err());
+        let mut session =
+            SlipSession::with_timeouts(FakeRom::new(CHIP_MAGIC_ESP8266), fast_timeouts());
+        assert!(session.flash_stream(&spec, &image, &mut |_| {}).is_err());
+        assert!(session.io.flash_begin_calls.is_empty());
+    }
+
+    #[test]
+    fn missing_ack_never_retries_into_the_next_sequence() {
+        let mut rom = FakeRom::new(CHIP_MAGIC_ESP8266);
+        rom.delayed_block = Some(0);
+        let mut session = SlipSession::with_timeouts(rom, fast_timeouts());
+        let boards = BoardManifest::embedded();
+        let mut custom = boards.by_id("esp8266-oled").unwrap().clone();
+        custom.id = "test".into();
+        let error = session
+            .flash_stream(&custom, &test_image(4096, false), &mut |_| {})
+            .unwrap_err();
+        session.io.push_reply(FLASH_DATA, 0, 0);
+        assert!(error.to_string().contains("uncertain"));
+        assert_eq!(
+            session
+                .io
+                .ops_seen
+                .iter()
+                .filter(|&&op| op == FLASH_DATA)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn full_fake_rom_flash_stream_roundtrip_esp8266_and_esp32() {
         let manifest = BoardManifest::embedded();
 
         // 1. ESP8266 with transient block-1 retry and 0xFF padding
-        let esp8266 = manifest.by_id("esp8266-oled").unwrap();
+        let mut test = manifest.by_id("esp8266-oled").unwrap().clone();
+        test.id = "test".into();
+        let esp8266 = &test;
         let mut rom8266 = FakeRom::new(CHIP_MAGIC_ESP8266);
         rom8266.fail_block_once = Some(1);
         let mut session = SlipSession::with_timeouts(rom8266, fast_timeouts());
-        let mut image = vec![0xE9u8; 1500];
-        image[1024] = 0x5A;
+        let image = test_image(4576, false);
 
         let mut events = Vec::new();
         let fp = session
@@ -1002,13 +1139,13 @@ mod tests {
         assert!(!session.io.ops_seen.contains(&SPI_ATTACH));
         assert_eq!(
             session.io.flash_begin_calls,
-            vec![(get_erase_size(0, 1500), 2, 0x400, 0x0)]
+            vec![(get_erase_size(0, 4576), 5, 0x400, 0x0)]
         );
-        assert_eq!(session.io.written_blocks.len(), 2);
+        assert_eq!(session.io.written_blocks.len(), 5);
         assert_eq!(session.io.written_blocks[0].0, 0);
         assert_eq!(session.io.written_blocks[1].0, 1);
         assert_eq!(session.io.written_blocks[1].1[0], 0x5A);
-        assert_eq!(session.io.written_blocks[1].1[1023], 0xFF);
+        assert_eq!(session.io.written_blocks[4].1[1023], 0xFF);
         assert!(matches!(events.first(), Some(FlashProgress::SyncingRom)));
         assert!(
             events
@@ -1018,22 +1155,24 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, FlashProgress::ErasingAndWriting { total_bytes: 1500 }))
+                .any(|e| matches!(e, FlashProgress::ErasingAndWriting { total_bytes: 4576 }))
         );
 
         // 2. ESP32 uses manifest spi_attach=true, erase_workaround=false, flash_offset=0x1000
-        let esp32 = manifest.by_id("esp32-tdisplay").unwrap();
+        let mut test = manifest.by_id("esp32-tdisplay").unwrap().clone();
+        test.id = "test32".into();
+        let esp32 = &test;
         let rom32 = FakeRom::new(CHIP_MAGIC_ESP32);
         let mut session32 = SlipSession::with_timeouts(rom32, fast_timeouts());
         let fp32 = session32
-            .flash_stream(esp32, &[0xE9u8; 1024], &mut |_| {})
+            .flash_stream(esp32, &test_image(4096, true), &mut |_| {})
             .unwrap();
         assert_eq!(fp32.family, ChipFamily::Esp32);
         assert_eq!(fp32.mac_hex.as_deref(), Some("24:6f:28:aa:bb:cc"));
         assert!(session32.io.ops_seen.contains(&SPI_ATTACH));
         assert_eq!(
             session32.io.flash_begin_calls,
-            vec![(0x400, 1, 0x400, 0x1000)]
+            vec![(0x1000, 4, 0x400, 0x1000)]
         );
     }
 
@@ -1041,6 +1180,7 @@ mod tests {
     fn flash_after_sync_is_driven_purely_by_manifest_fields() {
         let manifest = BoardManifest::embedded();
         let mut custom = manifest.by_id("esp32-tdisplay").unwrap().clone();
+        custom.id = "test32".into();
         custom.flash_offset = Some("0x2000".into());
         custom.spi_attach = false;
         custom.erase_workaround = true;
@@ -1048,12 +1188,12 @@ mod tests {
         let rom = FakeRom::new(CHIP_MAGIC_ESP32);
         let mut session = SlipSession::with_timeouts(rom, fast_timeouts());
         session
-            .flash_stream(&custom, &[0xAAu8; 1500], &mut |_| {})
+            .flash_stream(&custom, &test_image(4576, true), &mut |_| {})
             .unwrap();
         assert!(!session.io.ops_seen.contains(&SPI_ATTACH));
         assert_eq!(
             session.io.flash_begin_calls,
-            vec![(get_erase_size(0x2000, 1500), 2, 0x400, 0x2000)]
+            vec![(get_erase_size(0x2000, 4576), 5, 0x400, 0x2000)]
         );
 
         // Invalid hex flash_offset fails before SPI_ATTACH or FLASH_BEGIN.
@@ -1062,7 +1202,7 @@ mod tests {
         let rom_err = FakeRom::new(CHIP_MAGIC_ESP32);
         let mut session_err = SlipSession::with_timeouts(rom_err, fast_timeouts());
         let err = session_err
-            .flash_stream(&custom, &[0xAAu8; 512], &mut |_| {})
+            .flash_stream(&custom, &[0xE9u8; 512], &mut |_| {})
             .unwrap_err();
         assert!(err.to_string().contains("invalid flash_offset"));
         assert!(!session_err.io.ops_seen.contains(&SPI_ATTACH));

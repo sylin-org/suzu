@@ -62,7 +62,7 @@ The [README](README.md#verified-operating-systems) lists the tested operating sy
    - Always bind `127.0.0.1:7899` before touching serial ports. All overlays and activities must auto-expire.
 4. **Hardware & service safety:**
    - Normal automated tests must **never** enumerate, open, or write real serial ports (use in-memory streams / `FakeRom` / firmware transcripts).
-   - **Never** stop running services or flash physical hardware without explicit user approval.
+   - Restart Suzu as needed during deployment. Leave automatic updates enabled for confirmed ESP displays unless the user or configuration opts out. Get approval before stopping unrelated services.
    - **Never** read or search `harvest/`, `backups/`, `captures/`, or `.ignore/` unless explicitly asked.
 5. **Git & workspace hygiene:**
    - Do all feature/fix work on `dev` with focused conventional commits (`fix(...)`, `feat(...)`, `docs(...)`, `chore(release): ...`).
@@ -118,7 +118,7 @@ git -C ..\homebrew-tap -c credential.helper='!gh auth git-credential' push https
 3. Bump the `hi` beacon version in the board firmware **and** matching `firmware_version` in `devices/<board>/board.toml`.
 4. Compile with PlatformIO (`pio run -d firmware -e <board>`) and copy the built binary (`.bin` or `.uf2`) into `devices/<board>/`.
 5. Run `cargo run -- validate devices --firmware-src firmware` — it verifies manifest schema, firmware magic bytes, semver agreement with source, and runtime overlay loading.
-6. Remember: `crates/suzu/build.rs` embeds `devices/` into the Rust binary at compile time, so existing boards auto-update automatically once a host upgrades to the new `suzu` binary.
+6. Remember: `crates/suzu/build.rs` embeds `devices/` into the Rust binary at compile time, so confirmed ESP displays can install newer bundled firmware when the upgraded host starts.
 
 ### D. Cutting & Publishing a Release (`vX.Y.Z`)
 1. Bump version in: `Cargo.toml`, `README.md`, `docs/compatibility.md`, `packaging/npm/package.json`.

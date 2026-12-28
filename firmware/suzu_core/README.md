@@ -9,7 +9,8 @@
 - Three RAM-only states:
   - `State::UnnamedIdle`: fresh boot (`has_host_name() == false`); emits `hi` immediately on entering idle and every 2 s after.
   - `State::Monitor`: entered on any valid `snap`, `put`, `end`, `del`, `evt`, or `id` line (`bye` and `boot` do not enter Monitor).
-  - `State::NamedIdle`: entered immediately on `bye` or after 30 s of host silence while `has_host_name() == true`; clears metrics, overlays, and identify state, keeps `host_name()` in RAM, and emits `hi` immediately on transition and every 2 s after.
+  - `State::NamedIdle`: entered immediately on `bye` or after 30 s of host silence while `has_host_name() == true`; clears metrics, overlays, and identify state, keeps `host_name()` and resolved display settings in RAM, and emits `hi` immediately on transition and every 2 s after.
+- Current boards advertise table and line limits, `counted=1` and `evtms=1`. The counted form uses `snap N`, N unique `row key value` lines and `end`. Invalid staging retains the previous table and rejects further rows until the boundary. A timed `evtms` replaces the fixed six-second timer with the host’s remaining milliseconds.
 - Atomic `snap`..`put`..`end`: buffers incoming snapshot lines in staging and commits atomically on `end`. Staging is abandoned after 1 s, on `del`, `evt`, `bye`, or 30 s silence; a second `snap` clears staging and restarts the 1 s timer; `id` and `boot` leave staging intact.
 - Severity-preempting overlays: `evt <level> <key> [text]` lasts 6 s (`Level::Info < Level::Ok < Level::Warn < Level::Error`, preempted only when expired or `new_level >= active_level`), and `id` lasts 3 s.
 

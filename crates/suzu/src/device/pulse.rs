@@ -1,14 +1,16 @@
 //! `suzu pulse` — full-screen responsive console presence device.
 //!
-//! Connects strictly to `/api/v1/events?client=pulse` over loopback HTTP/SSE
+//! Outside the self-contained demo, connects strictly to `/api/v1/events?client=pulse` over loopback HTTP/SSE
 //! and maintains its own tiny 60-sample in-memory ring buffer for sparklines.
 //! Keeps `device` decoupled from `snapshot` and `ingest`.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{self, Read};
-use std::net::{SocketAddr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
-use std::process::{Child, Command as ProcessCommand, Stdio};
+use std::io;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, Command as ProcessCommand};
 
 use anyhow::{Context, Result, bail};
 use crossterm::event::{self, Event as KeyEvent, KeyCode, KeyModifiers};
@@ -23,7 +25,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline, Wrap};
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -209,6 +211,7 @@ impl PulseModel {
                 // Keep `host_name` in RAM for Named Idle; clear live metrics & overlays.
                 self.connected = false;
                 self.metrics.clear();
+                self.devices.clear();
                 self.overlay = None;
                 self.activity = None;
                 self.badges.clear();
@@ -233,17 +236,57 @@ impl PulseModel {
 }
 
 fn activity_from_raw_metrics(metrics: &BTreeMap<String, String>) -> Option<PulseActivity> {
-    let label = metrics
-        .get("progress.label")
-        .or_else(|| metrics.get("progress.id"))?;
-    let pct = metrics
-        .get("progress.pct")
-        .and_then(|s| s.trim().trim_end_matches('%').parse::<u8>().ok())
-        .map(|p| p.min(100));
-    let state = metrics
-        .get("progress.state")
-        .cloned()
-        .unwrap_or_else(|| "running".into());
+    let get = |key: &str| {
+        metrics
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    };
+    let parse = |value: &str| -> Option<u8> {
+        let raw = value.trim_matches(' ');
+        let raw = raw.strip_suffix('%').unwrap_or(raw);
+        let (whole, frac) = match raw.split_once('.') {
+            Some((_, "")) => return None,
+            Some(pair) => pair,
+            None => (raw, ""),
+        };
+        if whole.is_empty()
+            || !whole
+                .bytes()
+                .chain(frac.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let n = whole.parse::<u32>().unwrap_or(100).min(100);
+        Some((n + u32::from(frac.as_bytes().first().is_some_and(|d| *d >= b'5'))).min(100) as u8)
+    };
+    let label = get("progress.label").or_else(|| get("progress.id"));
+    let state = get("progress.state");
+    let raw = get("progress.pct");
+    let (label, pct) = if label.is_some() || state.is_some() || raw.is_some() {
+        (label.unwrap_or("TASK"), raw.and_then(parse))
+    } else {
+        let (key, value) = metrics
+            .iter()
+            .find(|(k, v)| k.starts_with("progress.") && *k != "progress.count" && !v.is_empty())?;
+        let pct = parse(value);
+        let name = &key["progress.".len()..];
+        let label = if pct.is_none() {
+            value.as_str()
+        } else if matches!(name, "value" | "") {
+            "PROGRESS"
+        } else {
+            name
+        };
+        (label, pct)
+    };
+    let state = if matches!(state, Some("WAIT" | "waiting")) {
+        "waiting"
+    } else {
+        "running"
+    }
+    .to_string();
     let id = metrics
         .get("progress.id")
         .cloned()
@@ -255,7 +298,7 @@ fn activity_from_raw_metrics(metrics: &BTreeMap<String, String>) -> Option<Pulse
     Some(PulseActivity {
         id,
         state,
-        label: label.clone(),
+        label: label.to_owned(),
         pct,
         remaining_ms: 30_000,
         active_count,
@@ -330,7 +373,7 @@ struct SshTunnel {
 }
 
 impl SshTunnel {
-    fn open(target: &str, remote_port: u16) -> Result<Self> {
+    async fn open(target: &str, remote_port: u16) -> Result<Self> {
         let probe = StdTcpListener::bind("127.0.0.1:0")
             .context("failed to reserve local loopback port for SSH tunnel")?;
         let local_port = probe.local_addr()?.port();
@@ -358,6 +401,7 @@ impl SshTunnel {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .kill_on_drop(true)
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| {
@@ -370,7 +414,11 @@ impl SshTunnel {
             if let Some(status) = child.try_wait()? {
                 let mut err_text = String::new();
                 if let Some(mut stderr) = child.stderr.take() {
-                    let _ = stderr.read_to_string(&mut err_text);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        stderr.read_to_string(&mut err_text),
+                    )
+                    .await;
                 }
                 let detail = err_text.trim();
                 if detail.is_empty() {
@@ -378,159 +426,365 @@ impl SshTunnel {
                 }
                 bail!("ssh tunnel to '{target}' failed: {detail}");
             }
-            if StdTcpStream::connect_timeout(
-                &local_addr.parse().expect("valid loopback addr"),
-                Duration::from_millis(80),
-            )
-            .is_ok()
-            {
+            if TcpStream::connect(&local_addr).await.is_ok() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         Ok(Self { child, local_addr })
     }
 }
 
-impl Drop for SshTunnel {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+// Keep retrying the local SSE connection while the tunnel lives. A dead SSH
+// process needs a new forward, which may use a different loopback port.
+async fn supervise<F, Fut>(
+    mut tunnel: SshTunnel,
+    mut reopen: F,
+    tx: mpsc::Sender<SseMsg>,
+    initial: Duration,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<SshTunnel>>,
+{
+    let mut delay = initial;
+    loop {
+        let since = Instant::now();
+        tokio::select! {
+            _ = tx.closed() => {
+                let _ = tunnel.child.kill().await;
+                return;
+            }
+            _ = tunnel.child.wait() => {}
+            _ = sse_reader(tunnel.local_addr.clone(), tx.clone(), true) => {
+                let _ = tunnel.child.kill().await;
+            }
+        }
+        if tx.send(SseMsg::Disconnected).await.is_err() {
+            return;
+        }
+        if since.elapsed() >= Duration::from_secs(30) {
+            delay = initial;
+        }
+        loop {
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(Duration::from_secs(30));
+            tokio::select! {
+                _ = tx.closed() => return,
+                result = reopen() => if let Ok(next) = result {
+                    tunnel = next;
+                    break;
+                }
+            }
+        }
     }
 }
 
 pub async fn run(host_addr: String, target: Option<String>) -> Result<()> {
     let resolved = resolve_target(target.as_deref(), &host_addr)?;
-    let (_tunnel, connect_addr, source_label) = match resolved {
-        PulseTarget::Direct { addr } => (None, addr, None),
+    let (tx, mut rx) = mpsc::channel::<SseMsg>(64);
+    let (sse_task, source_label) = match resolved {
+        PulseTarget::Direct { addr } => (tokio::spawn(sse_reader(addr, tx, false)), None),
         PulseTarget::Ssh {
-            target: ssh_target,
+            target,
             remote_port,
         } => {
-            let tunnel = SshTunnel::open(&ssh_target, remote_port)?;
-            let addr = tunnel.local_addr.clone();
-            (Some(tunnel), addr, Some(format!("ssh: {ssh_target}")))
+            let tunnel = SshTunnel::open(&target, remote_port).await?;
+            let label = format!("ssh: {target}");
+            (
+                tokio::spawn(async move {
+                    supervise(
+                        tunnel,
+                        || SshTunnel::open(&target, remote_port),
+                        tx,
+                        Duration::from_secs(1),
+                    )
+                    .await
+                }),
+                Some(label),
+            )
         }
     };
 
-    let (tx, mut rx) = mpsc::channel::<SseMsg>(64);
-    let sse_task = tokio::spawn(sse_reader(connect_addr, tx));
-
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let mut model = PulseModel::new(source_label);
-    let result = loop {
+    let result = run_terminal(PulseModel::new(source_label), |model| {
         while let Ok(msg) = rx.try_recv() {
             model.apply(msg);
         }
-        model.tick();
+    });
 
-        if let Err(err) = terminal.draw(|f| render(f, &model)) {
-            break Err(err.into());
-        }
-
-        if event::poll(Duration::from_millis(120))?
-            && let KeyEvent::Key(key) = event::read()?
-        {
-            let quit = matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
-                || (key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL));
-            if quit {
-                break Ok(());
-            }
-        }
-    };
-
-    sse_task.abort();
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    drop(rx);
+    let mut sse_task = sse_task;
+    if tokio::time::timeout(Duration::from_millis(250), &mut sse_task)
+        .await
+        .is_err()
+    {
+        sse_task.abort();
+        let _ = sse_task.await;
+    }
     result
 }
 
-async fn sse_reader(host_addr: String, tx: mpsc::Sender<SseMsg>) {
+const DEMO_LOOP_MS: u64 = 30_000;
+
+/// Generate each step from elapsed time so even a delayed draw lands on the
+/// right stage. Only the presentation model sees these messages.
+fn demo_messages_at(elapsed_ms: u64) -> Vec<SseMsg> {
+    let ms = elapsed_ms % DEMO_LOOP_MS;
+    if ms >= 27_000 {
+        return vec![SseMsg::Bye];
+    }
+    let cpu = match ms {
+        5_000..10_000 => 42 + (ms - 5_000) / 100,
+        10_000..15_000 => 94,
+        15_000..20_000 => 82,
+        _ => [28, 31, 26, 29, 27][(ms / 500 % 5) as usize],
+    };
+    let mut metrics = BTreeMap::from([
+        ("sys.cpu".into(), cpu.to_string()),
+        ("sys.mem".into(), "48".into()),
+        (
+            "sys.disk".into(),
+            if (20_000..22_000).contains(&ms) {
+                "92"
+            } else {
+                "54"
+            }
+            .into(),
+        ),
+        ("sys.gpu".into(), "18".into()),
+    ]);
+    if cpu >= 90 {
+        metrics.insert("sys.hot".into(), "cpu".into());
+    }
+
+    let waiting = (15_000..20_000).contains(&ms);
+    let activity = (5_000..20_000).contains(&ms).then(|| PulseActivity {
+        id: "backup".into(),
+        label: if waiting {
+            "Approve deploy?"
+        } else {
+            "Archiving workspace"
+        }
+        .into(),
+        state: if waiting { "waiting" } else { "running" }.into(),
+        pct: match ms {
+            0..7_000 => Some(25),
+            7_000..9_000 => Some(55),
+            9_000..15_000 => Some(78),
+            _ => None,
+        },
+        remaining_ms: 20_000 - ms,
+        active_count: 1,
+    });
+    let badge = |name: &str| PulseBadge {
+        name: name.into(),
+        remaining_ms: 600_000,
+    };
+    let mut badges = vec![badge("lock")];
+    if activity.is_some() {
+        badges.push(badge(if waiting { "bell" } else { "sync" }));
+    }
+
+    let mut log = Vec::new();
+    let mut overlay = None;
+    // The warning expires before the lower-priority success takes its slot.
+    for (at, level, key, text) in [
+        (0, "info", "host", "Monitoring started"),
+        (20_000, "warn", "storage", "Scratch disk 92%"),
+        (22_000, "ok", "backup", "Archive verified"),
+    ] {
+        if ms < at {
+            break;
+        }
+        log.push(PulseLogEntry {
+            level: level.into(),
+            key: key.into(),
+            text: text.into(),
+        });
+        if at > 0 && ms < at + 2000 {
+            overlay = Some(PulseOverlay {
+                level: level.into(),
+                key: key.into(),
+                text: text.into(),
+                remaining_ms: at + 2000 - ms,
+            });
+        }
+    }
+    let state = PulseState {
+        host_name: "demo-host".into(),
+        quiet: ms >= 24_000,
+        metrics,
+        overlay,
+        activity,
+        badges,
+    };
+    vec![SseMsg::State(Box::new(state)), SseMsg::Log(log)]
+}
+
+pub fn run_demo() -> Result<()> {
+    let mut previous = None;
+    run_terminal(PulseModel::new(Some("offline demo".into())), |model| {
+        let step = model.started.elapsed().as_millis() as u64 / 500;
+        if previous != Some(step) {
+            previous = Some(step);
+            for msg in demo_messages_at(step * 500) {
+                model.apply(msg);
+            }
+        }
+    })
+}
+
+// Install the guard before the first fallible terminal operation after raw
+// mode. Attempt each cleanup even when the preceding operation failed.
+struct RestoreTerminal;
+impl Drop for RestoreTerminal {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(io::stdout(), crossterm::cursor::Show);
+        let _ = disable_raw_mode();
+    }
+}
+
+fn run_terminal(mut model: PulseModel, mut update: impl FnMut(&mut PulseModel)) -> Result<()> {
+    enable_raw_mode()?;
+    let _restore = RestoreTerminal;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+    terminal.clear()?;
+    loop {
+        update(&mut model);
+        model.tick();
+        terminal.draw(|f| render(f, &model))?;
+        if event::poll(Duration::from_millis(120))?
+            && let KeyEvent::Key(key) = event::read()?
+            && (matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                || (key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)))
+        {
+            return Ok(());
+        }
+    }
+}
+
+async fn sse_reader(host_addr: String, tx: mpsc::Sender<SseMsg>, forwarded: bool) {
+    sse_reader_with_timeout(host_addr, tx, forwarded, Duration::from_secs(25)).await;
+}
+
+async fn sse_reader_with_timeout(
+    host_addr: String,
+    tx: mpsc::Sender<SseMsg>,
+    forwarded: bool,
+    read_timeout: Duration,
+) {
+    let mut refused = 0;
     let clean_host = host_addr
         .trim_start_matches("http://")
         .trim_end_matches('/')
         .to_string();
 
     loop {
-        if let Ok(stream) = TcpStream::connect(&clean_host).await {
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(read_timeout, TcpStream::connect(&clean_host)).await
+        {
+            refused = 0;
             let (read_half, mut write_half) = stream.into_split();
             let req = format!(
                 "GET /api/v1/events?client=pulse HTTP/1.1\r\nHost: {clean_host}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
             );
-            if write_half.write_all(req.as_bytes()).await.is_ok() {
-                let mut reader = BufReader::new(read_half);
-                let mut line = String::new();
-                // Skip HTTP response headers until blank line.
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) if line == "\r\n" || line == "\n" => break,
-                        Ok(_) => {}
-                    }
-                }
-                let mut event_name = String::new();
-                let mut data_buf = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let trimmed = line.trim_end_matches(['\r', '\n']);
-                            if trimmed.is_empty() {
-                                if !data_buf.is_empty() {
-                                    dispatch_sse(&event_name, &data_buf, &tx).await;
-                                }
-                                event_name.clear();
-                                data_buf.clear();
-                            } else if let Some(ev) = trimmed.strip_prefix("event:") {
-                                event_name = ev.trim().to_string();
-                            } else if let Some(d) = trimmed.strip_prefix("data:") {
-                                if !data_buf.is_empty() {
-                                    data_buf.push('\n');
-                                }
-                                data_buf.push_str(d.trim_start());
-                            }
-                        }
-                    }
-                }
+            if matches!(
+                tokio::time::timeout(read_timeout, write_half.write_all(req.as_bytes())).await,
+                Ok(Ok(()))
+            ) {
+                let _ = read_events(read_half, &tx, read_timeout).await;
             }
             let _ = tx.send(SseMsg::Disconnected).await;
+        } else if forwarded {
+            refused += 1;
+            if refused >= 5 {
+                return;
+            }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-async fn dispatch_sse(event: &str, data: &str, tx: &mpsc::Sender<SseMsg>) {
-    match event {
-        "state" => {
-            if let Ok(parsed) = serde_json::from_str::<PulseState>(data) {
-                let _ = tx.send(SseMsg::State(Box::new(parsed))).await;
+async fn read_events(
+    mut read: impl tokio::io::AsyncRead + Unpin,
+    tx: &mpsc::Sender<SseMsg>,
+    limit: Duration,
+) -> Result<()> {
+    use crate::http_client::{MAX_BODY, ResponseDecoder};
+    let mut decoder = ResponseDecoder::default();
+    let mut buffer = [0; 8192];
+    let mut body = Vec::new();
+    let mut line = Vec::new();
+    let mut event = String::new();
+    let mut data = String::new();
+    let mut size = 0;
+    let mut deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let n = tokio::time::timeout_at(deadline, read.read(&mut buffer)).await??;
+        if n == 0 {
+            return Ok(());
+        }
+        decoder.push(&buffer[..n], &mut body)?;
+        if let Some(code) = decoder.status {
+            anyhow::ensure!(
+                code == 200 && decoder.event_stream,
+                "invalid event stream response"
+            );
+        }
+        for b in body.drain(..) {
+            size += 1;
+            anyhow::ensure!(size <= MAX_BODY, "oversized SSE event");
+            if b != b'\n' {
+                line.push(b);
+                continue;
             }
-        }
-        "log" => {
-            if let Ok(parsed) = serde_json::from_str::<Vec<PulseLogEntry>>(data) {
-                let _ = tx.send(SseMsg::Log(parsed)).await;
+            let field = std::str::from_utf8(&line)?.trim_end_matches('\r');
+            if field.is_empty() {
+                if !data.is_empty()
+                    && tokio::time::timeout_at(deadline, dispatch_sse(&event, &data, tx)).await?
+                {
+                    deadline = tokio::time::Instant::now() + limit;
+                }
+                event.clear();
+                data.clear();
+                size = 0;
+            } else if let Some(v) = field.strip_prefix("event:") {
+                event = v.trim().to_owned();
+            } else if let Some(v) = field.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(v.strip_prefix(' ').unwrap_or(v));
             }
+            line.clear();
         }
-        "devices" => {
-            if let Ok(parsed) = serde_json::from_str::<PulseInventory>(data) {
-                let _ = tx.send(SseMsg::Devices(parsed)).await;
-            }
+        if decoder.done() {
+            return Ok(());
         }
-        "bye" => {
-            let _ = tx.send(SseMsg::Bye).await;
-        }
-        _ => {}
+    }
+}
+
+async fn dispatch_sse(event: &str, data: &str, tx: &mpsc::Sender<SseMsg>) -> bool {
+    let msg = match event {
+        "state" => serde_json::from_str(data)
+            .ok()
+            .map(|v| SseMsg::State(Box::new(v))),
+        "log" => serde_json::from_str(data).ok().map(SseMsg::Log),
+        "devices" => serde_json::from_str(data).ok().map(SseMsg::Devices),
+        "bye" => Some(SseMsg::Bye),
+        "heartbeat" => return serde_json::from_str::<u64>(data).is_ok(),
+        _ => None,
+    };
+    match msg {
+        Some(msg) => tx.send(msg).await.is_ok(),
+        None => false,
     }
 }
 
@@ -1086,6 +1340,174 @@ mod tests {
         assert!(resolve_target(Some("192.168.1.10:7899"), "127.0.0.1:7899").is_err());
     }
 
+    fn spawn_exiting_child() -> Child {
+        #[cfg(unix)]
+        let mut cmd = ProcessCommand::new("true");
+        #[cfg(windows)]
+        let mut cmd = ProcessCommand::new("cmd.exe");
+        #[cfg(windows)]
+        cmd.args(["/C", "exit 0"]);
+        cmd.kill_on_drop(true).spawn().unwrap()
+    }
+
+    fn spawn_long_lived_child() -> Result<Child> {
+        #[cfg(unix)]
+        let mut cmd = ProcessCommand::new("sleep");
+        #[cfg(unix)]
+        cmd.arg("10");
+        #[cfg(windows)]
+        let mut cmd = ProcessCommand::new("ping");
+        #[cfg(windows)]
+        cmd.args(["-n", "11", "127.0.0.1"]).stdout(Stdio::null());
+        Ok(cmd.kill_on_drop(true).spawn()?)
+    }
+
+    #[tokio::test]
+    async fn incomplete_headers_disconnect_on_eof_or_one_read_timeout() {
+        for close in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let (tx, mut rx) = mpsc::channel(2);
+            let task = tokio::spawn(sse_reader_with_timeout(
+                addr,
+                tx,
+                false,
+                Duration::from_millis(600),
+            ));
+            let (mut peer, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n")
+                .await
+                .unwrap();
+            let deadline = if close {
+                peer.shutdown().await.unwrap();
+                Duration::from_millis(400)
+            } else {
+                // A second read timeout in the SSE body would take 1200 ms.
+                Duration::from_millis(1000)
+            };
+            let message = tokio::time::timeout(deadline, rx.recv()).await;
+            task.abort();
+            assert!(matches!(message, Ok(Some(SseMsg::Disconnected))));
+        }
+    }
+
+    #[tokio::test]
+    async fn exited_tunnel_retries_until_a_new_forward_delivers_events() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let tunnel = SshTunnel {
+            child: spawn_exiting_child(),
+            local_addr: "127.0.0.1:0".into(),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut attempt = 0;
+        let task = tokio::spawn(supervise(
+            tunnel,
+            move || {
+                attempt += 1;
+                let local_addr = addr.clone();
+                async move {
+                    if attempt == 1 {
+                        bail!("temporarily offline");
+                    }
+                    Ok(SshTunnel {
+                        child: spawn_long_lived_child()?,
+                        local_addr,
+                    })
+                }
+            },
+            tx,
+            Duration::from_millis(10),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert!(matches!(rx.recv().await, Some(SseMsg::Disconnected)));
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: log\ndata: []\n\n")
+                .await
+                .unwrap();
+            assert!(matches!(rx.recv().await, Some(SseMsg::Log(_))));
+            drop(rx);
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn demo_covers_every_stage_and_reconnects_without_io() {
+        let mut model = PulseModel::new(Some("offline demo".into()));
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        for ms in (0..=DEMO_LOOP_MS).step_by(500) {
+            for msg in demo_messages_at(ms) {
+                model.apply(msg);
+            }
+            terminal.draw(|f| render(f, &model)).unwrap();
+            let t = ms % DEMO_LOOP_MS;
+            assert_eq!(model.host_name.as_deref(), Some("demo-host"));
+            assert_eq!(model.connected, t < 27_000);
+            if !model.connected {
+                assert!(
+                    model.metrics.is_empty() && model.badges.is_empty() && model.activity.is_none()
+                );
+                continue;
+            }
+            assert_eq!(model.quiet, t >= 24_000);
+            assert_eq!(
+                model.metrics.get("sys.hot").map(String::as_str),
+                (10_000..15_000).contains(&t).then_some("cpu")
+            );
+            let names: Vec<_> = model.badges.iter().map(|b| b.0.as_str()).collect();
+            match t {
+                5_000..15_000 => {
+                    assert_eq!(names, ["lock", "sync"]);
+                    let a = &model.activity.as_ref().unwrap().0;
+                    assert_eq!(a.state, "running");
+                    assert_eq!(
+                        a.pct,
+                        Some(if t < 7000 {
+                            25
+                        } else if t < 9000 {
+                            55
+                        } else {
+                            78
+                        })
+                    );
+                }
+                15_000..20_000 => {
+                    assert_eq!(names, ["lock", "bell"]);
+                    let a = &model.activity.as_ref().unwrap().0;
+                    assert_eq!(a.state, "waiting");
+                    assert_eq!(a.label, "Approve deploy?");
+                    assert_eq!(a.pct, None);
+                    assert_eq!(model.metrics["sys.cpu"], "82");
+                }
+                _ => {
+                    assert_eq!(names, ["lock"]);
+                    assert!(model.activity.is_none());
+                }
+            }
+            assert_eq!(
+                model
+                    .overlay
+                    .as_ref()
+                    .map(|(o, _)| (o.level.as_str(), o.text.as_str())),
+                match t {
+                    20_000..22_000 => Some(("warn", "Scratch disk 92%")),
+                    22_000..24_000 => Some(("ok", "Archive verified")),
+                    _ => None,
+                }
+            );
+            assert_eq!(
+                model.log.len(),
+                1 + usize::from(t >= 20_000) + usize::from(t >= 22_000)
+            );
+        }
+    }
+
     #[test]
     fn pulse_model_tracks_activity_fallback_expiry_and_disconnect() {
         let mut model = PulseModel::new(None);
@@ -1174,5 +1596,75 @@ mod tests {
         assert!(!hot_blink_hidden(Duration::from_millis(640), false));
         assert!(hot_blink_hidden(Duration::from_millis(700), false));
         assert!(!hot_blink_hidden(Duration::from_millis(700), true));
+    }
+    #[test]
+    fn shared_legacy_progress_cases() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/progress.json");
+        if !path.exists() {
+            return;
+        }
+        type Case = (BTreeMap<String, String>, String, Option<u8>, String);
+        let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for (metrics, label, pct, state) in cases {
+            let row = activity_from_raw_metrics(&metrics).unwrap();
+            assert_eq!((row.label, row.pct, row.state), (label, pct, state));
+        }
+    }
+    #[tokio::test]
+    async fn empty_or_malformed_blocks_do_not_renew_liveness() {
+        use tokio::io::AsyncWriteExt;
+        let (tx, _rx) = mpsc::channel(2);
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await
+            .unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                if peer
+                    .write_all(b"\n: ping\n\nevent: state\ndata: bad\n\n")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_events(stream, &tx, Duration::from_millis(120)),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        task.await.unwrap();
+        assert!(dispatch_sse("heartbeat", "123", &tx).await);
+        assert!(!dispatch_sse("heartbeat", "invalid", &tx).await);
+        assert!(dispatch_sse("log", "[]", &tx).await);
+    }
+
+    #[tokio::test]
+    async fn fragmented_sse_and_invalid_responses() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut response=b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
+        for b in b"event: log\ndata: []\n\n" {
+            response.extend_from_slice(b"1\r\n");
+            response.push(*b);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\n\r\n");
+        read_events(response.as_slice(), &tx, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(SseMsg::Log(_))));
+        for code in [302, 400, 503] {
+            let raw = format!("HTTP/1.1 {code} Bad\r\nContent-Type: text/event-stream\r\n\r\n");
+            assert!(
+                read_events(raw.as_bytes(), &tx, Duration::from_secs(1))
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

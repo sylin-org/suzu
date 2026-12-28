@@ -1,5 +1,6 @@
 //! Silicon-fingerprinted firmware flashing helpers and progress reporting.
 
+mod esp_image;
 pub mod esp_slip;
 pub mod rp2040_uf2;
 
@@ -192,12 +193,21 @@ pub fn verify_fingerprint(spec: &BoardSpec, fp: &ChipFingerprint) -> Result<()> 
     Ok(())
 }
 
+pub(super) fn validate_filename(spec: &BoardSpec) -> Result<()> {
+    for part in [&spec.firmware, &spec.id] {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['/', '\\', ':']) {
+            bail!("unsafe firmware path component {part:?}");
+        }
+    }
+    Ok(())
+}
+
 /// Load firmware binary bytes in precedence order:
 /// 1. Explicit `--firmware-dir` (`<dir>/<firmware>` or `<dir>/<id>/<firmware>`).
 /// 2. Board's runtime overlay folder (`spec.source_dir`, for drop-in `devices/` packs).
 /// 3. Compiled-in embedded firmware bytes.
-/// 4. Local repo fallback (`./devices/<id>/<firmware>`).
 pub fn load_firmware_bytes(spec: &BoardSpec, firmware_dir: Option<&Path>) -> Result<Vec<u8>> {
+    validate_filename(spec)?;
     let path = match firmware_dir {
         Some(dir) => {
             let direct = dir.join(&spec.firmware);
@@ -223,8 +233,13 @@ pub fn load_firmware_bytes(spec: &BoardSpec, firmware_dir: Option<&Path>) -> Res
                     }
                     return Ok(bytes);
                 }
+                bail!(
+                    "missing image for overlay board {} at {}",
+                    spec.id,
+                    overlay_fw.display()
+                );
             }
-            if let Some(embedded) = embedded_firmware_bytes(&spec.firmware) {
+            if let Some(embedded) = embedded_firmware_bytes(&spec.id, &spec.firmware) {
                 if embedded.is_empty() {
                     bail!(
                         "embedded firmware image '{}' for board '{}' is empty",
@@ -234,7 +249,11 @@ pub fn load_firmware_bytes(spec: &BoardSpec, firmware_dir: Option<&Path>) -> Res
                 }
                 return Ok(embedded.to_vec());
             }
-            Path::new("devices").join(&spec.id).join(&spec.firmware)
+            bail!(
+                "missing embedded firmware for {}: {}",
+                spec.id,
+                spec.firmware
+            )
         }
     };
     if !path.exists() {
@@ -335,10 +354,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut payload = vec![0u8; 512];
-        payload[0..4].copy_from_slice(&rp2040_uf2::UF2_MAGIC_START0.to_le_bytes());
-        payload[4..8].copy_from_slice(&rp2040_uf2::UF2_MAGIC_START1.to_le_bytes());
-
+        let payload = load_firmware_bytes(rp2040, None).unwrap();
         let outcome = flash_board(dir.path(), rp2040, &payload, &mut |_| {}).unwrap();
         match outcome {
             FlashOutcome::Rp2040Uf2(info) => {
@@ -389,7 +405,8 @@ id = "custom-display"
 name = "Custom Display"
 vid_pid = ["303a:1001"]
 flash_method = "esp-slip"
-chip_magic = "0x000007c6"
+chip_magic = "0xfff0c101"
+flash_offset = "0x0"
 firmware = "custom-display.bin"
 firmware_version = "0.1.0"
 default_want = ["host.", "sys."]
@@ -399,11 +416,12 @@ faces = ["default"]
 "#,
         )
         .unwrap();
-        std::fs::write(board_dir.join("custom-display.bin"), b"\xe9overlay-bin").unwrap();
+        let image = embedded_firmware_bytes("esp8266-oled", "esp8266-oled.bin").unwrap();
+        std::fs::write(board_dir.join("custom-display.bin"), image).unwrap();
 
         let manifest = BoardManifest::embedded().with_overlay_dirs(&[dir.path().to_path_buf()]);
         let spec = manifest.by_id("custom-display").unwrap();
         let bytes = load_firmware_bytes(spec, None).unwrap();
-        assert_eq!(bytes, b"\xe9overlay-bin");
+        assert!(bytes == image);
     }
 }

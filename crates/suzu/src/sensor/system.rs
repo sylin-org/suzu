@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use sysinfo::{Disks, System};
 use tokio::sync::watch;
 
-use crate::config::AlertsConfig;
+use crate::config::{AlertsConfig, DiskTarget};
 use crate::sensor::alerts::ThresholdMonitor;
 use crate::snapshot::SnapshotStore;
 
@@ -25,13 +25,13 @@ pub struct SystemSample {
 pub struct SystemProbe {
     sys: System,
     disks: Disks,
-    disk_mount: String,
+    disk_target: DiskTarget,
     last_disk_refresh: Option<Instant>,
     cached_disk: Option<u8>,
 }
 
 impl SystemProbe {
-    pub fn new_primed(disk_mount: String) -> Self {
+    pub fn new_primed(disk_target: DiskTarget) -> Self {
         gpu::ensure_watcher_started();
         let mut sys = System::new();
         sys.refresh_cpu_usage();
@@ -40,7 +40,7 @@ impl SystemProbe {
         Self {
             sys,
             disks,
-            disk_mount,
+            disk_target,
             last_disk_refresh: None,
             cached_disk: None,
         }
@@ -80,7 +80,7 @@ impl SystemProbe {
                     )
                 })
                 .collect();
-            self.cached_disk = select_disk_usage(&mounts, &self.disk_mount);
+            self.cached_disk = select_disk_usage(&mounts, &self.disk_target);
             self.last_disk_refresh = Some(now);
         }
         let disk = self.cached_disk;
@@ -103,21 +103,27 @@ fn is_readonly_image_fs(fs: &str) -> bool {
     )
 }
 
-/// Compute disk usage percentage for the explicitly selected filesystem mount point.
+/// An explicit mount must be present. Only automatic selection may fall back.
 /// On immutable Linux systems where `/` is a read-only image mount (`composefs`/`overlay`/
 /// `squashfs` with 0 available space), falls back to `/var` → `/sysroot` → `/home` → largest
 /// real filesystem so `sys.disk` never falsely reports 100%.
 pub(crate) fn select_disk_usage(
     mounts: &[(String, String, u64, u64)],
-    target_mount: &str,
+    target: &DiskTarget,
 ) -> Option<u8> {
-    let norm_target = normalize_mount(target_mount);
+    let norm_target = normalize_mount(&target.mount);
     let exact = mounts
         .iter()
         .find(|(m, _, total, _)| *total > 0 && normalize_mount(m) == norm_target);
 
     let chosen = match exact {
-        Some(entry) if norm_target == "/" && is_readonly_image_fs(&entry.1) && entry.3 == 0 => {
+        None if target.explicit => return None,
+        Some(entry)
+            if !target.explicit
+                && norm_target == "/"
+                && is_readonly_image_fs(&entry.1)
+                && entry.3 == 0 =>
+        {
             ["/var", "/sysroot", "/home"]
                 .iter()
                 .find_map(|cand| {
@@ -164,14 +170,36 @@ fn normalize_mount(m: &str) -> String {
     }
 }
 
+fn publish_sample(store: &SnapshotStore, s: &SystemSample, hot: Option<&str>, had_gpu: &mut bool) {
+    let [cpu, mem, disk, gpu] = [s.cpu, s.mem, s.disk, s.gpu].map(|v| v.map(|n| n.to_string()));
+    let mut updates = vec![("sys.disk", disk.as_deref()), ("sys.hot", hot)];
+    if cpu.is_some() {
+        updates.push(("sys.cpu", cpu.as_deref()));
+    }
+    if mem.is_some() {
+        updates.push(("sys.mem", mem.as_deref()));
+    }
+    // Withdraw our last GPU reading on loss, leaving producer-only hosts alone.
+    if gpu.is_some() || *had_gpu {
+        updates.push(("sys.gpu", gpu.as_deref()));
+    }
+    match store.publish_sample_at(&updates, Instant::now()) {
+        Ok(_) => *had_gpu = gpu.is_some(),
+        Err(reason) => eprintln!("suzu: sample publication failed: {reason}"),
+    }
+}
+
 pub async fn run(
     store: SnapshotStore,
     interval: Duration,
-    disk_mount: String,
+    disk_target: DiskTarget,
     alerts: AlertsConfig,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut probe = SystemProbe::new_primed(disk_mount);
+    let mut probe = tokio::task::spawn_blocking(move || SystemProbe::new_primed(disk_target))
+        .await
+        .expect("sensor initialization failed");
+    let mut had_gpu = false;
     let mut monitor = ThresholdMonitor::new(alerts);
     // Wait one short prime window before publishing the first real CPU delta.
     tokio::select! {
@@ -184,27 +212,13 @@ pub async fn run(
     loop {
         tokio::select! {
             _ = ticker.tick() => {
-                let s = probe.sample();
-                if let Some(v) = s.cpu {
-                    let _ = store.set("sys.cpu", &v.to_string());
-                }
-                if let Some(v) = s.mem {
-                    let _ = store.set("sys.mem", &v.to_string());
-                }
-                if let Some(v) = s.disk {
-                    let _ = store.set("sys.disk", &v.to_string());
-                }
-                if let Some(v) = s.gpu {
-                    let _ = store.set("sys.gpu", &v.to_string());
-                }
-                match monitor.evaluate(&s) {
-                    Some(hot) => {
-                        let _ = store.set("sys.hot", &hot);
-                    }
-                    None => {
-                        let _ = store.del("sys.hot");
-                    }
-                }
+                let (next,s) = tokio::task::spawn_blocking(move ||{
+                    let sample = probe.sample();
+                    (probe,sample)
+                }).await.expect("sensor sampling failed");
+                probe=next;
+                let hot=monitor.evaluate(&s);
+                publish_sample(&store,&s,hot.as_deref(),&mut had_gpu);
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
@@ -326,6 +340,28 @@ mod gpu {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+enum Observation {
+    Fresh(Option<u8>),
+    Cached(Option<u8>),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cached_probe(
+    last: &mut Option<(Instant, Option<u8>)>,
+    now: Instant,
+    query: impl FnOnce() -> Option<u8>,
+) -> Observation {
+    if let Some((at, value)) = *last
+        && now.saturating_duration_since(at) < Duration::from_secs(1)
+    {
+        return Observation::Cached(value);
+    }
+    let value = query();
+    *last = Some((now, value));
+    Observation::Fresh(value)
+}
+
 #[cfg(target_os = "linux")]
 mod gpu {
     use std::path::{Path, PathBuf};
@@ -336,7 +372,6 @@ mod gpu {
 
     use super::{classify_uevent, parse_gpu_percent};
 
-    const NVIDIA_MIN_INTERVAL: Duration = Duration::from_secs(1);
     const REPROBE_INTERVAL: Duration = Duration::from_secs(10);
     const FAILURE_RESET_THRESHOLD: u8 = 3;
     const NETLINK_KOBJECT_UEVENT: libc::c_int = 15;
@@ -481,17 +516,69 @@ mod gpu {
     }
 
     fn query_nvidia(bin: &Path) -> Option<u8> {
-        let output = Command::new(bin)
-            .args([
-                "--query-gpu=utilization.gpu",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--query-gpu=utilization.gpu",
+            "--format=csv,noheader,nounits",
+        ]);
+        run_probe(&mut cmd, Duration::from_millis(500))
+    }
+
+    fn run_probe(cmd: &mut Command, limit: Duration) -> Option<u8> {
+        use std::io::Read;
+        use std::process::Stdio;
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .ok()?;
-        if !output.status.success() {
-            return None;
+        let deadline = Instant::now() + limit;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    // Only the first few lines of numeric output are needed.
+                    let mut output = String::new();
+                    child
+                        .stdout
+                        .take()?
+                        .take(4096)
+                        .read_to_string(&mut output)
+                        .ok()?;
+                    return parse_gpu_percent(&output);
+                }
+                Ok(Some(_)) => return None,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
         }
-        parse_gpu_percent(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    #[test]
+    fn probe_handles_success_failure_and_deadline() {
+        assert_eq!(
+            run_probe(
+                Command::new("printf").arg("15\\n90"),
+                Duration::from_secs(1)
+            ),
+            Some(90)
+        );
+        assert_eq!(
+            run_probe(&mut Command::new("false"), Duration::from_secs(1)),
+            None
+        );
+        let start = Instant::now();
+        assert_eq!(
+            run_probe(Command::new("sleep").arg("5"), Duration::from_millis(50)),
+            None
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     pub fn capture() -> Option<u8> {
@@ -519,14 +606,9 @@ mod gpu {
                 .filter_map(|raw| parse_gpu_percent(&raw))
                 .max(),
             Some(LinuxGpuSource::Nvidia { bin, last_read }) => {
-                if let Some((at, val)) = *last_read
-                    && now.saturating_duration_since(at) < NVIDIA_MIN_INTERVAL
-                {
-                    val
-                } else {
-                    let val = query_nvidia(bin);
-                    *last_read = Some((now, val));
-                    val
+                match super::cached_probe(last_read, now, || query_nvidia(bin)) {
+                    super::Observation::Cached(value) => return value,
+                    super::Observation::Fresh(value) => value,
                 }
             }
             None => None,
@@ -607,7 +689,11 @@ fn parse_gpu_percent(raw: &str) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{UeventEffects, classify_uevent, parse_gpu_percent, select_disk_usage};
+    use super::{
+        DiskTarget, SnapshotStore, SystemSample, UeventEffects, classify_uevent, parse_gpu_percent,
+        publish_sample, select_disk_usage,
+    };
+    use crate::config::Config;
 
     #[test]
     fn classifies_linux_uevents_for_gpu_and_block_changes() {
@@ -665,21 +751,126 @@ mod tests {
             ("/".into(), "ext4".into(), 100_000, 10_000), // 90% full root SSD
             ("/mnt/media".into(), "ext4".into(), 4_000_000, 3_600_000), // 10% full huge media drive
         ];
-        // Explicitly monitoring `/` picks 90%, NOT the 4 TB media drive!
-        assert_eq!(select_disk_usage(&mounts, "/"), Some(90));
-        // Explicitly monitoring `/mnt/media` (with or without trailing slash) picks 10%.
-        assert_eq!(select_disk_usage(&mounts, "/mnt/media/"), Some(10));
-        // Missing explicit mount falls back cleanly to largest non-empty mount.
-        assert_eq!(select_disk_usage(&mounts, "/missing"), Some(10));
+        let explicit = |path: &str| {
+            Config {
+                disk_mount: Some(path.into()),
+                ..Config::default()
+            }
+            .disk_target()
+        };
+        let automatic = |path: &str| DiskTarget {
+            mount: path.into(),
+            explicit: false,
+        };
+        assert_eq!(select_disk_usage(&mounts, &explicit("/")), Some(90));
+        assert_eq!(
+            select_disk_usage(&mounts, &explicit(" /mnt/media/ ")),
+            Some(10)
+        );
+        assert_eq!(select_disk_usage(&mounts, &explicit("/missing")), None);
+        assert_eq!(select_disk_usage(&mounts, &automatic("/missing")), Some(10));
+        assert!(!explicit("  ").explicit);
 
         // Immutable OSTree / Bluefin: `/` is a 100%-full read-only composefs/overlay,
-        // so selecting `/` automatically falls back to `/var` (36%).
+        // so automatic selection can fall back to /var.
         let bluefin = vec![
             ("/".into(), "overlay".into(), 27_000_000, 0),
             ("/var".into(), "btrfs".into(), 464_000_000, 298_000_000),
             ("/boot".into(), "ext4".into(), 2_000_000, 1_200_000),
         ];
-        assert_eq!(select_disk_usage(&bluefin, "/"), Some(35));
-        assert_eq!(select_disk_usage(&bluefin, "/var"), Some(35));
+        assert_eq!(select_disk_usage(&bluefin, &automatic("/")), Some(35));
+        assert_eq!(select_disk_usage(&bluefin, &explicit("/")), Some(100));
+        assert_eq!(select_disk_usage(&bluefin, &explicit("/var")), Some(35));
+    }
+
+    #[test]
+    fn gpu_loss_withdraws_only_a_previously_sampled_gpu() {
+        let cfg = Config::default();
+        let store = SnapshotStore::new(
+            "test".into(),
+            cfg.ttl_secs.clone(),
+            cfg.overlay_duration(),
+            &cfg.keys,
+        );
+        let mut sample = SystemSample {
+            cpu: Some(20),
+            mem: Some(15),
+            gpu: None,
+            disk: Some(30),
+        };
+        let mut had_gpu = false;
+        store.set("sys.gpu", "producer").unwrap();
+        publish_sample(&store, &sample, None, &mut had_gpu);
+        assert_eq!(store.current().metrics["sys.gpu"], "producer");
+        sample.gpu = Some(92);
+        publish_sample(&store, &sample, Some("gpu"), &mut had_gpu);
+        let snap = store.current();
+        assert_eq!(snap.metrics["sys.gpu"], "92");
+        publish_sample(&store, &sample, Some("gpu"), &mut had_gpu);
+        assert!(std::sync::Arc::ptr_eq(&snap, &store.current()));
+        sample.gpu = None;
+        publish_sample(&store, &sample, None, &mut had_gpu);
+        assert!(!store.current().metrics.contains_key("sys.gpu"));
+        assert!(!store.current().metrics.contains_key("sys.hot"));
+    }
+
+    #[test]
+    fn unavailable_disk_withdraws_old_value_and_recovers_on_remount() {
+        let cfg = Config {
+            disk_mount: Some("/data".into()),
+            ..Config::default()
+        };
+        let store = SnapshotStore::new(
+            "test".into(),
+            cfg.ttl_secs.clone(),
+            cfg.overlay_duration(),
+            &cfg.keys,
+        );
+        let target = cfg.disk_target();
+        for (total, free, expected) in [(100, 5, Some("95")), (0, 0, None), (100, 75, Some("25"))] {
+            let mounts = [
+                ("/data".into(), "ext4".into(), total, free),
+                ("/".into(), "ext4".into(), 500, 100),
+            ];
+            publish_sample(
+                &store,
+                &SystemSample {
+                    disk: select_disk_usage(&mounts, &target),
+                    cpu: None,
+                    mem: None,
+                    gpu: None,
+                },
+                None,
+                &mut false,
+            );
+            assert_eq!(
+                store.current().metrics.get("sys.disk").map(String::as_str),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn cached_misses_do_not_count_as_new_probe_attempts() {
+        use super::{Observation, cached_probe};
+        let now = std::time::Instant::now();
+        for interval in [10, 100, 500] {
+            let mut cache = None;
+            let mut attempts = 0;
+            for ms in (0..3000).step_by(interval) {
+                let observation = cached_probe(
+                    &mut cache,
+                    now + std::time::Duration::from_millis(ms),
+                    || None,
+                );
+                match observation {
+                    Observation::Fresh(v) => {
+                        assert!(v.is_none());
+                        attempts += 1;
+                    }
+                    Observation::Cached(v) => assert!(v.is_none()),
+                }
+            }
+            assert_eq!(attempts, 3);
+        }
     }
 }

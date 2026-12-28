@@ -122,7 +122,7 @@ unsafe extern "system" fn ctrl_handler(
                 // after `SERVICE_STOPPED` is reported in `service_main`.
                 let ctx = unsafe { &*(context as *const CtrlContext) };
                 let handle = ctx.status_handle.load(Ordering::Acquire) as SERVICE_STATUS_HANDLE;
-                report_status(handle, SERVICE_STOP_PENDING, 0, NO_ERROR, 0, 1, 5_000);
+                report_status(handle, SERVICE_STOP_PENDING, 0, NO_ERROR, 0, 1, 300_000);
                 let _ = ctx.shutdown_tx.send(true);
             }
             NO_ERROR
@@ -309,63 +309,110 @@ pub fn reexec_elevated(exe: &Path, args: &str) -> Result<u32> {
 }
 
 /// Query the current state string (`RUNNING`, `STOPPED`, etc.) of a Windows Service.
-pub fn query_service_state(name: &str) -> Option<String> {
+pub fn query_service_state(name: &str) -> Result<Option<String>> {
     // SAFETY: read-only SCM connect + query.
     let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
     if scm.is_null() {
-        return None;
+        bail!(
+            "cannot open service manager: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let name_w = wide_null(name);
     let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_QUERY_STATUS) };
     if svc.is_null() {
+        let code = unsafe { GetLastError() };
         unsafe { CloseServiceHandle(scm) };
-        return None;
+        if code == ERROR_SERVICE_DOES_NOT_EXIST {
+            return Ok(None);
+        }
+        bail!("cannot inspect {name}: Win32 error {code}");
     }
     let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
     let ok = unsafe { QueryServiceStatus(svc, &mut status) };
+    let error = (ok == 0).then(std::io::Error::last_os_error);
     unsafe {
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
     }
-    (ok != 0).then(|| state_name(status.dwCurrentState).to_string())
+    if let Some(err) = error {
+        return Err(err.into());
+    }
+    Ok(Some(state_name(status.dwCurrentState).to_owned()))
 }
 
-/// Stop a Windows Service and wait up to 5 seconds for `SERVICE_STOPPED`.
-pub fn stop_service_and_wait(name: &str) {
+fn wait_for_running(
+    mut poll: impl FnMut() -> Result<u32>,
+    mut pause: impl FnMut(),
+) -> Result<String> {
+    for _ in 0..25 {
+        let state = poll()?;
+        match state {
+            SERVICE_RUNNING => return Ok(state_name(state).to_owned()),
+            SERVICE_START_PENDING | SERVICE_CONTINUE_PENDING => pause(),
+            _ => bail!(
+                "service registered but startup failed (state: {})",
+                state_name(state)
+            ),
+        }
+    }
+    bail!("service registered but startup still pending")
+}
+
+/// Stop a Windows Service and wait up to 300 seconds for `SERVICE_STOPPED`.
+pub fn stop_service_and_wait(name: &str) -> Result<()> {
     let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
     if scm.is_null() {
-        return;
+        bail!(
+            "cannot open service manager: {}",
+            std::io::Error::last_os_error()
+        );
     }
-    let name_w = wide_null(name);
-    let svc = unsafe { OpenServiceW(scm, name_w.as_ptr(), SERVICE_ALL_ACCESS) };
-    if svc.is_null() {
-        unsafe { CloseServiceHandle(scm) };
-        return;
-    }
-    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-    let ok = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) };
-    let err = if ok == 0 {
-        unsafe { GetLastError() }
-    } else {
-        NO_ERROR
-    };
-    if ok != 0 || err != ERROR_SERVICE_NOT_ACTIVE {
-        for _ in 0..25 {
-            if unsafe { QueryServiceStatus(svc, &mut status) } == 0
-                || status.dwCurrentState == SERVICE_STOPPED
-            {
-                break;
+    let svc = unsafe { OpenServiceW(scm, wide_null(name).as_ptr(), SERVICE_ALL_ACCESS) };
+    let result = (|| -> Result<()> {
+        if svc.is_null() {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_SERVICE_DOES_NOT_EXIST {
+                return Ok(());
+            }
+            bail!("cannot inspect {name}: Win32 error {code}");
+        }
+        let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        let mut sent = false;
+        loop {
+            if unsafe { QueryServiceStatus(svc, &mut status) } == 0 {
+                bail!("cannot verify {name}: {}", std::io::Error::last_os_error());
+            }
+            if status.dwCurrentState == SERVICE_STOPPED {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!("timed out waiting for {name} to stop, retaining installation");
+            }
+            if !sent && status.dwCurrentState != SERVICE_STOP_PENDING {
+                if unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) } == 0
+                    && unsafe { GetLastError() } != ERROR_SERVICE_NOT_ACTIVE
+                {
+                    bail!(
+                        "could not request stop for {name}: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+                sent = true;
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-    }
+    })();
     unsafe {
-        CloseServiceHandle(svc);
+        if !svc.is_null() {
+            CloseServiceHandle(svc);
+        }
         CloseServiceHandle(scm);
     }
+    result
 }
 
-/// Create or update the Windows Service, configure description + auto-restart recovery, and start it.
 pub fn install_and_start_service(name: &str, bin_path: &str) -> Result<String> {
     let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
     if scm.is_null() {
@@ -483,29 +530,27 @@ pub fn install_and_start_service(name: &str, bin_path: &str) -> Result<String> {
         }
     }
 
-    let mut final_state = "START_PENDING";
-    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
-    for _ in 0..25 {
-        if unsafe { QueryServiceStatus(svc, &mut status) } != 0 {
-            final_state = state_name(status.dwCurrentState);
-            if status.dwCurrentState == SERVICE_RUNNING {
-                break;
+    let result = wait_for_running(
+        || {
+            let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+            if unsafe { QueryServiceStatus(svc, &mut status) } == 0 {
+                bail!("cannot verify {name}: {}", std::io::Error::last_os_error());
             }
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
+            Ok(status.dwCurrentState)
+        },
+        || std::thread::sleep(Duration::from_millis(200)),
+    );
     unsafe {
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
     }
     let _ = SERVICE_NO_CHANGE;
-    Ok(final_state.to_string())
+    result
 }
 
 /// Stop and delete a Windows Service if present.
 pub fn remove_service(name: &str) -> Result<()> {
-    stop_service_and_wait(name);
+    stop_service_and_wait(name)?;
     let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS) };
     if scm.is_null() {
         let code = unsafe { GetLastError() };
@@ -666,11 +711,25 @@ pub fn write_dashboard_shortcut(target_exe: &Path, shortcut_url: &Path) -> Resul
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    let body = format!(
-        "[InternetShortcut]\r\nURL=http://127.0.0.1:7899/app/\r\nIconFile={}\r\nIconIndex=0\r\n",
-        target_exe.display()
-    );
+    let body = crate::install::windows::dashboard_url(target_exe);
     std::fs::write(shortcut_url, body)
         .with_context(|| format!("failed to write {}", shortcut_url.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    #[test]
+    fn only_confirmed_running_satisfies_start() {
+        for state in [SERVICE_STOPPED, SERVICE_START_PENDING, SERVICE_STOP_PENDING] {
+            assert!(wait_for_running(|| Ok(state), || {}).is_err());
+        }
+        assert!(wait_for_running(|| bail!("denied"), || panic!()).is_err());
+        let mut replies = [SERVICE_START_PENDING, SERVICE_RUNNING].into_iter();
+        assert_eq!(
+            wait_for_running(|| Ok(replies.next().unwrap()), || {}).unwrap(),
+            "RUNNING"
+        );
+    }
 }

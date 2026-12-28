@@ -57,7 +57,7 @@ function pinnedChecksumFor(asset, manifest = checksums) {
     manifest &&
     manifest.binaries &&
     typeof manifest.binaries[asset] === "string" &&
-    manifest.binaries[asset].length === 64
+    /^[a-f0-9]{64}$/i.test(manifest.binaries[asset])
   ) {
     return manifest.binaries[asset].toLowerCase();
   }
@@ -98,17 +98,47 @@ function downloadBuffer(url, redirects = 0) {
   });
 }
 
+function cachedBinary(dest, asset, expected, version = pkg.version) {
+  if (!fs.existsSync(dest)) return false;
+  // Development checkouts have no baked pins. Only reuse a previously verified
+  // download of this exact package version and platform when offline.
+  if (!expected) {
+    const receipt = dest + ".sha256";
+    if (!fs.existsSync(receipt)) return false;
+    const record = JSON.parse(fs.readFileSync(receipt, "utf8"));
+    if (record.version !== version || record.asset !== asset) return false;
+    expected = record.digest;
+  }
+  verifyChecksum(fs.readFileSync(dest), expected, asset);
+  return true;
+}
+
+function replaceFile(dest, data, mode) {
+  const tmp = dest + ".tmp-" + process.pid + "-" + crypto.randomBytes(8).toString("hex");
+  const fd = fs.openSync(tmp, "wx", mode);
+  try {
+    try {
+      fs.writeFileSync(fd, data);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 async function ensureBinary() {
   const target = resolveTarget();
   const dest = path.join(VENDOR_DIR, target.bin);
-  if (fs.existsSync(dest)) {
-    return dest;
-  }
+  const pin = pinnedChecksumFor(target.asset);
+  if (cachedBinary(dest, target.asset, pin)) return dest;
 
   const tag = process.env.SUZU_RELEASE_TAG || `v${pkg.version}`;
   const baseUrl = `https://github.com/${REPO}/releases/download/${tag}`;
 
-  let expected = pinnedChecksumFor(target.asset);
+  let expected = pin;
   let binData;
   if (expected) {
     binData = await downloadBuffer(`${baseUrl}/${target.asset}`);
@@ -133,17 +163,17 @@ async function ensureBinary() {
   verifyChecksum(binData, expected, target.asset);
 
   fs.mkdirSync(VENDOR_DIR, { recursive: true });
-  const tmp = `${dest}.tmp-${process.pid}`;
-  fs.writeFileSync(tmp, binData, { mode: 0o755 });
-  fs.renameSync(tmp, dest);
-  if (process.platform !== "win32") {
-    fs.chmodSync(dest, 0o755);
+  replaceFile(dest, binData, 0o755);
+  if (!pin) {
+    const receipt = { asset: target.asset, version: pkg.version, digest: expected };
+    replaceFile(dest + ".sha256", JSON.stringify(receipt), 0o644);
   }
   return dest;
 }
 
 module.exports = {
   ensureBinary,
+  cachedBinary,
   binaryPath,
   resolveTarget,
   pinnedChecksumFor,

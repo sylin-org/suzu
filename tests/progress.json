@@ -1,0 +1,9 @@
+[
+  [{"progress.pct":"49.5%"}, "TASK", 50, "running"],
+  [{"progress.state":"WAIT"}, "TASK", null, "waiting"],
+  [{"progress.id":"build","progress.pct":"200"}, "build", 100, "running"],
+  [{"progress.label":"x","progress.pct":"1e2"}, "x", null, "running"],
+  [{"progress.backup":"42%"}, "backup", 42, "running"],
+  [{"progress.value":"0"}, "PROGRESS", 0, "running"],
+  [{"progress.backup":"Creating archive"}, "Creating archive", null, "running"]
+]

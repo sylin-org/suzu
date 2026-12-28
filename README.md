@@ -22,13 +22,37 @@ One native binary includes the web app, flasher, and firmware for three boards. 
 
 ## Quick start (no hardware needed)
 
-[Install Suzu](#install) and put `suzu` on your `PATH`. If the background service is already running, skip this first command. Otherwise, start it in a terminal and leave it running.
+**Try Suzu offline.** Run `suzu pulse --demo` or, from the repository root, `cargo run --locked --bin suzu -- pulse --demo`. The 30-second loop shows a backup, rising CPU load, an approval request, alerts, quiet mode and reconnect. It uses sample data without starting a service, reading settings or touching USB. Press `q`, Esc or Ctrl+C to leave.
+
+### Show a real task
+
+[Install Suzu](#install) and put `suzu` on your `PATH`. If the service is already running, use it for your task or [try 0.6 separately](docs/operations.md#try-06-alongside-a-running-service). Otherwise, start one in a terminal.
+
+- **Without USB displays** — Run `suzu serve --no-serial` to skip serial discovery and refuse firmware writes.
+- **With USB displays** — Run `suzu serve`. Suzu can update confirmed ESP displays automatically. If you use other USB adapters, review [port exclusions](docs/operations.md#passive-serial-discovery-safety-ups-zigbee-gps-hosts) first.
+
+Open the [local dashboard](http://127.0.0.1:7899/app/) with `suzu launch` or run `suzu pulse` in a second terminal. Press `q` or `Esc` to leave Pulse.
+
+In a free terminal, wrap a command you already run. For example, in a Rust project run the test suite.
 
 ```sh
-suzu serve
+suzu run tests -- cargo test
 ```
 
-In a second terminal, run `suzu launch` to open the [local dashboard](http://127.0.0.1:7899/app/). Try the Slate, Aurora, Spark, and Focus previews. For a terminal view, run `suzu pulse` and press `q` or `Esc` to exit.
+The command keeps its usual terminal input, output and exit status. Watch Suzu show the task, announce the result briefly and return to host readings. For a check without a project, try `suzu run check -- ping -c 5 127.0.0.1` on Unix or `suzu run check -- ping -n 5 127.0.0.1` on Windows.
+
+A hook can report a wait or percentage under the same task ID. Here’s how a wrapped test run changes on screen.
+
+| What happens | What you see |
+| --- | --- |
+| The command starts | A running activity alongside host readings |
+| A hook sends `suzu progress tests wait Review` | Review takes priority until the task resumes or expires |
+| The producer sends `suzu progress tests 80% Checking` | The same task resumes at 80% |
+| The command exits | A short success or failure alert, then monitoring |
+
+### Try a simulated backup
+
+Use the dashboard to compare the Slate, Aurora, Spark and Focus previews. These updates appear on all connected displays for this service.
 
 With either view open, run these commands **one at a time** in a free terminal. Watch the padlock appear, the backup pause for input, and the completion alert take over. The commands only report status. They leave your files untouched.
 
@@ -45,7 +69,7 @@ To watch a remote server running Suzu over your own SSH connection, run `suzu pu
 
 ## Install
 
-These instructions cover the [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0). Run `suzu --version` to check your binary. If you build from `dev`, see [what changed since 0.5.0](docs/compatibility.md#release-and-development-builds). You can start Suzu from a checkout with `cargo run --locked -- serve`.
+These instructions cover [Suzu 0.6.0](https://github.com/sylin-org/suzu/releases/tag/v0.6.0). Run `suzu --version` to check your binary and `suzu doctor` to compare the CLI and service versions. See the [upgrade notes](docs/compatibility.md#release-and-development-builds) if you already use Suzu.
 
 ### Native executable
 
@@ -73,14 +97,16 @@ Package managers need network access during installation. The [npm launcher](pac
 | --- | --- |
 | Cargo on Windows, Linux, macOS, or FreeBSD | `cargo install suzu` |
 | Homebrew on Linux | `brew install sylin-org/tap/suzu` |
-| npm on Windows or Linux | `npm install -g @sylin-org/suzu` |
+| npm on Windows, Linux or FreeBSD | `npm install -g @sylin-org/suzu` |
 | Run Pulse against an already-running service via npm | `npx @sylin-org/suzu pulse` |
 
-On FreeBSD and macOS, use `cargo install suzu --version 0.5.0` to build that release from source. The development branch also supports [building a FreeBSD x86-64 archive](docs/building.md#release-builds).
+On FreeBSD x86-64, you can also extract `suzu-freebsd-x86_64.tar.gz` and run the included executable. On macOS, build from source with `cargo install suzu`.
 
 ### Optional system setup
 
-Run `suzu install --dry-run` to inspect every change before anything is modified, then run `suzu install` to apply it. From an extracted archive, run `.\suzu.exe` or `./suzu` in place of `suzu`.
+On Guix System, use the [Guix package and Shepherd service](docs/operations.md#guix-system) included in static Linux release archives. For a per-user CLI, run `guix package -f suzu.scm` in the extracted directory.
+
+For the service managers below, run `suzu install --dry-run` to inspect the changes, then run `suzu install` to apply them. From an extracted archive, run `.\suzu.exe` or `./suzu` in place of `suzu`.
 
 | System | What `suzu install` configures |
 | --- | --- |
@@ -102,6 +128,8 @@ Suzu has been tested with USB displays and automatic firmware updates on:
 ## Report tasks, badges, and alerts
 
 ### Tasks and command wrapping
+
+In 0.6, `suzu renew backup` extends a live activity without changing its state, label or percentage. A wrapped task can report `wait` using the wrapper’s ID and send `progress` again to resume.
 
 Reusing the same activity ID updates that task in place. A `wait` state outranks running tasks so an approval prompt or manual check (such as connecting a drive or approving an agent edit) stays visible while the originating tool handles the decision. Long-running tasks expire unless refreshed within 30 seconds. Use `fail` to end a task with an error alert, or `clear` to remove it without an alert.
 
@@ -160,29 +188,35 @@ Supported boards are inexpensive off-the-shelf USB modules. You need no solderin
 
 All three boards show progress and badges alongside telemetry. Run `suzu boards` to see firmware versions and their sources, or compare the [bundled versions](docs/compatibility.md#release-and-development-builds).
 
-1. Plug in the board with a USB data cable (if flashing a brand-new RP2040 for the first time, hold BOOT while plugging it in so `RPI-RP2` mounts).
-2. Run `suzu boards` to see supported boards and `suzu list` to see what the running service detects. A `live` display is already running Suzu firmware and ready to use.
-3. For a `candidate` port (or `RPI-RP2` drive), verify the board model and port, then run `suzu setup` interactively or click Flash in `/app/`. Suzu checks the chip fingerprint before writing, though a matching USB serial adapter alone does not verify display wiring.
+1. Use a USB data cable and run the service with serial discovery enabled. Run `suzu boards` to check board support.
+2. **First-time Matrix setup** — Hold BOOT while plugging in the board. Find the mounted `RPI-RP2` drive in the OS and pass it directly to `suzu setup --port E:` on Windows or `suzu setup --port /mnt/rp2` on Linux, substituting its actual drive or mount path. This also works with another serial board attached. The mounted drive does not appear in `suzu list`.
+3. **Serial devices** — Run `suzu list`. A `live` display is ready. For a `candidate` port, verify the board model and port, then run `suzu setup` interactively or click Flash in `/app/`. Suzu checks the chip fingerprint before writing, though a matching USB adapter alone cannot verify display wiring.
 4. Click Identify in `/app/` to blink a live unit, then adjust brightness, rotation, or face. Preferences save to `suzu.toml` on the host, including changes made with physical buttons.
 
-Confirmed Suzu boards auto-update when a newer local firmware image is bundled (disable with `suzu serve --no-auto-update` or `auto_update = false` in `suzu.toml`). For non-interactive flashing, `suzu setup auto` flashes unambiguous candidates without prompting, so unplug unrelated ESP or RP2040 boards first or pass `--port <PORT>`. To inspect a port without writing flash, run `suzu setup --probe-only --port <PORT>` (probing can reset ESP boards).
+Confirmed ESP displays update automatically by default when a newer local firmware image is bundled (disable with `suzu serve --no-auto-update` or `auto_update = false` in `suzu.toml`). Matrix updates require manual selection because BOOTSEL identifies a board family shared by many units. Unplug unrelated boards before using `suzu setup auto`. It can flash unambiguous ESP candidates or a single mounted BOOTSEL drive without prompting. To reboot a Matrix over serial, select its port explicitly with `--port <PORT>`. To inspect a port without writing flash, run `suzu setup --probe-only --port <PORT>` (probing can reset ESP boards).
 
 If USB power stays on after the host shuts down or goes silent for 30 seconds, the display drops into an idle animation while keeping the hostname in RAM until power is lost. See [the hardware guide](docs/hardware.md) for exact buying notes, pinouts, first-time RP2040 flashing, OS USB drivers, and blank-screen recovery.
 
 ## Command reference
+
+The demo, JSON output, health checks and simulator are available in Suzu 0.6.0. Use each command’s `--help` output to check its flags.
 
 Run `suzu --help` to list commands or `suzu <command> --help` for options. Client commands connect to `127.0.0.1:7899` unless you pass `--host <addr>`.
 
 | Task | Commands |
 | --- | --- |
 | Run locally | `serve`, `launch`, `pulse` |
+| Try the offline walkthrough | `suzu pulse --demo` |
+| Read JSON | `suzu state --json`, `suzu log --json`, `suzu list --json`, `suzu boards --json`, `suzu doctor --json` |
+| Check a running service | `suzu health` or `suzu health --json` for a quick probe. `suzu doctor --check` also checks the local installation. |
+| Inspect simulated wire traffic | `suzu validate --simulate` for all packs under `devices/` or `suzu validate devices/my-board --simulate` for one pack |
 | Set up or inspect the host | `install`, `doctor` |
 | Manage displays and packs | `boards`, `list`, `setup`, `validate` |
-| Report work | `progress`, `run` |
+| Report work | `progress`, `run`, `renew` (0.6) |
 | Show status badges | `badge` (`lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`) |
 | Send events | `info`, `ok`, `warn`, `error` |
 | Change or inspect state | `set`, `del`, `quiet`, `state`, `log` |
-| Connect scripts or AI agents | `suzu -` sends a batch from stdin. `suzu mcp` exposes `suzu_cmd` over stdio for MCP clients. |
+| Connect scripts or AI agents | `suzu -` sends a batch from stdin. `suzu mcp` exposes `suzu_cmd` over stdio. Suzu 0.6 also offers read-only `suzu_state`. |
 
 See the [protocol reference](docs/protocol.md#5-producer-commands) for the full command grammar, HTTP/SSE JSON schemas, and MCP configuration.
 
