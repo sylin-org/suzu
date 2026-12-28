@@ -96,16 +96,7 @@ pub(crate) async fn run_stream_with_auto_update<R, W>(
                             buf.clear();
                             continue;
                         }
-                        let line = String::from_utf8_lossy(&buf);
-                        let trimmed = line.trim();
-                        let parsed = if trimmed.is_empty()
-                            || trimmed == "log"
-                            || trimmed.starts_with("log ")
-                        {
-                            None
-                        } else {
-                            protocol::parse_hi(trimmed)
-                        };
+                        let parsed = std::str::from_utf8(&buf).ok().and_then(protocol::parse_hi);
                         buf.clear();
                         if let Some(hi) = parsed {
                             break hi;
@@ -202,14 +193,9 @@ pub(crate) async fn run_stream_with_auto_update<R, W>(
                             buf.clear();
                             continue;
                         }
-                        let line = String::from_utf8_lossy(&buf);
-                        let trimmed = line.trim();
-                        let re_hi = protocol::parse_hi(trimmed).is_some();
-                        let dev_cfg = if re_hi {
-                            None
-                        } else {
-                            protocol::parse_device_cfg(trimmed)
-                        };
+                        let line = std::str::from_utf8(&buf).ok();
+                        let re_hi = line.and_then(protocol::parse_hi).is_some();
+                        let dev_cfg = line.and_then(protocol::parse_device_cfg);
                         buf.clear();
                         if re_hi {
                             let _ = tokio::time::timeout(Duration::from_millis(100),write_frame(&mut writer,&DeviceFrame::Bye,caps.max_line)).await;
@@ -934,6 +920,15 @@ mod tests {
             .await
             .unwrap();
         dev_write.write_all(b"hi missing_fields\n").await.unwrap();
+        // Trimming before validation would hide boot noise at the edges.
+        dev_write
+            .write_all(b"hi chip board 0.1.7\x0c\n")
+            .await
+            .unwrap();
+        dev_write
+            .write_all(b"\xc2\xa0hi chip board dev\n")
+            .await
+            .unwrap();
         dev_write
             .write_all(b"hi esp8266-a1b2c3 esp8266-oled 0rl\x00l\xff|\x03\n")
             .await
@@ -976,6 +971,62 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(devices.inventory().devices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn spliced_hi_cannot_attach_or_reset_a_live_session() {
+        let manager = DeviceManager::new(BoardManifest::embedded());
+        let mut attached = manager.subscribe_attached();
+        let (host, mut peer) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(host);
+        let (_cancel, cancel_rx) = watch::channel(false);
+        let task = tokio::spawn(run_stream(
+            reader,
+            writer,
+            "memory".into(),
+            manager.clone(),
+            cancel_rx,
+        ));
+        let hi = b"hi esp8266-a1b2c3 esp8266-oled 0.1.8 counted=1 evtms=1 max=128\r\n";
+        peer.write_all(&hi[..32]).await.unwrap();
+        tokio::task::yield_now().await;
+        peer.write_all(hi).await.unwrap();
+        // A bad frame alone must never grant the composer a writer.
+        assert!(
+            timeout(Duration::from_millis(100), attached.recv())
+                .await
+                .is_err()
+        );
+        assert!(manager.inventory().devices.is_empty());
+        peer.write_all(hi).await.unwrap();
+        let handle = timeout(Duration::from_secs(1), attached.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let inv = manager.inventory();
+        assert_eq!(inv.devices.len(), 1);
+        assert_eq!(inv.devices[0].fw_version, "0.1.8");
+        assert!(handle.capabilities.counted && handle.capabilities.evtms);
+        assert!(inv.updates.is_empty());
+
+        // A button report proves that the same worker got past the bad re-hi.
+        peer.write_all(&hi[..32]).await.unwrap();
+        peer.write_all(hi).await.unwrap();
+        peer.write_all(b"cfg rotation 90\n").await.unwrap();
+        let event = timeout(Duration::from_secs(1), manager.next_device_config())
+            .await
+            .unwrap();
+        assert!(manager.is_current(&handle.id, event.generation));
+        assert!(attached.try_recv().is_err());
+        peer.write_all(hi).await.unwrap();
+        timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"bye\n");
+        assert!(manager.inventory().devices.is_empty());
     }
 
     #[tokio::test]

@@ -133,9 +133,13 @@ pub fn parse_hi(line: &str) -> Option<HiMessage> {
 
     let (mut counted, mut evtms) = (false, false);
     for token in parts {
-        let Some((k, v)) = token.split_once('=') else {
-            continue;
-        };
+        // A partial greeting can run into the next one, e.g. "... 0hi chip
+        // board 0.1.8 ...". The version alone looks legal. Bare words after
+        // it invalidate the entire frame, including any plausible suffix.
+        let (k, v) = token.split_once('=')?;
+        if k.is_empty() {
+            return None;
+        }
         match k {
             "entries" => entries = v.parse().ok().filter(|n| (1..=64).contains(n)),
             "key" => key = v.parse().ok().filter(|n| (8..=64).contains(n)),
@@ -333,6 +337,22 @@ mod tests {
         for version in ["dev", "v1.2.3-rc.1+build", "0.1.7"] {
             assert!(parse_hi(&format!("hi chip board {version}")).is_some());
         }
+    }
+
+    #[test]
+    fn rejects_a_partial_announcement_joined_to_the_next_greeting() {
+        let hi = "hi esp8266-a1b2c3 esp8266-oled 0.1.8 counted=1 evtms=1 entries=16 key=32 val=64 max=128 faces=default";
+        assert_eq!(&hi[..32], "hi esp8266-a1b2c3 esp8266-oled 0");
+        // Exercise splits in the identity, version and every capability.
+        for cut in (1..=hi.len()).rev() {
+            let line = format!("{}{hi}\r\n", &hi[..cut]);
+            assert!(parse_hi(&line).is_none(), "accepted splice at {cut}");
+        }
+        assert!(parse_hi("hi a custom dev other-chip other-board 1.2.3").is_none());
+        assert!(parse_hi("hi a custom dev =orphan").is_none());
+        let valid = parse_hi("hi a custom dev future=opaque hi=other want= counted=1").unwrap();
+        assert!(valid.counted);
+        assert_eq!(valid.want, Some(Vec::new()));
     }
 
     #[test]

@@ -69,7 +69,7 @@ To watch a remote server running Suzu over your own SSH connection, run `suzu pu
 
 ## Install
 
-These instructions cover the [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0). Run `suzu --version` to check your binary. The current checkout is [0.6.0-rc.4](docs/compatibility.md#release-and-development-builds). Build it with `cargo build --locked` and use the binary in `target/debug` for both the service and CLI. Run `suzu doctor` to compare their versions.
+These instructions cover the [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0). Run `suzu --version` to check your binary. The current checkout is [0.6.0-rc.5](docs/compatibility.md#release-and-development-builds). Build it with `cargo build --locked` and use the binary in `target/debug` for both the service and CLI. Run `suzu doctor` to compare their versions.
 
 ### Native executable
 
