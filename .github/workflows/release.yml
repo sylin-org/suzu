@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,8 +35,20 @@ jobs:
         target: [linux-x86_64, linux-i686, linux-aarch64, freebsd-x86_64]
     steps:
       - uses: actions/checkout@v4
+      - name: Cache the pinned FreeBSD base archive
+        if: matrix.target == 'freebsd-x86_64'
+        uses: actions/cache@v4
+        with:
+          path: target/freebsd/base.txz
+          key: freebsd-amd64-${{ hashFiles('tools/build_release.py', 'tools/freebsd_sysroot.sh') }}
       - name: Build and package ${{ matrix.target }} (${{ startsWith(matrix.target, 'linux-') && 'static musl' || 'FreeBSD 15' }})
         run: python3 tools/build_release.py --target ${{ matrix.target }} --keep-target --no-docker-cache
+      - name: Check FreeBSD executable and archive
+        if: matrix.target == 'freebsd-x86_64'
+        run: |
+          cd dist
+          readelf -l suzu-freebsd-x86_64 | grep -F '/libexec/ld-elf.so.1'
+          tar -xOzf suzu-freebsd-x86_64.tar.gz suzu-freebsd-x86_64/suzu | cmp - suzu-freebsd-x86_64
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
@@ -44,11 +56,10 @@ jobs:
             dist/suzu-${{ matrix.target }}
             dist/suzu-${{ matrix.target }}.tar.gz
 
-  publish:
-    name: Publish GitHub Release
+  verify:
+    name: Verify release inventory
     needs: [build-windows, build-unix]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v4
       - name: Verify target and version parity
@@ -65,14 +76,37 @@ jobs:
       - name: Verify all release binaries
         run: |
           python3 - <<'PY'
+          import os
           from pathlib import Path
           from tools import publish
           publish.DIST_DIR = Path("release-dist")
           assets = {p.name for p in publish.verify_dist_checksums()}
-          import os
-          publish.verify_release_inventory(os.environ["GITHUB_REF_NAME"], assets)
+          tag = "v" + publish.verify_version_parity()
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              tag = os.environ["GITHUB_REF_NAME"]
+          publish.verify_release_inventory(tag, assets)
           PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-checksums
+          path: release-dist/SHA256SUMS.txt
+          if-no-files-found: error
 
+  publish:
+    name: Publish GitHub Release
+    needs: verify
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+      - name: Recheck verified assets
+        working-directory: release-dist
+        run: sha256sum --check --strict SHA256SUMS.txt
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

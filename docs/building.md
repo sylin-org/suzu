@@ -45,7 +45,9 @@ The release wrappers require Python 3.10+. Windows builds use MSVC, while Linux 
 
 ### 2. Build release binaries and clean `target/`
 
-Suzu 0.6 adds `freebsd-x86_64` to both `fleet` and `all` through a cached Docker builder with `clang`, `lld`, and the official FreeBSD 15.0 amd64 sysroot. Cross-compilation runs on the build machine. The first build downloads `base.txz` from the FreeBSD archive and checks its pinned SHA-256 before extraction. Only the finished executable needs to reach the target. The tagged `v0.5.0` scripts build Windows and Linux targets only.
+Both `fleet` and `all` include `freebsd-x86_64`. Docker runs `clang` and `lld` with the FreeBSD 15.1 amd64 sysroot. The builder tries the FreeBSD download site, the University of Waterloo mirror, then the FreeBSD archive. Each source must supply the same `base.txz`. Every build checks the pinned SHA-256, including on cache hits, and extracts a fresh sysroot. Only the finished executable needs to reach the target.
+
+To update the pin, change `FREEBSD_RELEASE` and `FREEBSD_BASE_SHA256` together in [the builder](../tools/build_release.py) using the `base.txz` entry in the [amd64 MANIFEST](https://download.freebsd.org/releases/amd64/15.1-RELEASE/MANIFEST) for the chosen release. Run the [Release workflow](../.github/workflows/release.yml) on a branch to check the builds, the FreeBSD loader and archive, and the complete release inventory. Only matching version tags publish a GitHub release.
 
 The build scripts stage binaries, archives, and `SHA256SUMS.txt` in `dist/`, and they clean `target/` by default. Pass `-KeepTarget` or `--keep-target` to keep it, `-CleanOnly` or `--clean-only` to only clean, and `-PurgeCaches` or `--purge-caches` to clear build caches too.
 
