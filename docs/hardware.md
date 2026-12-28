@@ -6,7 +6,7 @@ Suzu includes the flasher and all three firmware images. Save any project or fil
 
 ## Supported boards and buying guide
 
-Run `suzu boards` to see available firmware versions and any local overlays. The [firmware table](compatibility.md#release-and-development-builds) compares the 0.5.0 release with the development branch.
+Run `suzu boards` to see available firmware versions and any local overlays. The [firmware table](compatibility.md#release-and-development-builds) compares versions 0.5.0 and 0.6.0.
 
 ### `esp8266-oled` (ESP8266 128×64 OLED)
 

@@ -4,7 +4,7 @@ Suzu shows live system metrics (CPU, memory, disk, optional GPU), active tasks, 
 
 ## Install and monitor a host
 
-The launcher requires Node.js 18 or later. Version 0.5.0 supports Windows x64 and Linux x64, ia32 (32-bit x86), and arm64. On FreeBSD, install Suzu 0.5.0 from source with `cargo install suzu --version 0.5.0`. The development launcher also recognizes FreeBSD x64 and requires a matching release binary.
+The launcher requires Node.js 18 or later. Version 0.6.0 supports Windows x64, FreeBSD x64, and Linux x64, ia32 (32-bit x86) and arm64.
 
 ```sh
 npm install -g @sylin-org/suzu

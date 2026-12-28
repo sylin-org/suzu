@@ -22,14 +22,14 @@ One native binary includes the web app, flasher, and firmware for three boards. 
 
 ## Quick start (no hardware needed)
 
-**Try the current checkout offline.** Run `suzu pulse --demo` or, from the repository root, `cargo run --locked --bin suzu -- pulse --demo`. The 30-second loop shows a backup, rising CPU load, an approval request, alerts, quiet mode and reconnect. It uses sample data without starting a service, reading settings or touching USB. Press `q`, Esc or Ctrl+C to leave.
+**Try Suzu offline.** Run `suzu pulse --demo` or, from the repository root, `cargo run --locked --bin suzu -- pulse --demo`. The 30-second loop shows a backup, rising CPU load, an approval request, alerts, quiet mode and reconnect. It uses sample data without starting a service, reading settings or touching USB. Press `q`, Esc or Ctrl+C to leave.
 
 ### Show a real task
 
 [Install Suzu](#install) and put `suzu` on your `PATH`. If the service is already running, use it for your task or [try 0.6 separately](docs/operations.md#try-06-alongside-a-running-service). Otherwise, start one in a terminal.
 
-- **0.6 release candidate** — Run `suzu serve --no-serial` for a software-only session. It skips serial discovery and refuses firmware writes. Use `suzu serve` when you want USB displays.
-- **Published 0.5.0** — Run `suzu serve`. This version opens matching serial ports and can update confirmed boards. If you use other USB adapters, review [port exclusions](docs/operations.md#passive-serial-discovery-safety-ups-zigbee-gps-hosts) first.
+- **Without USB displays** — Run `suzu serve --no-serial` to skip serial discovery and refuse firmware writes.
+- **With USB displays** — Run `suzu serve`. Suzu can update confirmed ESP displays automatically. If you use other USB adapters, review [port exclusions](docs/operations.md#passive-serial-discovery-safety-ups-zigbee-gps-hosts) first.
 
 Open the [local dashboard](http://127.0.0.1:7899/app/) with `suzu launch` or run `suzu pulse` in a second terminal. Press `q` or `Esc` to leave Pulse.
 
@@ -41,7 +41,7 @@ suzu run tests -- cargo test
 
 The command keeps its usual terminal input, output and exit status. Watch Suzu show the task, announce the result briefly and return to host readings. For a check without a project, try `suzu run check -- ping -c 5 127.0.0.1` on Unix or `suzu run check -- ping -n 5 127.0.0.1` on Windows.
 
-With the 0.6 candidate, a hook can report a wait or percentage under the same task ID. Here’s how a wrapped test run changes on screen.
+A hook can report a wait or percentage under the same task ID. Here’s how a wrapped test run changes on screen.
 
 | What happens | What you see |
 | --- | --- |
@@ -69,7 +69,7 @@ To watch a remote server running Suzu over your own SSH connection, run `suzu pu
 
 ## Install
 
-These instructions cover the [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0). Run `suzu --version` to check your binary. The current checkout is [0.6.0-rc.5](docs/compatibility.md#release-and-development-builds). Build it with `cargo build --locked` and use the binary in `target/debug` for both the service and CLI. Run `suzu doctor` to compare their versions.
+These instructions cover [Suzu 0.6.0](https://github.com/sylin-org/suzu/releases/tag/v0.6.0). Run `suzu --version` to check your binary and `suzu doctor` to compare the CLI and service versions. See the [upgrade notes](docs/compatibility.md#release-and-development-builds) if you already use Suzu.
 
 ### Native executable
 
@@ -97,14 +97,14 @@ Package managers need network access during installation. The [npm launcher](pac
 | --- | --- |
 | Cargo on Windows, Linux, macOS, or FreeBSD | `cargo install suzu` |
 | Homebrew on Linux | `brew install sylin-org/tap/suzu` |
-| npm on Windows or Linux | `npm install -g @sylin-org/suzu` |
+| npm on Windows, Linux or FreeBSD | `npm install -g @sylin-org/suzu` |
 | Run Pulse against an already-running service via npm | `npx @sylin-org/suzu pulse` |
 
-On FreeBSD and macOS, use `cargo install suzu --version 0.5.0` to build that release from source. The development branch also supports [building a FreeBSD x86-64 archive](docs/building.md#release-builds).
+On FreeBSD x86-64, you can also extract `suzu-freebsd-x86_64.tar.gz` and run the included executable. On macOS, build from source with `cargo install suzu`.
 
 ### Optional system setup
 
-On Guix System, use the [Guix package and Shepherd service](docs/operations.md#guix-system) included in static Linux archives built from this branch. For a per-user CLI, run `guix package -f suzu.scm` in the extracted directory.
+On Guix System, use the [Guix package and Shepherd service](docs/operations.md#guix-system) included in static Linux release archives. For a per-user CLI, run `guix package -f suzu.scm` in the extracted directory.
 
 For the service managers below, run `suzu install --dry-run` to inspect the changes, then run `suzu install` to apply them. From an extracted archive, run `.\suzu.exe` or `./suzu` in place of `suzu`.
 
@@ -199,7 +199,7 @@ If USB power stays on after the host shuts down or goes silent for 30 seconds, t
 
 ## Command reference
 
-The demo, JSON output, health checks and simulator require the current source build. Earlier binaries can report the same candidate version. Use the command’s `--help` output to check which flags are available.
+The demo, JSON output, health checks and simulator are available in Suzu 0.6.0. Use each command’s `--help` output to check its flags.
 
 Run `suzu --help` to list commands or `suzu <command> --help` for options. Client commands connect to `127.0.0.1:7899` unless you pass `--host <addr>`.
 
@@ -216,7 +216,7 @@ Run `suzu --help` to list commands or `suzu <command> --help` for options. Clien
 | Show status badges | `badge` (`lock`, `alert`, `bell`, `sync`, `eye`, `bolt`, `heart`, `wrench`) |
 | Send events | `info`, `ok`, `warn`, `error` |
 | Change or inspect state | `set`, `del`, `quiet`, `state`, `log` |
-| Connect scripts or AI agents | `suzu -` sends a batch from stdin. `suzu mcp` exposes `suzu_cmd` over stdio. The 0.6 candidate also offers read-only `suzu_state`. |
+| Connect scripts or AI agents | `suzu -` sends a batch from stdin. `suzu mcp` exposes `suzu_cmd` over stdio. Suzu 0.6 also offers read-only `suzu_state`. |
 
 See the [protocol reference](docs/protocol.md#5-producer-commands) for the full command grammar, HTTP/SSE JSON schemas, and MCP configuration.
 

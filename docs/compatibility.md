@@ -4,9 +4,9 @@ Run `suzu --version` to check the host version and `suzu boards` to see which pa
 
 ## Release and development builds
 
-The [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0) and the current `0.6.0-rc.5` checkout have different command and firmware support. Use `suzu --version` for the CLI and `/api/v1/info` for the running service. The development `suzu doctor` compares both. Earlier post-release checkouts also reported `0.5.0`, so check the embedded firmware when identifying those builds.
+[Suzu 0.6.0](https://github.com/sylin-org/suzu/releases/tag/v0.6.0) updates the CLI, service and all three firmware packs. Run `suzu doctor` to compare the CLI and service versions. Earlier development builds also reported `0.5.0`, so check the embedded firmware when identifying those builds.
 
-| Board | Tagged `v0.5.0` | `0.6.0-rc.5` |
+| Board | Tagged `v0.5.0` | `0.6.0` |
 | --- | --- | --- |
 | `esp8266-oled` | `0.1.6` | `0.1.8` |
 | `esp32-tdisplay` | `0.1.9` | `0.1.11` |
@@ -22,7 +22,7 @@ When moving from 0.5.0 to 0.6, check these changes.
 - **GPU sampling.** When a previously reporting GPU disappears, its sensor reading clears on the next unsuccessful sample.
 - **Disk selection.** A missing explicit `disk_mount` now withdraws `sys.disk` until it returns. Omit `disk_mount` for automatic selection and fallback.
 - **Badges.** Remove per-command `--ttl` or `ttl=` overrides from scripts. Use `suzu badge lock` to activate or renew a badge. Set one shared lifetime with `"badge."` under `[ttl_secs]` in [configuration](configuration.md#expiry-and-preferences). The default is 600 seconds. The service now reserves `badge.active` for display updates.
-- **FreeBSD.** For 0.5.0, install from source with `cargo install suzu --version 0.5.0`. The development branch adds a [FreeBSD x86-64 build target](building.md#release-builds) and npm launcher support. The launcher needs a matching binary in the GitHub release.
+- **FreeBSD.** Version 0.6.0 includes a [FreeBSD x86-64 archive](building.md#release-builds) and npm launcher support. For 0.5.0, install from source with `cargo install suzu --version 0.5.0`.
 
 ### Candidate verification
 

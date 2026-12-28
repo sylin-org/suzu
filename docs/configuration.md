@@ -59,7 +59,7 @@ Suzu treats `overlay`, `overlayfs`, `composefs`, `squashfs`, `erofs` and `iso966
 
 ## Readings and alerts
 
-- `sample_ms` defaults to 1000 and is clamped to 250 to 60000 milliseconds. Suzu refreshes disk usage roughly every 10 seconds. Development builds on Linux also refresh after block device events. GPU readings depend on Windows performance counters or Linux driver support, including optional `nvidia-smi`.
+- `sample_ms` defaults to 1000 and is clamped to 250 to 60000 milliseconds. Suzu refreshes disk usage roughly every 10 seconds. On Linux, Suzu 0.6 also refreshes after block device events. GPU readings depend on Windows performance counters or Linux driver support, including optional `nvidia-smi`.
 - The sample interval must be shorter than each effective system metric TTL. With alerts enabled, each threshold must be 1–100 and greater than the hysteresis setting. All four thresholds default to 90%. Once a reading hits or passes its threshold, it immediately sets a hot indicator. With 5 percentage points of hysteresis, a 90% threshold clears at 85% or below (in the example above, disk usage clears at 80%).
 - Set `enabled = false` under `[alerts]` to disable threshold indicators. The older `hold_secs` and `cooldown_secs` fields still parse but have had no effect since 0.4.0; scripts can still send explicit timed events.
 - `overlay_secs` sets the event duration for the host, browser, and Pulse from 1 to 60 seconds. Current USB firmware receives the time remaining. Older firmware displays each event for 6 seconds.

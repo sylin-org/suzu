@@ -45,7 +45,7 @@ The release wrappers require Python 3.10+. Windows builds use MSVC, while Linux 
 
 ### 2. Build release binaries and clean `target/`
 
-The examples below use the development branch. It adds `freebsd-x86_64` to both `fleet` and `all` through a cached Docker builder with `clang`, `lld`, and the official FreeBSD 15.0 amd64 sysroot. Cross-compilation runs on the build machine. The first build downloads `base.txz` from the FreeBSD archive and checks its pinned SHA-256 before extraction. Only the finished executable needs to reach the target. The tagged `v0.5.0` scripts build Windows and Linux targets only.
+Suzu 0.6 adds `freebsd-x86_64` to both `fleet` and `all` through a cached Docker builder with `clang`, `lld`, and the official FreeBSD 15.0 amd64 sysroot. Cross-compilation runs on the build machine. The first build downloads `base.txz` from the FreeBSD archive and checks its pinned SHA-256 before extraction. Only the finished executable needs to reach the target. The tagged `v0.5.0` scripts build Windows and Linux targets only.
 
 The build scripts stage binaries, archives, and `SHA256SUMS.txt` in `dist/`, and they clean `target/` by default. Pass `-KeepTarget` or `--keep-target` to keep it, `-CleanOnly` or `--clean-only` to only clean, and `-PurgeCaches` or `--purge-caches` to clear build caches too.
 

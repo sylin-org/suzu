@@ -28,7 +28,7 @@ On platforms managed by `suzu install`, run `suzu install --dry-run` to see whic
 
 ### Guix System
 
-Verify and extract the Linux archive for your architecture. Archives built from this branch include `suzu.scm` beside the executable and USB rules. Guix packages the executable directly. It may download its own build tools and profile dependencies. Suzu needs no Rust toolchain or network access on the target.
+Verify and extract the Linux archive for your architecture. Suzu 0.6 archives include `suzu.scm` beside the executable and USB rules. Guix packages the executable directly. It may download its own build tools and profile dependencies. Suzu needs no Rust toolchain or network access on the target.
 
 **Per-user install.** From the extracted directory, run `guix package -f suzu.scm`, then `suzu serve`. This uses your existing USB permissions. Use `--no-serial` for a software-only session. Remove the package with `guix package -r suzu`.
 
@@ -113,7 +113,7 @@ In an empty directory, create `trial.toml` with one line.
 listen = "127.0.0.1:7900"
 ```
 
-Start `suzu serve --config trial.toml --no-serial` using the development binary. Open [the trial dashboard](http://127.0.0.1:7900/app/) and use that same binary in a second terminal. Pass the trial address to every client command so the installed service keeps its own state.
+Start `suzu serve --config trial.toml --no-serial` using the 0.6 binary. Open [the trial dashboard](http://127.0.0.1:7900/app/) and use that same binary in a second terminal. Pass the trial address to every client command so the installed service keeps its own state.
 
 ```sh
 suzu --host 127.0.0.1:7900 progress trial wait "Ready for review"
