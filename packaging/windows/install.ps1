@@ -19,6 +19,7 @@ zip) or online by downloading the verified binary from GitHub Releases.
 [CmdletBinding()]
 param(
     [string]$Binary = '',
+    [string]$PreviousBinary = '',
     [string]$Version = 'latest',
     [switch]$AutoStart,
     [switch]$NoShortcut,
@@ -89,26 +90,151 @@ function Install-StartMenuShortcut([string]$ExePath, [string]$LinkPath) {
     }
 }
 
-if ($Uninstall) {
-    Write-Host "==> Uninstalling Suzu..."
-    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        Write-Host "  Removed scheduled task '$TaskName'"
-    }
-    if (Test-Path $ShortcutPath) {
-        Remove-Item -Force $ShortcutPath -ErrorAction SilentlyContinue
-        Write-Host "  Removed Start Menu shortcut"
-    }
-    Get-Process -Name suzu -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    if (Test-Path $InstallDir) {
-        Remove-Item -Recurse -Force $InstallDir
-    }
-    Remove-FromUserPath $InstallDir
-    Write-Host "==> Suzu removed."
-    exit 0
+function Get-OwnedTask {
+    $task = Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($task -and (@($task.Actions).Count -ne 1 -or $task.Actions[0].Execute -ine $DestExe -or
+        $task.Actions[0].Arguments -ine 'serve')) { throw "Unrecognized $TaskName task." }
+    return $task
 }
 
+function Assert-OwnedFile($File,$Hash,$Original) {
+    if (!(Test-Path -LiteralPath $File)) { return }
+    $actual = (Get-FileHash -LiteralPath $File).Hash
+    if ($Hash -and $Hash -eq $actual) { return }
+    if ($Original -and (Test-Path -LiteralPath $Original -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $Original).Hash -eq $actual) { return }
+    throw 'Unrecognized executable. For legacy installations supply the matching original with -PreviousBinary.'
+}
+
+function Get-OwnedProcess {
+    Get-Process -Name suzu -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $DestExe }
+}
+
+function Send-SuzuInterrupt([int]$ProcessId) {
+    # CTRL_C_EVENT is console-wide. Only signal an isolated task console.
+    $code = @'
+$ErrorActionPreference='Stop'
+Add-Type -Namespace Suzu -Name Ctrl -MemberDefinition @"
+[DllImport("kernel32.dll")] public static extern bool FreeConsole();
+[DllImport("kernel32.dll")] public static extern bool AttachConsole(uint pid);
+[DllImport("kernel32.dll")] public static extern uint GetConsoleProcessList([Out] uint[] ids, uint size);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool ignore);
+[DllImport("kernel32.dll")] public static extern bool GenerateConsoleCtrlEvent(uint evt, uint group);
+"@
+$targetId=__PID__
+[void][Suzu.Ctrl]::FreeConsole()
+if (![Suzu.Ctrl]::AttachConsole($targetId)) { exit 1 }
+try {
+    $ids=[uint32[]]::new(3)
+    if ([Suzu.Ctrl]::GetConsoleProcessList($ids,3) -ne 2 -or $ids -notcontains $targetId -or $ids -notcontains $PID) { exit 2 }
+    if (![Suzu.Ctrl]::SetConsoleCtrlHandler([IntPtr]::Zero,$true)) { exit 3 }
+    if (![Suzu.Ctrl]::GenerateConsoleCtrlEvent(0,0)) { exit 4 }
+    Start-Sleep -Milliseconds 250
+} finally { [void][Suzu.Ctrl]::FreeConsole() }
+'@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code.Replace('__PID__', "$ProcessId")))
+    $helper = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -EncodedCommand $encoded"
+    if (!$helper.WaitForExit(15000) -or $helper.ExitCode) { throw 'Cannot safely signal this console. Stop the installed Suzu with Ctrl+C and retry.' }
+}
+
+function Stop-OwnedServer($Task) {
+    $running = @(Get-OwnedProcess)
+    if (!$running.Count) { return }
+    if ($running.Count -ne 1 -or !$Task -or $Task.State -ne 'Running') { throw 'Close the per-user Suzu process with Ctrl+C first.' }
+    $p = $running[0]
+    $command = (Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)").CommandLine
+    if ($command -notmatch ('^"?' + [regex]::Escape($DestExe) + '"?\s+serve\s*$') -or $p.HasExited) {
+        throw 'The running executable is not the managed task.'
+    }
+    Send-SuzuInterrupt $p.Id
+    if (!$p.WaitForExit(300000) -or @(Get-OwnedProcess).Count) { throw 'Suzu still draining. Executable retained.' }
+}
+
+function Start-VerifiedTask([string]$Version) {
+    $start = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    Start-ScheduledTask -TaskPath '\' -TaskName $TaskName
+    for ($i=0; $i -lt 30; $i++) {
+        Start-Sleep -Seconds 1
+        try {
+            $info = Invoke-RestMethod -Uri 'http://127.0.0.1:7899/api/v1/info' -TimeoutSec 2
+            if ($info.started_at_unix_ms -ge $start -and "suzu $($info.version)" -eq $Version -and
+                $null -ne $info.last_sample_age_ms -and $info.last_sample_age_ms -lt 5000 -and
+                @(Get-OwnedProcess).Count -eq 1 -and (Get-OwnedTask).State -eq 'Running') { return }
+        } catch { continue }
+    }
+    throw 'Scheduled task failed loopback readiness.'
+}
+
+function Read-SuzuVersion($File) {
+    $versionText = & $File --version
+    if ($LASTEXITCODE -ne 0 -or $versionText -notmatch '^suzu \d+\.\d+\.\d+') { throw 'Invalid Suzu binary.' }
+    return $versionText
+}
+
+function Set-InstalledBinary($Source,$Task,[bool]$Start) {
+    $stage = Join-Path $InstallDir ("suzu-new-" + [guid]::NewGuid() + ".exe")
+    $old = "$stage.previous"
+    $resume = $Task -and $Task.State -eq 'Running'
+    $created = $false
+    $changed = $false
+    try {
+        Copy-Item -LiteralPath $Source -Destination $stage
+        $versionText = Read-SuzuVersion $stage
+        Stop-OwnedServer $Task
+        if (Test-Path -LiteralPath $DestExe) { [IO.File]::Replace($stage, $DestExe, $old) }
+        else { [IO.File]::Move($stage, $DestExe) }
+        $changed = $true
+        if ($Start -and !$Task) {
+            $action = New-ScheduledTaskAction -Execute $DestExe -Argument 'serve'
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+            Register-ScheduledTask -TaskPath '\' -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings | Out-Null
+            $created = $true
+        }
+        if ($Start -or $resume) { Start-VerifiedTask $versionText }
+    } catch {
+        if ($changed) {
+            Stop-OwnedServer (Get-OwnedTask)
+            if ($created) { Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm:$false }
+            if (Test-Path -LiteralPath $old) { [IO.File]::Replace($old, $DestExe, "$stage.failed") }
+            else { Remove-Item -LiteralPath $DestExe }
+        }
+        if ($resume -and !(Get-OwnedProcess)) { Start-VerifiedTask (Read-SuzuVersion $DestExe) }
+        throw
+    } finally { Remove-Item -LiteralPath $stage,"$stage.failed" -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+}
+
+$Receipt = Join-Path $InstallDir 'suzu-install.json'
+foreach ($item in @($InstallDir,$DestExe,$Receipt,$ShortcutPath)) {
+    if ((Test-Path -LiteralPath $item) -and ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing linked path $item"
+    }
+}
+$known = $null
+if (Test-Path -LiteralPath $Receipt) {
+    $known = Get-Content -LiteralPath $Receipt -Raw | ConvertFrom-Json
+    if ($known.owner -ne 'suzu-user-install' -or $known.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Unrecognized installation receipt.' }
+}
+$task = Get-OwnedTask
+if (!$PreviousBinary) { $PreviousBinary = if ($Binary) { $Binary } else { Join-Path $PSScriptRoot 'suzu.exe' } }
+Assert-OwnedFile $DestExe $known.sha256 $PreviousBinary
+$ownedLink = $false
+if (Test-Path -LiteralPath $ShortcutPath) {
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($ShortcutPath)
+    $ownedLink = $link.TargetPath -ieq $DestExe -and $link.Arguments -eq 'launch'
+    if (!$ownedLink -and !$NoShortcut -and !$Uninstall) { throw 'Existing shortcut belongs to another installation.' }
+}
+if ($Uninstall) {
+    Stop-OwnedServer $task
+    if ($task) { Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm:$false }
+    if ($ownedLink) { Remove-Item -LiteralPath $ShortcutPath }
+    if (Test-Path -LiteralPath $DestExe) { Remove-Item -LiteralPath $DestExe }
+    if ($known) { Remove-Item -LiteralPath $Receipt }
+    if ((Test-Path -LiteralPath $InstallDir) -and !(Get-ChildItem -LiteralPath $InstallDir -Force)) { [IO.Directory]::Delete($InstallDir) }
+    Remove-FromUserPath $InstallDir
+    return
+}
 $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("suzu-install-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
@@ -144,19 +270,12 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    Copy-Item -Force $srcExe $DestExe
+    Set-InstalledBinary $srcExe $task ([bool]$AutoStart)
+    @{owner='suzu-user-install'; sha256=(Get-FileHash -LiteralPath $DestExe).Hash} |
+        ConvertTo-Json | Set-Content -LiteralPath $Receipt -Encoding UTF8
     Add-ToUserPath $InstallDir
     if (-not $NoShortcut) {
         Install-StartMenuShortcut $DestExe $ShortcutPath
-    }
-
-    if ($AutoStart) {
-        $action = New-ScheduledTaskAction -Execute $DestExe -Argument 'serve'
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
-        Start-ScheduledTask -TaskName $TaskName
-        Write-Host "  Registered and started login task '$TaskName'"
     }
 
     $ver = & $DestExe --version

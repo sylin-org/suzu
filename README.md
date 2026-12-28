@@ -69,11 +69,11 @@ To watch a remote server running Suzu over your own SSH connection, run `suzu pu
 
 ## Install
 
-These instructions cover [Suzu 0.6.0](https://github.com/sylin-org/suzu/releases/tag/v0.6.0). Run `suzu --version` to check your binary and `suzu doctor` to compare the CLI and service versions. See the [upgrade notes](docs/compatibility.md#release-and-development-builds) if you already use Suzu.
+Download the [latest stable release](https://github.com/sylin-org/suzu/releases/latest). Run `suzu --version` to check your binary and `suzu doctor` to compare the CLI and service versions. See the [upgrade notes](docs/compatibility.md#release-and-development-builds) if you already use Suzu.
 
 ### Native executable
 
-Download the [release archive](https://github.com/sylin-org/suzu/releases) for your platform, verify it against `SHA256SUMS.txt` if desired, extract it, and run the binary directly (it works offline too). Put the binary on your `PATH` to use the shorter `suzu` commands below.
+Download the [release archive](https://github.com/sylin-org/suzu/releases) for your platform, verify it against `SHA256SUMS.txt`, extract it, and run the binary directly (it works offline too). Put the binary on your `PATH` to use the shorter `suzu` commands below.
 
 On Windows x86-64, extract `suzu-windows-x86_64.zip` and run it from that folder in PowerShell:
 
@@ -115,7 +115,7 @@ For the service managers below, run `suzu install --dry-run` to inspect the chan
 | FreeBSD | `dialer` group membership and an `rc.d` service (`/usr/local/etc/rc.d/suzu`). |
 | macOS | A per-user LaunchAgent (`~/Library/LaunchAgents/org.sylin.suzu.plist`). |
 
-Pass `--no-service` to skip background service setup, or run `suzu install --uninstall` to remove what `suzu install` installed (your `suzu.toml` is preserved). Standalone bootstrap scripts are also included at [packaging/linux/install.sh](packaging/linux/install.sh) (systemd and OpenRC) and [packaging/windows/install.ps1](packaging/windows/install.ps1) (zero-admin user install with optional logon task); see [operations and security](docs/operations.md) for service accounts, hardening, and logs.
+Pass `--no-service` to skip background service setup, or run `suzu install --uninstall` to remove what `suzu install` installed (your `suzu.toml` is preserved). Standalone bootstrap scripts are also included at [packaging/linux/install.sh](packaging/linux/install.sh) (systemd, OpenRC and runit) and [packaging/windows/install.ps1](packaging/windows/install.ps1) (zero-admin user install with optional logon task); see [operations and security](docs/operations.md) for service accounts, hardening, and logs.
 
 ### Verified operating systems
 
@@ -199,7 +199,7 @@ If USB power stays on after the host shuts down or goes silent for 30 seconds, t
 
 ## Command reference
 
-The demo, JSON output, health checks and simulator are available in Suzu 0.6.0. Use each command’s `--help` output to check its flags.
+The demo, JSON output, health checks and simulator are available starting with Suzu 0.6.0. Use each command’s `--help` output to check its flags.
 
 Run `suzu --help` to list commands or `suzu <command> --help` for options. Client commands connect to `127.0.0.1:7899` unless you pass `--host <addr>`.
 

@@ -2,6 +2,12 @@ name: Release
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 2"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -14,13 +20,14 @@ jobs:
     name: Build windows-x86_64
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build and package Windows release
         run: python tools/build_release.py --target windows-x86_64 --keep-target
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          if-no-files-found: error
           name: dist-windows-x86_64
           path: |
             dist/suzu-windows-x86_64.exe
@@ -34,10 +41,10 @@ jobs:
       matrix:
         target: [linux-x86_64, linux-i686, linux-aarch64, freebsd-x86_64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Cache the pinned FreeBSD base archive
-        if: matrix.target == 'freebsd-x86_64'
-        uses: actions/cache@v4
+        if: matrix.target == 'freebsd-x86_64' && github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/freebsd/base.txz
           key: freebsd-amd64-${{ hashFiles('tools/build_release.py', 'tools/freebsd_sysroot.sh') }}
@@ -49,8 +56,9 @@ jobs:
           cd dist
           readelf -l suzu-freebsd-x86_64 | grep -F '/libexec/ld-elf.so.1'
           tar -xOzf suzu-freebsd-x86_64.tar.gz suzu-freebsd-x86_64/suzu | cmp - suzu-freebsd-x86_64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          if-no-files-found: error
           name: dist-${{ matrix.target }}
           path: |
             dist/suzu-${{ matrix.target }}
@@ -61,16 +69,17 @@ jobs:
     needs: [build-windows, build-unix]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify target and version parity
         run: python3 -m unittest discover -s tests
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: release-dist
+          path: dist/release-dist
           merge-multiple: true
+          pattern: dist-*
 
       - name: Generate SHA256SUMS.txt
-        working-directory: release-dist
+        working-directory: dist/release-dist
         run: sha256sum suzu-* | sort -k2 > SHA256SUMS.txt
 
       - name: Verify all release binaries
@@ -79,17 +88,20 @@ jobs:
           import os
           from pathlib import Path
           from tools import publish
-          publish.DIST_DIR = Path("release-dist")
+          publish.DIST_DIR = Path("dist/release-dist")
+          from tools.release_assets import ASSETS, SUMS
+          if {p.name for p in publish.DIST_DIR.iterdir()} != ASSETS | {SUMS}:
+              raise SystemExit("Unexpected artifact inventory")
           assets = {p.name for p in publish.verify_dist_checksums()}
           tag = "v" + publish.verify_version_parity()
           if os.environ["GITHUB_REF_TYPE"] == "tag":
               tag = os.environ["GITHUB_REF_NAME"]
           publish.verify_release_inventory(tag, assets)
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-checksums
-          path: release-dist/SHA256SUMS.txt
+          path: dist/release-dist/SHA256SUMS.txt
           if-no-files-found: error
 
   publish:
@@ -98,17 +110,21 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
+      actions: read
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: release-dist
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist/release-dist
           merge-multiple: true
+          pattern: dist-*
       - name: Recheck verified assets
-        working-directory: release-dist
+        working-directory: dist/release-dist
         run: sha256sum --check --strict SHA256SUMS.txt
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: release-dist/*
+      - name: Publish verified assets after exact main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/publish.py --dist dist/release-dist github --repo "$GITHUB_REPOSITORY" --action publish --wait-ci 1200 --execute
