@@ -22,7 +22,7 @@ mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
 #[cfg(any(windows, test))]
-mod windows;
+pub(crate) mod windows;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -38,7 +38,178 @@ pub struct InstallOptions {
     pub auto_start: bool,
 }
 
+/// One resolved service intent drives preview, escalation and execution.
+/// Platform adapters supply the concrete file and service-manager operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceAction {
+    LeaveAlone,
+    StartAndVerify,
+    Remove,
+}
+#[derive(Debug, Clone, Copy)]
+struct InstallPlan {
+    service: ServiceAction,
+    preview: bool,
+}
+impl InstallOptions {
+    fn plan(&self) -> InstallPlan {
+        let service = if self.uninstall {
+            ServiceAction::Remove
+        } else if self.no_service {
+            ServiceAction::LeaveAlone
+        } else {
+            ServiceAction::StartAndVerify
+        };
+        InstallPlan {
+            service,
+            preview: self.dry_run,
+        }
+    }
+    fn validate_intent(&self) -> Result<()> {
+        anyhow::ensure!(
+            !(self.no_service && (self.service || self.auto_start || self.uninstall))
+                && !(self.uninstall && (self.service || self.auto_start)),
+            "conflicting service actions"
+        );
+        Ok(())
+    }
+}
+/// Match the responder against the planned binary, startup and configuration.
+/// A manager accepting a start request is insufficient evidence of readiness.
+struct ExpectedService {
+    config: std::path::PathBuf,
+    address: String,
+    auto_update: bool,
+    since: u64,
+}
+impl ExpectedService {
+    fn inspect(config: &std::path::Path) -> Result<Self> {
+        let (cfg, _) = suzu::config::Config::load(Some(config))?;
+        Ok(Self {
+            config: config.to_owned(),
+            address: cfg.listen_addr()?.to_string(),
+            auto_update: cfg.auto_update,
+            since: suzu::ingest::http_api::unix_now_ms(),
+        })
+    }
+    fn check(&self, body: &str) -> Result<()> {
+        let info: serde_json::Value = serde_json::from_str(body)?;
+        anyhow::ensure!(
+            info["version"] == env!("CARGO_PKG_VERSION")
+                && info["config_path"].as_str().map(std::path::Path::new) == Some(&self.config)
+                && info["auto_update"] == self.auto_update
+                && info["started_at_unix_ms"]
+                    .as_u64()
+                    .is_some_and(|t| t >= self.since),
+            "service identity or update policy differs from the plan at {}",
+            self.address
+        );
+        Ok(())
+    }
+    fn observe(&self) -> Result<()> {
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match suzu::http_client::request(
+                &self.address,
+                "GET",
+                "/api/v1/info",
+                "",
+                "text/plain",
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+            ) {
+                Ok((200, body)) => return self.check(&body),
+                outcome if Instant::now() >= deadline => anyhow::bail!(
+                    "service did not become ready at {} ({})",
+                    self.address,
+                    match outcome {
+                        Ok((status, _)) => status.to_string(),
+                        Err(e) => e.to_string(),
+                    }
+                ),
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+}
+impl InstallPlan {
+    fn start_verified(
+        self,
+        path: &std::path::Path,
+        start: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.preview || !self.activate() {
+            return Ok(());
+        }
+        let service = ExpectedService::inspect(path)?;
+        start()?;
+        service.observe()
+    }
+    fn activate(self) -> bool {
+        self.service == ServiceAction::StartAndVerify
+    }
+    fn removing(self) -> bool {
+        self.service == ServiceAction::Remove
+    }
+    fn stop_existing(self, registered: bool, stop: impl FnOnce() -> Result<()>) -> Result<()> {
+        if !self.preview && self.service != ServiceAction::LeaveAlone && registered {
+            stop()?;
+        }
+        Ok(())
+    }
+}
+#[cfg(any(windows, test))]
+fn import_preferences(source: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    use std::io::Write;
+    let bytes = std::fs::read(source)?;
+    let cfg: suzu::config::Config = toml::from_str(std::str::from_utf8(&bytes)?)?;
+    cfg.validate()?;
+    let tmp = dest.with_extension(format!("{}.import", std::process::id()));
+    let mut f = std::fs::File::create_new(&tmp)?;
+    let result = (|| -> Result<()> {
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::hard_link(&tmp, dest)?;
+        Ok(())
+    })();
+    let cleanup = remove_owned(tmp);
+    result.and(cleanup)
+}
+
+/// Refuse to act on a path whose contents no longer match the installer.
+/// In particular, do not follow a symlink to an unrelated service or program.
+fn check_owned(path: &std::path::Path, expected: &[u8]) -> Result<bool> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => anyhow::ensure!(
+            meta.is_file()
+                && meta.len() == expected.len() as u64
+                && std::fs::read(path)? == expected,
+            "retaining unrecognized or modified {} (use the matching Suzu installer)",
+            path.display()
+        ),
+    }
+    Ok(true)
+}
+
+fn remove_owned(path: impl AsRef<std::path::Path>) -> Result<()> {
+    match std::fs::remove_file(path.as_ref()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => anyhow::bail!("cannot remove {}: {err}", path.as_ref().display()),
+    }
+}
+
 pub fn run(opts: InstallOptions) -> Result<ExitCode> {
+    opts.validate_intent()?;
+    #[cfg(not(windows))]
+    anyhow::ensure!(
+        !opts.service && !opts.auto_start,
+        "--service and --auto-start are Windows only"
+    );
     #[cfg(not(target_os = "linux"))]
     anyhow::ensure!(
         opts.import_config.is_none() && !opts.use_default_config,
@@ -252,5 +423,95 @@ mod tests {
             shell_join(&args),
             "/home/linuxbrew/bin/suzu install --user leo --yes --no-service"
         );
+    }
+    #[test]
+    fn service_plan_never_stops_an_excluded_service() {
+        let mut opts = InstallOptions {
+            yes: true,
+            dry_run: false,
+            uninstall: false,
+            user: None,
+            import_config: None,
+            use_default_config: false,
+            no_service: true,
+            service: false,
+            auto_start: false,
+        };
+        assert!(!opts.plan().activate());
+        opts.plan().stop_existing(true, || panic!()).unwrap();
+        opts.service = true;
+        assert!(opts.validate_intent().is_err());
+        opts.no_service = false;
+        opts.dry_run = true;
+        opts.plan().stop_existing(true, || panic!()).unwrap();
+        opts.dry_run = false;
+        assert!(
+            opts.plan()
+                .stop_existing(true, || anyhow::bail!("denied"))
+                .is_err()
+        );
+        opts.service = false;
+        opts.uninstall = true;
+        assert!(opts.plan().removing());
+        opts.plan().stop_existing(false, || panic!()).unwrap();
+    }
+    #[test]
+    fn migration_never_overwrites_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("user.toml");
+        let dst = tmp.path().join("service.toml");
+        assert!(import_preferences(&src, &dst).is_err());
+        std::fs::write(&src, "auto_update=false").unwrap();
+        import_preferences(&src, &dst).unwrap();
+        std::fs::write(&src, "auto_update=true").unwrap();
+        assert!(import_preferences(&src, &dst).is_err());
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "auto_update=false");
+    }
+    #[test]
+    fn readiness_requires_fresh_instance_and_selected_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "auto_update=false").unwrap();
+        let expected = ExpectedService::inspect(&path).unwrap();
+        let mut info = serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"started_at_unix_ms":expected.since,"auto_update":false,"config_path":path});
+        expected.check(&info.to_string()).unwrap();
+        for (k, v) in [
+            ("auto_update", serde_json::json!(true)),
+            ("started_at_unix_ms", serde_json::json!(0)),
+            ("config_path", serde_json::json!("other")),
+        ] {
+            let old = std::mem::replace(&mut info[k], v);
+            assert!(expected.check(&info.to_string()).is_err());
+            info[k] = old;
+        }
+        let plan = InstallPlan {
+            service: ServiceAction::StartAndVerify,
+            preview: true,
+        };
+        plan.start_verified(&path, || panic!()).unwrap();
+        let live = InstallPlan {
+            preview: false,
+            ..plan
+        };
+        assert!(
+            live.start_verified(&path, || anyhow::bail!("start denied"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn repeated_removal_is_safe_and_non_file_conflicts_are_reported() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("owned");
+        let keep = root.path().join("user.toml");
+        std::fs::write(&keep, "auto_update=false").unwrap();
+        std::fs::write(&file, "service").unwrap();
+        assert!(check_owned(&file, b"foreign").is_err());
+        assert!(check_owned(&file, b"service").unwrap());
+        remove_owned(&file).unwrap();
+        assert!(!check_owned(&file, b"service").unwrap());
+        remove_owned(&file).unwrap();
+        assert!(remove_owned(root.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "auto_update=false");
     }
 }

@@ -393,3 +393,15 @@ Response (`200` on success, `500` if applied in RAM but saving `suzu.toml` faile
 Read `applied` and `saved` separately: an instance with no config path returns `200` with `saved: false`, while a write error returns `500` with `applied: true`, `saved: false`, and an `error` message.
 
 [Back to Suzu](../README.md) · [Example producers](../examples/README.md) · [Hardware guide](hardware.md) · [Board guide](bring-your-own-device.md)
+
+## Admission, observations and compatibility
+
+A single CLI verb rejects CR and LF in its assembled arguments. Use stdin, the MCP command tool or the command endpoint for an intentional multiline batch. Each line still has its own result. Origin checks precede body extraction across every POST route. The two flash routes keep their separate requirements for an approval plan.
+
+The info response includes `last_sample_age_ms`, initially null. Unchanged samples also refresh this observation. Health reports reachability. Doctor warns about stale telemetry. With serial discovery enabled, `last_serial_scan_age_ms` measures time since the last completed scan and starts at null. An empty successful scan counts. `serial_error` reports a failed scan until recovery or a worker failure for 30 seconds. Doctor warns if a scan is more than ten seconds overdue or a serial error is present. Pulse requires a valid event or numeric heartbeat to refresh its stream deadline. A preference response for a face can include `face_support` with `supported`, `incompatible` or `unknown`. These describe the known capabilities at request time. An offline preference may be applied to RAM and saved without an attached screen.
+
+Update history preserves `state` and adds `transfer` and `boot`. An interrupted write can leave uncertain transfer evidence. Boot can be `unobservable`, `awaiting`, `confirmed` or `window_elapsed`. Only a unique matching chip, board and version within 30 seconds confirms boot. A later confirmation preserves the original transfer evidence. Inspect an uncertain device before considering another write.
+
+For legacy raw progress, label or ID takes precedence. Percentage-only and state-only values use TASK. WAIT is accepted as waiting. Unsigned decimal percentages with an optional percent sign round to the nearest integer and clamp at 100. A legacy named key uses its suffix as the label for numeric progress and its value for text. The count alone never creates an activity. Rich activity continues to win.
+
+Local finite HTTP responses and individual Pulse events have a 4 MiB limit. The client accepts HTTP/1.0 or HTTP/1.1 with bounded headers, explicit length, connection close or chunked transfer without trailers. Pulse validates HTTP success and the event stream media type, with a deadline for complete events. Stdin batches and individual MCP lines have a 2 MiB limit. An oversized RPC line is discarded through its newline and the next request is processed.

@@ -50,6 +50,9 @@ jobs:
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - uses: actions/checkout@v4
+      - name: Verify target and version parity
+        run: python3 -m unittest discover -s tests
       - uses: actions/download-artifact@v4
         with:
           path: release-dist
@@ -58,6 +61,17 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: release-dist
         run: sha256sum suzu-* | sort -k2 > SHA256SUMS.txt
+
+      - name: Verify all release binaries
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from tools import publish
+          publish.DIST_DIR = Path("release-dist")
+          assets = {p.name for p in publish.verify_dist_checksums()}
+          import os
+          publish.verify_release_inventory(os.environ["GITHUB_REF_NAME"], assets)
+          PY
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

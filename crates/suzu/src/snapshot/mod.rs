@@ -12,6 +12,37 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 pub const MAX_KEYS: usize = 512;
+/// A disappearing device must be able to publish again even after producer churn.
+const RESERVED_SLOTS: [&str; 6] = [
+    "host.name",
+    "sys.cpu",
+    "sys.mem",
+    "sys.disk",
+    "sys.hot",
+    "sys.gpu",
+];
+
+pub fn validate_seeds(keys: &BTreeMap<String, String>) -> Result<(), String> {
+    for (key, value) in keys {
+        if is_reserved_badge_key(key) {
+            return Err(format!("{key} is computed and cannot be seeded"));
+        }
+        validate_key(key)
+            .and_then(|_| normalized_value(key, value))
+            .map_err(|e| format!("invalid setting {key}: {e}"))?;
+    }
+    let needed = keys.len()
+        + RESERVED_SLOTS
+            .iter()
+            .filter(|k| !keys.contains_key(**k))
+            .count();
+    if needed > MAX_KEYS {
+        return Err(format!(
+            "configured keys need {needed} slots including host and telemetry, maximum {MAX_KEYS}"
+        ));
+    }
+    Ok(())
+}
 pub const MAX_KEY_BYTES: usize = 64;
 pub const MAX_VALUE_BYTES: usize = 256;
 pub const MAX_EVENT_RING: usize = 50;
@@ -383,6 +414,10 @@ impl Inner {
                 metrics.insert(k.clone(), entry.value.clone());
             }
         }
+        let host_name = metrics
+            .entry("host.name".into())
+            .or_insert_with(|| self.host_name.clone())
+            .clone();
         let activity = self.winning_activity(now);
         // Project the winning activity onto standard `progress.*` keys so existing
         // serial firmwares and simple consumers render it without protocol breakage.
@@ -425,7 +460,7 @@ impl Inner {
             .filter(|e| e.expires_at > now)
             .cloned();
         Arc::new(Snapshot {
-            host_name: self.host_name.clone(),
+            host_name,
             metrics,
             overlay,
             activity,
@@ -439,6 +474,7 @@ impl Inner {
 pub struct SnapshotStore {
     inner: Arc<Mutex<Inner>>,
     tx: watch::Sender<Arc<Snapshot>>,
+    last_sample: Arc<Mutex<Option<Instant>>>,
 }
 
 impl SnapshotStore {
@@ -448,6 +484,17 @@ impl SnapshotStore {
         overlay_duration: Duration,
         initial_keys: &BTreeMap<String, String>,
     ) -> Self {
+        Self::try_new(host_name, ttl_rules, overlay_duration, initial_keys)
+            .expect("invalid initial snapshot")
+    }
+
+    pub fn try_new(
+        host_name: String,
+        ttl_rules: BTreeMap<String, u64>,
+        overlay_duration: Duration,
+        initial_keys: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        validate_seeds(initial_keys)?;
         let mut entries = BTreeMap::new();
         entries.insert(
             "host.name".into(),
@@ -457,21 +504,16 @@ impl SnapshotStore {
             },
         );
         for (k, v) in initial_keys {
-            if !is_reserved_badge_key(k)
-                && validate_key(k).is_ok()
-                && let Ok(v) = normalized_value(k, v)
-            {
-                entries.insert(
-                    k.clone(),
-                    Entry {
-                        value: sanitize_value(v),
-                        expires_at: None,
-                    },
-                );
-            }
+            entries.insert(
+                k.clone(),
+                Entry {
+                    value: sanitize_value(normalized_value(k, v)?),
+                    expires_at: None,
+                },
+            );
         }
         let inner = Inner {
-            host_name,
+            host_name: sanitize_value(&host_name),
             entries,
             cleared_runs: BTreeMap::new(),
             completed_runs: VecDeque::new(),
@@ -485,10 +527,28 @@ impl SnapshotStore {
         };
         let initial = inner.build_snapshot(Instant::now());
         let (tx, _rx) = watch::channel(initial);
-        Self {
+        Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
+            last_sample: Default::default(),
             tx,
-        }
+        })
+    }
+
+    pub fn publish_sample_at(
+        &self,
+        updates: &[(&str, Option<&str>)],
+        now: Instant,
+    ) -> Result<bool, &'static str> {
+        let changed = self.apply_at(updates, now)?;
+        *self.last_sample.lock().expect("sample timestamp") = Some(now);
+        Ok(changed)
+    }
+
+    pub fn sample_age(&self, now: Instant) -> Option<Duration> {
+        self.last_sample
+            .lock()
+            .expect("sample timestamp")
+            .map(|at| now.saturating_duration_since(at))
     }
 
     pub fn subscribe(&self) -> watch::Receiver<Arc<Snapshot>> {
@@ -535,8 +595,15 @@ impl SnapshotStore {
             }
         }
         let mut guard = self.inner.lock().expect("snapshot lock poisoned");
-        let mut size = guard.entries.len();
+        let mut size = guard.entries.len()
+            + RESERVED_SLOTS
+                .iter()
+                .filter(|k| !guard.entries.contains_key(**k))
+                .count();
         for &(key, value) in updates {
+            if RESERVED_SLOTS.contains(&key) {
+                continue;
+            }
             match (guard.entries.contains_key(key), value) {
                 (true, None) => size -= 1,
                 (false, Some(_)) => size += 1,
@@ -1267,7 +1334,7 @@ mod tests {
     #[test]
     fn batch_is_atomic_even_at_capacity() {
         let store = test_store();
-        for i in 0..MAX_KEYS - 1 {
+        for i in 0..MAX_KEYS - RESERVED_SLOTS.len() {
             store.set(&format!("k{i}"), "v").unwrap();
         }
         let before = store.current();
@@ -1444,12 +1511,8 @@ mod tests {
             ("@esp8266-1/badge.active".into(), "heart".into()),
             ("cfg.quiet".into(), "0".into()),
         ]);
-        let store = SnapshotStore::new(
-            "rack-01".into(),
-            BTreeMap::new(),
-            Duration::from_secs(6),
-            &initial,
-        );
+        assert!(validate_seeds(&initial).is_err());
+        let store = test_store();
         assert!(!store.current().metrics.contains_key("badge.active"));
         assert!(
             !store
@@ -1466,5 +1529,64 @@ mod tests {
         assert_eq!(store.set_badge("lock"), Ok("lock"));
         assert!(store.clear_badges() > 0);
         assert!(!store.current().metrics.contains_key("badge.active"));
+    }
+    #[test]
+    fn seeds_and_updates_preserve_headroom_and_identity() {
+        let mut seeds: BTreeMap<_, _> = (0..MAX_KEYS - RESERVED_SLOTS.len())
+            .map(|i| (format!("k{i}"), "1".to_owned()))
+            .collect();
+        seeds.insert("host.name".into(), "alias".into());
+        assert!(validate_seeds(&seeds).is_ok());
+        let store = SnapshotStore::new(
+            "base".into(),
+            BTreeMap::new(),
+            Duration::from_secs(5),
+            &seeds,
+        );
+        assert_eq!(store.current().host_name, "alias");
+        store.set("host.name", "updated").unwrap();
+        assert_eq!(store.current().host_name, "updated");
+        store.del("host.name").unwrap();
+        assert_eq!(store.current().host_name, "base");
+        assert_eq!(store.current().metrics["host.name"], "base");
+        store.set("k0", "2").unwrap();
+        for key in &RESERVED_SLOTS[1..] {
+            store.set(key, "1").unwrap();
+        }
+        store.del("sys.gpu").unwrap();
+        assert!(store.set("extra", "1").is_err());
+        store.set("sys.gpu", "2").unwrap();
+        assert_eq!(store.current().metrics.len(), MAX_KEYS);
+        seeds.insert("extra".into(), "1".into());
+        assert!(validate_seeds(&seeds).is_err());
+        for n in [511, 512, 513] {
+            let too_many = (0..n).map(|i| (format!("k{i}"), "1".to_owned())).collect();
+            assert!(validate_seeds(&too_many).is_err());
+        }
+        assert!(validate_seeds(&BTreeMap::from([("badge.active".into(), "lock".into())])).is_err());
+    }
+    #[test]
+    fn telemetry_heartbeat_survives_unchanged_samples() {
+        let store = test_store();
+        let now = Instant::now();
+        assert_eq!(store.sample_age(now), None);
+        store
+            .publish_sample_at(&[("sys.cpu", Some("10"))], now)
+            .unwrap();
+        let next = now + Duration::from_secs(3);
+        assert!(
+            !store
+                .publish_sample_at(&[("sys.cpu", Some("10"))], next)
+                .unwrap()
+        );
+        assert!(
+            store
+                .publish_sample_at(&[("sys.cpu", Some(""))], next + Duration::from_secs(1))
+                .is_err()
+        );
+        assert_eq!(
+            store.sample_age(next + Duration::from_secs(2)),
+            Some(Duration::from_secs(2))
+        );
     }
 }

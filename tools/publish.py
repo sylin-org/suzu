@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tarfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -212,6 +213,9 @@ def cmd_prepare_npm(args: argparse.Namespace) -> int:
 def cmd_github(args: argparse.Namespace) -> int:
     version = verify_version_parity()
     assets = verify_dist_checksums()
+    missing = set(RAW_BINARIES) - {p.name for p in assets}
+    if missing:
+        raise RuntimeError(f"Missing release assets: {sorted(missing)}")
     sums_file = DIST_DIR / "SHA256SUMS.txt"
     release_files = [*assets, sums_file]
 
@@ -321,6 +325,39 @@ def cmd_crate(args: argparse.Namespace) -> int:
     return 0
 
 
+def verify_release_inventory(tag: str, assets: set[str]) -> None:
+    expected = f"v{verify_version_parity()}"
+    if tag != expected:
+        raise RuntimeError(f"Release tag {tag} does not match {expected}")
+    required = set(RAW_BINARIES)
+    required.update(name.removesuffix(".exe") + (".zip" if name.endswith(".exe") else ".tar.gz")
+                    for name in RAW_BINARIES)
+    if required - assets:
+        raise RuntimeError(f"Missing release assets {sorted(required - assets)}")
+
+
+def verify_npm_package(tgz: Path, version: str) -> dict[str, str]:
+    with tarfile.open(tgz, "r:gz") as archive:
+        manifest = json.load(archive.extractfile("package/checksums.json"))
+        package = json.load(archive.extractfile("package/package.json"))
+    hashes = manifest.get("binaries", {})
+    if (package.get("version") != version or manifest.get("version") != version
+            or manifest.get("algorithm") != "sha256" or set(hashes) != set(RAW_BINARIES)
+            or any(not re.fullmatch(r"[a-f0-9]{64}", h) for h in hashes.values())):
+        raise RuntimeError("Incomplete or inconsistent npm target checksums. Stage all release targets.")
+    for name, digest in collect_dist_raw_binaries().items():
+        if hashes[name] != digest:
+            raise RuntimeError(f"Stale staged checksum for {name}")
+    return hashes
+
+
+def verify_release_pins(assets: list[dict], pins: dict[str, str]) -> None:
+    for name in RAW_BINARIES:
+        digests = [a.get("digest") for a in assets if a.get("name") == name]
+        if digests != [f"sha256:{pins[name]}"]:
+            raise RuntimeError(f"Missing or mismatched release digest for {name}")
+
+
 def cmd_npm(args: argparse.Namespace) -> int:
     version = verify_version_parity()
     tgz = Path(args.tarball) if args.tarball else (DIST_DIR / npm_tgz_name(version))
@@ -328,6 +365,7 @@ def cmd_npm(args: argparse.Namespace) -> int:
         raise RuntimeError(
             f"npm tarball not found at {tgz}. Run `prepare-npm` first."
         )
+    pins = verify_npm_package(tgz, version)
     digest = sha256_file(tgz)
     tag = f"v{version}"
     local_npmrc = Path(args.npm_config) if args.npm_config else (REPO_ROOT / "local" / ".npmrc")
@@ -348,7 +386,7 @@ def cmd_npm(args: argparse.Namespace) -> int:
 
     # Ghostlight rail: never publish an npm launcher before its GitHub Release assets exist.
     rel = subprocess.run(
-        [gh, "release", "view", tag, "--repo", args.repo],
+        [gh, "release", "view", tag, "--repo", args.repo, "--json", "assets"],
         capture_output=True,
         text=True,
     )
@@ -358,6 +396,7 @@ def cmd_npm(args: argparse.Namespace) -> int:
             "refusing to publish npm before its release binaries exist."
         )
 
+    verify_release_pins(json.loads(rel.stdout)["assets"], pins)
     cmd = [npm, "publish", str(tgz), "--access", "public"]
     if local_npmrc.is_file():
         cmd.extend(["--userconfig", str(local_npmrc)])

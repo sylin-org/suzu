@@ -11,7 +11,9 @@ pub mod serial;
 pub mod setup;
 mod update;
 pub mod validate;
-pub use update::{Approval, FlashPlan, UpdateStatus};
+pub use update::{
+    Approval, BootObservation, FlashPlan, TransferEvidence, UpdateState, UpdateStatus,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,10 +24,58 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 
+use self::flash::ChipFingerprint;
 use self::flash::{esp_slip, load_firmware_bytes, rp2040_uf2, sha256_hex, verify_fingerprint};
 use self::manifest::{BoardManifest, BoardSpec, Capabilities};
 use self::protocol::DeviceFrame;
-use self::setup::resolve_unambiguous_slip_board;
+/// Match manifest boards against detected silicon chip magic (narrowed by USB VID:PID if available).
+pub(super) fn matching_boards_for_fingerprint<'a>(
+    manifest: &'a BoardManifest,
+    fp: &ChipFingerprint,
+    vid_pid: Option<(u16, u16)>,
+) -> Vec<&'a BoardSpec> {
+    let magic_matches = manifest.by_chip_magic(fp.chip_magic);
+    if let Some((vid, pid)) = vid_pid {
+        let narrowed: Vec<&BoardSpec> = magic_matches
+            .iter()
+            .copied()
+            .filter(|b| b.matches_vid_pid(vid, pid))
+            .collect();
+        if !narrowed.is_empty() {
+            return narrowed;
+        }
+    }
+    magic_matches
+}
+
+/// Resolve a single unambiguous ESP SLIP board from silicon fingerprint, or abort cleanly.
+pub(super) fn resolve_unambiguous_slip_board<'a>(
+    manifest: &'a BoardManifest,
+    fp: &ChipFingerprint,
+    vid_pid: Option<(u16, u16)>,
+) -> Result<&'a BoardSpec> {
+    let matches = matching_boards_for_fingerprint(manifest, fp, vid_pid);
+    match matches.as_slice() {
+        [] => bail!(
+            "silicon {} ({:#010x}) does not match any supported board in manifest",
+            fp.family,
+            fp.chip_magic
+        ),
+        [spec] => {
+            anyhow::ensure!(spec.flash_method == "esp-slip", "unsupported ROM method");
+            Ok(*spec)
+        }
+        many => {
+            let ids: Vec<&str> = many.iter().map(|b| b.id.as_str()).collect();
+            bail!(
+                "silicon {} ({:#010x}) matches multiple boards ({})",
+                fp.family,
+                fp.chip_magic,
+                ids.join(", ")
+            )
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -120,7 +170,15 @@ struct SerialWorkerEntry {
     cancel_tx: watch::Sender<bool>,
 }
 
+#[derive(Default)]
+struct DiscoveryHealth {
+    scanned: Option<std::time::Instant>,
+    scan_error: Option<String>,
+    worker_error: Option<(std::time::Instant, String)>,
+}
+
 struct Inner {
+    discovery: DiscoveryHealth,
     devices: BTreeMap<String, RegisteredDevice>,
     virtual_devices: BTreeMap<String, DeviceSummary>,
     ports: BTreeMap<String, PortSummary>,
@@ -193,18 +251,19 @@ pub struct DeviceManager {
     shutting_down: Arc<std::sync::atomic::AtomicBool>,
     flash_lock: Arc<Semaphore>,
     attached_tx: broadcast::Sender<ActiveDevice>,
-    inventory_tx: broadcast::Sender<()>,
     device_cfg_tx: broadcast::Sender<DeviceConfigEvent>,
+    inventory_tx: broadcast::Sender<()>,
+    pending: Arc<Mutex<std::collections::VecDeque<DeviceConfigEvent>>>,
+    config_ready: Arc<tokio::sync::Notify>,
 }
 
 impl DeviceManager {
     pub fn new(manifest: BoardManifest) -> Self {
-        let (attached_tx, _) = broadcast::channel(64);
         let (inventory_tx, _) = broadcast::channel(64);
-        let (device_cfg_tx, _) = broadcast::channel(64);
         Self {
             manifest: Arc::new(manifest),
             inner: Arc::new(Mutex::new(Inner {
+                discovery: Default::default(),
                 devices: BTreeMap::new(),
                 virtual_devices: BTreeMap::new(),
                 ports: BTreeMap::new(),
@@ -223,9 +282,11 @@ impl DeviceManager {
             })),
             shutting_down: Default::default(),
             flash_lock: Arc::new(Semaphore::new(1)),
-            attached_tx,
+            attached_tx: broadcast::channel(64).0,
+            device_cfg_tx: broadcast::channel(64).0,
             inventory_tx,
-            device_cfg_tx,
+            pending: Default::default(),
+            config_ready: Default::default(),
         }
     }
 
@@ -233,9 +294,14 @@ impl DeviceManager {
         &self.manifest
     }
 
-    /// Subscribe to newly attached device handles (consumed by `composer`).
+    /// Compatibility stream for external listeners. Use inventory for current state.
     pub fn subscribe_attached(&self) -> broadcast::Receiver<ActiveDevice> {
         self.attached_tx.subscribe()
+    }
+
+    /// Observe button changes without consuming the daemon's persistence queue.
+    pub fn subscribe_device_config(&self) -> broadcast::Receiver<DeviceConfigEvent> {
+        self.device_cfg_tx.subscribe()
     }
 
     /// Subscribe to inventory changes (live device attach/detach or port scan updates).
@@ -243,19 +309,43 @@ impl DeviceManager {
         self.inventory_tx.subscribe()
     }
 
-    /// Subscribe to device-initiated config changes (e.g. physical button presses).
-    pub fn subscribe_device_config(&self) -> broadcast::Receiver<DeviceConfigEvent> {
-        self.device_cfg_tx.subscribe()
+    // A single consumer drains the latest change per session and key. Notify
+    // retains a permit even when discovery starts before the saver is polled.
+    pub async fn next_device_config(&self) -> DeviceConfigEvent {
+        loop {
+            if let Some(ev) = self.pop_device_config() {
+                return ev;
+            }
+            self.config_ready.notified().await;
+        }
     }
-
-    /// Broadcast a device-initiated config preference (`cfg.rotation`, `cfg.face`, etc.).
+    pub fn pop_device_config(&self) -> Option<DeviceConfigEvent> {
+        self.pending
+            .lock()
+            .expect("pending preferences")
+            .pop_front()
+    }
     fn report_device_config(&self, generation: u64, chip_id: String, key: String, value: String) {
-        let _ = self.device_cfg_tx.send(DeviceConfigEvent {
+        let mut queue = self.pending.lock().expect("pending preferences");
+        queue.retain(|ev| ev.generation != generation || ev.chip_id != chip_id || ev.key != key);
+        if queue.len() >= 512
+            && let Some(old) = queue.pop_front()
+        {
+            eprintln!(
+                "suzu: preference queue full, lost {} for {}",
+                old.key, old.chip_id
+            );
+        }
+        let event = DeviceConfigEvent {
             generation,
             chip_id,
             key,
             value,
-        });
+        };
+        let _ = self.device_cfg_tx.send(event.clone());
+        queue.push_back(event);
+        drop(queue);
+        self.config_ready.notify_one();
     }
 
     /// Register an active device handler and return the receiver where `composer`
@@ -330,8 +420,8 @@ impl DeviceManager {
                     handle: handle.clone(),
                 },
             );
+            let _ = self.attached_tx.send(handle);
         }
-        let _ = self.attached_tx.send(handle);
         let _ = self.inventory_tx.send(());
         (generation, rx)
     }
@@ -394,6 +484,21 @@ impl DeviceManager {
     pub fn active_handles(&self) -> Vec<ActiveDevice> {
         let guard = self.inner.lock().expect("device lock poisoned");
         guard.devices.values().map(|d| d.handle.clone()).collect()
+    }
+
+    pub fn serial_health(&self) -> (Option<u64>, Option<String>) {
+        let inner = self.inner.lock().expect("device lock poisoned");
+        let health = &inner.discovery;
+        (
+            health.scanned.map(|at| at.elapsed().as_millis() as u64),
+            health.scan_error.clone().or_else(|| {
+                health
+                    .worker_error
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed().as_secs() < 30)
+                    .map(|(_, e)| e.clone())
+            }),
+        )
     }
 
     pub fn update_ports(&self, ports: Vec<PortSummary>) {
@@ -931,5 +1036,57 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("did not resolve to a serial port"));
+    }
+    #[tokio::test]
+    async fn subscribers_do_not_consume_saves_and_overflow_keeps_recent_changes() {
+        let m = DeviceManager::new(BoardManifest::embedded());
+        let mut attachments = m.subscribe_attached();
+        let mut observer = m.subscribe_device_config();
+        let caps = m
+            .manifest()
+            .by_id("esp8266-oled")
+            .unwrap()
+            .default_capabilities();
+        let (first, _) = m.register(
+            "test".into(),
+            "esp8266-oled".into(),
+            "1".into(),
+            "fake".into(),
+            caps.clone(),
+        );
+        assert_eq!(attachments.try_recv().unwrap().id, "test");
+        m.report_device_config(first, "test".into(), "brightness".into(), "23".into());
+        assert_eq!(observer.try_recv().unwrap(), m.next_device_config().await);
+        for i in 0..512 {
+            m.report_device_config(first, "test".into(), i.to_string(), "1".into());
+        }
+        let (second, _) = m.register(
+            "test".into(),
+            "esp8266-oled".into(),
+            "1".into(),
+            "fake".into(),
+            caps,
+        );
+        m.report_device_config(second, "test".into(), "brightness".into(), "99".into());
+        assert_eq!(m.pop_device_config().unwrap().key, "1");
+        for _ in 0..510 {
+            let ev = m.pop_device_config().unwrap();
+            assert!(!m.is_current(&ev.chip_id, ev.generation));
+        }
+        let last = m.pop_device_config().unwrap();
+        assert_eq!(last.value, "99");
+        assert!(m.is_current(&last.chip_id, last.generation));
+        assert!(m.pop_device_config().is_none());
+    }
+
+    #[tokio::test]
+    async fn slow_saver_keeps_latest_per_key() {
+        let m = DeviceManager::new(BoardManifest::embedded());
+        for n in 0..1024 {
+            m.report_device_config(1, "a".into(), format!("key{}", n % 2), n.to_string());
+        }
+        assert_eq!(m.next_device_config().await.value, "1022");
+        assert_eq!(m.next_device_config().await.value, "1023");
+        assert!(m.pop_device_config().is_none());
     }
 }

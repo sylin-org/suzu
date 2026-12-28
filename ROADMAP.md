@@ -8,7 +8,7 @@ The native executable includes the dashboard, Pulse, board packs and firmware to
 
 ## 0.6 — Trust and first impressions
 
-**Release candidate `0.6.0-rc.3`.** A first-time user should be able to try Suzu with a real task in five minutes, offline, without a USB display or changes to a running installation.
+**Release candidate `0.6.0-rc.4`.** A first-time user should be able to try Suzu with a real task in five minutes, offline, without a USB display or changes to a running installation.
 
 - [x] Preserve waiting states, labels and percentages across wrapper heartbeats. Exercise a 90-second wait, explicit resume, cancellation, expiry and completion.
 - [x] Offer a software-only service that skips serial discovery and refuses firmware writes. Show its effective settings in the API and dashboard.

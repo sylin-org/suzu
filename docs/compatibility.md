@@ -4,9 +4,9 @@ Run `suzu --version` to check the host version and `suzu boards` to see which pa
 
 ## Release and development builds
 
-The [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0) and the current `0.6.0-rc.3` checkout have different command and firmware support. Use `suzu --version` for the CLI and `/api/v1/info` for the running service. The development `suzu doctor` compares both. Earlier post-release checkouts also reported `0.5.0`, so check the embedded firmware when identifying those builds.
+The [0.5.0 release](https://github.com/sylin-org/suzu/releases/tag/v0.5.0) and the current `0.6.0-rc.4` checkout have different command and firmware support. Use `suzu --version` for the CLI and `/api/v1/info` for the running service. The development `suzu doctor` compares both. Earlier post-release checkouts also reported `0.5.0`, so check the embedded firmware when identifying those builds.
 
-| Board | Tagged `v0.5.0` | `0.6.0-rc.3` |
+| Board | Tagged `v0.5.0` | `0.6.0-rc.4` |
 | --- | --- | --- |
 | `esp8266-oled` | `0.1.6` | `0.1.8` |
 | `esp32-tdisplay` | `0.1.9` | `0.1.11` |

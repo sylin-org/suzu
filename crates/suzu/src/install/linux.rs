@@ -1,5 +1,16 @@
 #[cfg(any(target_os = "linux", test))]
 use super::InstallOptions;
+
+fn shared_units(rows: &str, own: &str) -> bool {
+    rows.lines()
+        .filter_map(|row| row.split_whitespace().next())
+        .any(|unit| {
+            unit.starts_with("suzu@")
+                && unit.ends_with(".service")
+                && unit != "suzu@.service"
+                && unit != own
+        })
+}
 #[cfg(target_os = "linux")]
 use super::{
     build_sudo_args, command_exists, command_stdout, prompt_yes_no, run_cmd_checked, run_cmd_quiet,
@@ -41,7 +52,7 @@ SupplementaryGroups=suzu-hw
 ExecStart=/usr/local/bin/suzu serve --config /var/lib/suzu/%i/suzu.toml
 Restart=on-failure
 RestartSec=2s
-TimeoutStopSec=10s
+TimeoutStopSec=infinity
 KillSignal=SIGINT
 StandardInput=null
 StateDirectory=suzu/%i
@@ -79,7 +90,7 @@ command_user=\"${{SUZU_USER:-{target_user}}}:${{SUZU_GROUP:-suzu-hw}}\"
 command_background=\"yes\"
 pidfile=\"/run/${{RC_SVCNAME}}.pid\"
 stopsig=\"SIGINT\"
-retry=\"SIGINT/10/SIGTERM/5\"
+retry=\"SIGINT/300\"
 output_log=\"/var/log/suzu/serve.log\"
 error_log=\"/var/log/suzu/serve.err.log\"
 umask 0077
@@ -192,7 +203,7 @@ fn parse_os_release_name(contents: &str) -> Option<String> {
 #[cfg(any(target_os = "linux", test))]
 fn format_linux_plan(env: &LinuxEnv, opts: &InstallOptions) -> String {
     let mut lines = Vec::new();
-    if opts.uninstall {
+    if opts.plan().removing() {
         lines.push(format!(
             "Hey! On {}, uninstalling Suzu will remove its system files:",
             env.distro_name
@@ -264,7 +275,7 @@ fn format_linux_plan(env: &LinuxEnv, opts: &InstallOptions) -> String {
                 path.display()
             ));
         }
-        if !opts.no_service {
+        if opts.plan().activate() {
             match env.init {
                 LinuxInit::Systemd => {
                     lines.push(format!(
@@ -331,7 +342,7 @@ fn inspect_linux_env(opts: &InstallOptions) -> Result<LinuxEnv> {
         .or_else(|| command_stdout("id", &["-un"]).map(|s| s.trim().to_string()))
         .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "root".to_string());
-    validate_account(&target_user, opts.dry_run)?;
+    validate_account(&target_user, opts.plan().preview)?;
 
     let current_exe =
         std::env::current_exe().context("could not resolve current executable path")?;
@@ -355,7 +366,7 @@ pub(super) fn run_linux(
     out: &mut dyn Write,
 ) -> Result<ExitCode> {
     let env = inspect_linux_env(opts)?;
-    if !(env.is_root && opts.yes && !opts.dry_run) {
+    if !(env.is_root && opts.yes && !opts.plan().preview) {
         writeln!(out, "{}", format_linux_plan(&env, opts))?;
         writeln!(out)?;
     }
@@ -364,9 +375,9 @@ pub(super) fn run_linux(
         let mut elevated = opts.clone();
         // Inspect the actual invoking account before sudo/doas removes XDG.
         // Never infer another account's policy from the caller's environment.
-        if !opts.no_service
-            && !opts.uninstall
-            && !opts.dry_run
+        if opts.plan().activate()
+            && !opts.plan().removing()
+            && !opts.plan().preview
             && opts.import_config.is_none()
             && command_stdout("id", &["-un"]).is_some_and(|s| s.trim() == env.target_user)
             && let Some(source) = suzu::config::Config::default_path()
@@ -389,7 +400,7 @@ pub(super) fn run_linux(
             None => shell_join(&sudo_args),
         };
 
-        if opts.dry_run {
+        if opts.plan().preview {
             writeln!(out, "Dry run — nothing changed.")?;
             writeln!(out, "To apply, run:\n  {cmd_preview}")?;
             return Ok(ExitCode::SUCCESS);
@@ -427,13 +438,13 @@ pub(super) fn run_linux(
         ));
     }
 
-    if opts.dry_run {
+    if opts.plan().preview {
         writeln!(out, "Dry run — nothing changed.")?;
         return Ok(ExitCode::SUCCESS);
     }
 
     if !opts.yes {
-        let verb = if opts.uninstall {
+        let verb = if opts.plan().removing() {
             "Remove Suzu from this machine?"
         } else {
             "Apply these changes now?"
@@ -444,8 +455,8 @@ pub(super) fn run_linux(
         }
     }
 
-    if opts.uninstall {
-        execute_linux_uninstall(&env, out)?;
+    if opts.plan().removing() {
+        execute_linux_uninstall(&env, opts.plan(), out)?;
     } else {
         execute_linux_install(&env, opts, out)?;
     }
@@ -598,6 +609,87 @@ fn check_active(active: Option<String>, unit: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+// The old service definition controls the first stop during an upgrade.
+// Replace only known legacy definitions, then reload before asking for stop.
+fn protect_stop(
+    path: &Path,
+    current: &str,
+    legacy: &str,
+    reload: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if super::check_owned(path, current.as_bytes()).is_err() {
+        anyhow::ensure!(
+            super::check_owned(path, legacy.as_bytes())?,
+            "service definition disappeared"
+        );
+        let tmp = path.with_extension(format!("suzu-{}.tmp", std::process::id()));
+        let mut file = std::fs::File::create_new(&tmp)?;
+        let result = (|| -> anyhow::Result<()> {
+            std::io::Write::write_all(&mut file, current.as_bytes())?;
+            file.set_permissions(path.metadata()?.permissions())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        }
+        result?;
+    }
+    reload()
+}
+
+#[cfg(target_os = "linux")]
+fn stop_existing(plan: super::InstallPlan, env: &LinuxEnv, unit: &str) -> Result<()> {
+    let init = env.init;
+    let (file, cmd, args): (_, _, &[&str]) = match init {
+        LinuxInit::Systemd => (
+            "/etc/systemd/system/suzu@.service",
+            "systemctl",
+            &["stop", unit],
+        ),
+        LinuxInit::OpenRc => ("/etc/init.d/suzu", "rc-service", &["suzu", "stop"]),
+        LinuxInit::Runit => ("/var/service/suzu", "sv", &["-w", "300", "down", "suzu"]),
+        LinuxInit::None => return Ok(()),
+    };
+    let path = Path::new(file);
+    plan.stop_existing(path.try_exists()?, || {
+        match init {
+            LinuxInit::Systemd => {
+                let legacy =
+                    SYSTEMD_UNIT_TEMPLATE.replace("TimeoutStopSec=infinity", "TimeoutStopSec=10s");
+                protect_stop(path, SYSTEMD_UNIT_TEMPLATE, &legacy, || {
+                    run_cmd_checked("systemctl", &["daemon-reload"])?;
+                    let effective = command_stdout(
+                        "systemctl",
+                        &["show", unit, "--property=TimeoutStopUSec", "--value"],
+                    )
+                    .context("cannot verify effective stop policy")?;
+                    anyhow::ensure!(
+                        effective.trim() == "infinity",
+                        "unsafe stop deadline for {unit}: {effective}"
+                    );
+                    Ok(())
+                })?;
+            }
+            LinuxInit::OpenRc => {
+                let current = render_openrc_script(&env.target_user);
+                let legacy = current.replace("SIGINT/300", "SIGINT/10/SIGTERM/5");
+                protect_stop(path, &current, &legacy, || Ok(()))?;
+            }
+            LinuxInit::Runit => {
+                anyhow::ensure!(
+                    std::fs::read_link(path)? == Path::new("/etc/sv/suzu"),
+                    "unrecognized runit service"
+                );
+            }
+            LinuxInit::None => unreachable!(),
+        }
+        run_cmd_checked(cmd, args)
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Write) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -608,21 +700,12 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
     let openrc_dest = Path::new("/etc/init.d/suzu");
     let unit_name = format!("suzu@{}.service", env.target_user);
 
-    if !opts.no_service {
+    if opts.plan().activate() {
         setup_service_config(env, opts, out)?;
-        // 1. Stop running service before replacing binary
-        match env.init {
-            LinuxInit::Systemd => {
-                let _ = run_cmd_quiet("systemctl", &["stop", &unit_name]);
-            }
-            LinuxInit::OpenRc => {
-                let _ = run_cmd_quiet("rc-service", &["suzu", "stop"]);
-            }
-            LinuxInit::Runit => {
-                let _ = run_cmd_quiet("sv", &["down", "suzu"]);
-            }
-            LinuxInit::None => {}
+        if let Some(path) = service_path(env.init, &env.target_user) {
+            suzu::config::Config::load(Some(&path))?.0.listen_addr()?;
         }
+        stop_existing(opts.plan(), env, &unit_name)?;
     }
     // 2. Ensure suzu-hw group and serial group memberships
     if command_exists("groupadd") {
@@ -693,74 +776,79 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
     }
 
     // 5. Install and enable background service
-    if !opts.no_service {
-        match env.init {
-            LinuxInit::Systemd => {
-                std::fs::write(systemd_dest, SYSTEMD_UNIT_TEMPLATE)
-                    .with_context(|| format!("failed to write {}", systemd_dest.display()))?;
-                std::fs::set_permissions(systemd_dest, std::fs::Permissions::from_mode(0o644))?;
-                activate_systemd(
-                    &unit_name,
-                    |args| run_cmd_checked("systemctl", args),
-                    |args| command_stdout("systemctl", args),
-                )?;
-                writeln!(out, "==> Service {unit_name} active")?;
-            }
-            LinuxInit::OpenRc => {
-                let script = render_openrc_script(&env.target_user);
-                std::fs::write(openrc_dest, script)
-                    .with_context(|| format!("failed to write {}", openrc_dest.display()))?;
-                std::fs::set_permissions(openrc_dest, std::fs::Permissions::from_mode(0o755))?;
-                run_cmd_checked("rc-update", &["add", "suzu", "default"])?;
-                run_cmd_checked("rc-service", &["suzu", "start"])?;
-                run_cmd_checked("rc-service", &["suzu", "status"])?;
-                writeln!(out, "==> OpenRC service suzu started")?;
-            }
-            LinuxInit::Runit => {
-                let sv_dir = Path::new("/etc/sv/suzu");
-                let log_dir = sv_dir.join("log");
-                std::fs::create_dir_all(&log_dir)
-                    .with_context(|| format!("failed to create {}", log_dir.display()))?;
-                let run_script = render_runit_run_script(
-                    &env.target_user,
-                    group_exists("dialout"),
-                    group_exists("uucp"),
-                );
-                let run_path = sv_dir.join("run");
-                std::fs::write(&run_path, run_script)
-                    .with_context(|| format!("failed to write {}", run_path.display()))?;
-                std::fs::set_permissions(&run_path, std::fs::Permissions::from_mode(0o755))?;
-
-                let log_run_path = log_dir.join("run");
-                std::fs::write(&log_run_path, render_runit_log_script())
-                    .with_context(|| format!("failed to write {}", log_run_path.display()))?;
-                std::fs::set_permissions(&log_run_path, std::fs::Permissions::from_mode(0o755))?;
-
-                let link_path = Path::new("/var/service/suzu");
-                if link_path.symlink_metadata().is_err() {
-                    std::os::unix::fs::symlink(sv_dir, link_path).with_context(|| {
-                        format!(
-                            "failed to symlink {} -> {}",
-                            link_path.display(),
-                            sv_dir.display()
-                        )
-                    })?;
-                    writeln!(
-                        out,
-                        "==> Enabled runit service /var/service/suzu (runsvdir starts it within 5s)"
+    if opts.plan().activate()
+        && let Some(path) = service_path(env.init, &env.target_user)
+    {
+        opts.plan().start_verified(&path, || {
+            match env.init {
+                LinuxInit::Systemd => {
+                    std::fs::write(systemd_dest, SYSTEMD_UNIT_TEMPLATE)
+                        .with_context(|| format!("failed to write {}", systemd_dest.display()))?;
+                    std::fs::set_permissions(systemd_dest, std::fs::Permissions::from_mode(0o644))?;
+                    activate_systemd(
+                        &unit_name,
+                        |args| run_cmd_checked("systemctl", args),
+                        |args| command_stdout("systemctl", args),
                     )?;
-                } else {
-                    run_cmd_checked("sv", &["up", "suzu"])?;
-                    writeln!(out, "==> runit service suzu started")?;
+                    writeln!(out, "==> Service {unit_name} active")?;
                 }
+                LinuxInit::OpenRc => {
+                    let script = render_openrc_script(&env.target_user);
+                    std::fs::write(openrc_dest, script)
+                        .with_context(|| format!("failed to write {}", openrc_dest.display()))?;
+                    std::fs::set_permissions(openrc_dest, std::fs::Permissions::from_mode(0o755))?;
+                    run_cmd_checked("rc-update", &["add", "suzu", "default"])?;
+                    run_cmd_checked("rc-service", &["suzu", "start"])?;
+                    run_cmd_checked("rc-service", &["suzu", "status"])?;
+                    writeln!(out, "==> OpenRC service suzu started")?;
+                }
+                LinuxInit::Runit => {
+                    let sv_dir = Path::new("/etc/sv/suzu");
+                    let log_dir = sv_dir.join("log");
+                    std::fs::create_dir_all(&log_dir)
+                        .with_context(|| format!("failed to create {}", log_dir.display()))?;
+                    let run_script = render_runit_run_script(
+                        &env.target_user,
+                        group_exists("dialout"),
+                        group_exists("uucp"),
+                    );
+                    let run_path = sv_dir.join("run");
+                    std::fs::write(&run_path, run_script)
+                        .with_context(|| format!("failed to write {}", run_path.display()))?;
+                    std::fs::set_permissions(&run_path, std::fs::Permissions::from_mode(0o755))?;
+
+                    let log_run_path = log_dir.join("run");
+                    std::fs::write(&log_run_path, render_runit_log_script())
+                        .with_context(|| format!("failed to write {}", log_run_path.display()))?;
+                    std::fs::set_permissions(
+                        &log_run_path,
+                        std::fs::Permissions::from_mode(0o755),
+                    )?;
+
+                    let link_path = Path::new("/var/service/suzu");
+                    if link_path.symlink_metadata().is_err() {
+                        std::os::unix::fs::symlink(sv_dir, link_path).with_context(|| {
+                            format!(
+                                "failed to symlink {} -> {}",
+                                link_path.display(),
+                                sv_dir.display()
+                            )
+                        })?;
+                    }
+                    run_cmd_checked("sv", &["-w", "15", "up", "suzu"])?;
+                    run_cmd_checked("sv", &["check", "suzu"])?;
+                    writeln!(out, "==> runit service suzu active")?;
+                }
+                LinuxInit::None => unreachable!("service path requires an init system"),
             }
-            LinuxInit::None => {
-                writeln!(
-                    out,
-                    "==> No systemd, OpenRC, or runit detected; start manually with `suzu serve`"
-                )?;
-            }
-        }
+            Ok(())
+        })?;
+        writeln!(out, "==> Suzu API ready")?;
+    } else if opts.plan().activate() {
+        writeln!(
+            out,
+            "==> No supported init system detected. Start manually with suzu serve."
+        )?;
     }
 
     writeln!(out)?;
@@ -772,33 +860,95 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
 }
 
 #[cfg(target_os = "linux")]
-fn execute_linux_uninstall(env: &LinuxEnv, out: &mut dyn Write) -> Result<()> {
+fn execute_linux_uninstall(
+    env: &LinuxEnv,
+    plan: super::InstallPlan,
+    out: &mut dyn Write,
+) -> Result<()> {
     let unit_name = format!("suzu@{}.service", env.target_user);
+    super::check_owned(
+        Path::new("/usr/local/bin/suzu"),
+        &std::fs::read(std::env::current_exe()?)?,
+    )?;
+    super::check_owned(
+        Path::new("/etc/udev/rules.d/60-suzu.rules"),
+        UDEV_RULES.as_bytes(),
+    )?;
+    if env.init == LinuxInit::Runit {
+        let run = render_runit_run_script(
+            &env.target_user,
+            group_exists("dialout"),
+            group_exists("uucp"),
+        );
+        super::check_owned(Path::new("/etc/sv/suzu/run"), run.as_bytes())?;
+        super::check_owned(
+            Path::new("/etc/sv/suzu/log/run"),
+            render_runit_log_script().as_bytes(),
+        )?;
+        let link = Path::new("/var/service/suzu");
+        if link.is_symlink() {
+            anyhow::ensure!(
+                std::fs::read_link(link)? == Path::new("/etc/sv/suzu"),
+                "foreign runit link"
+            );
+        }
+    }
+    stop_existing(plan, env, &unit_name)?;
     match env.init {
         LinuxInit::Systemd => {
-            let _ = run_cmd_quiet("systemctl", &["disable", "--now", &unit_name]);
-            let _ = std::fs::remove_file("/etc/systemd/system/suzu@.service");
-            let _ = run_cmd_quiet("systemctl", &["daemon-reload"]);
+            let template = Path::new("/etc/systemd/system/suzu@.service");
+            if template.try_exists()? {
+                run_cmd_checked("systemctl", &["disable", &unit_name])?;
+                for cmd in ["list-units", "list-unit-files"] {
+                    let rows = command_stdout(
+                        "systemctl",
+                        &[cmd, "--no-legend", "--plain", "suzu@*.service"],
+                    )
+                    .context(
+                        "cannot check for other Suzu instances, retaining shared installation",
+                    )?;
+                    if shared_units(&rows, &unit_name) {
+                        writeln!(out, "Other Suzu instances remain. Retained shared files.")?;
+                        return Ok(());
+                    }
+                }
+                super::remove_owned(template)?;
+                run_cmd_checked("systemctl", &["daemon-reload"])?;
+            }
         }
         LinuxInit::OpenRc => {
-            let _ = run_cmd_quiet("rc-service", &["suzu", "stop"]);
-            let _ = run_cmd_quiet("rc-update", &["del", "suzu", "default"]);
-            let _ = std::fs::remove_file("/etc/init.d/suzu");
+            if Path::new("/etc/runlevels/default/suzu").try_exists()? {
+                run_cmd_checked("rc-update", &["del", "suzu", "default"])?;
+            }
+            super::remove_owned("/etc/init.d/suzu")?;
         }
         LinuxInit::Runit => {
-            let _ = run_cmd_quiet("sv", &["down", "suzu"]);
-            let _ = std::fs::remove_file("/var/service/suzu");
-            let _ = std::fs::remove_dir_all("/etc/sv/suzu");
+            for file in [
+                "/var/service/suzu",
+                "/etc/sv/suzu/run",
+                "/etc/sv/suzu/log/run",
+            ] {
+                super::remove_owned(file)?;
+            }
         }
-        LinuxInit::None => {}
+        LinuxInit::None => {
+            for file in [
+                "/etc/systemd/system/suzu@.service",
+                "/etc/init.d/suzu",
+                "/etc/sv/suzu/run",
+            ] {
+                anyhow::ensure!(
+                    !Path::new(file).try_exists()?,
+                    "cannot verify service stop for {file}, retaining installation"
+                );
+            }
+        }
     }
-    let _ = std::fs::remove_file("/etc/udev/rules.d/60-suzu.rules");
+    super::remove_owned("/etc/udev/rules.d/60-suzu.rules")?;
     if command_exists("udevadm") {
         let _ = run_cmd_quiet("udevadm", &["control", "--reload-rules"]);
     }
-    if Path::new("/usr/local/bin/suzu").exists() {
-        let _ = std::fs::remove_file("/usr/local/bin/suzu");
-    }
+    super::remove_owned("/usr/local/bin/suzu")?;
     writeln!(out, "==> Suzu uninstalled cleanly.")?;
     Ok(())
 }
@@ -816,6 +966,32 @@ fn group_exists(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_grace_is_extended_before_stop_and_foreign_definitions_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unit");
+        for (current, legacy) in [
+            (
+                SYSTEMD_UNIT_TEMPLATE.to_owned(),
+                SYSTEMD_UNIT_TEMPLATE.replace("infinity", "10s"),
+            ),
+            (
+                render_openrc_script("dev"),
+                render_openrc_script("dev").replace("SIGINT/300", "SIGINT/10/SIGTERM/5"),
+            ),
+        ] {
+            std::fs::write(&path, &legacy).unwrap();
+            let result = protect_stop(&path, &current, &legacy, || {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
+                anyhow::bail!("reload failed")
+            });
+            assert!(result.is_err());
+            std::fs::write(&path, "foreign").unwrap();
+            assert!(protect_stop(&path, &current, &legacy, || panic!()).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "foreign");
+        }
+    }
 
     #[test]
     fn activation_propagates_command_failures() {
@@ -981,5 +1157,16 @@ mod tests {
         assert!(run.contains("/var/lib/suzu/suzu.toml"));
         let log = render_runit_log_script();
         assert!(log.contains("exec svlogd -tt /var/log/suzu"));
+    }
+    #[test]
+    fn shared_instances_retain_files() {
+        assert!(shared_units(
+            "suzu@other.service enabled",
+            "suzu@me.service"
+        ));
+        assert!(!shared_units(
+            "suzu@.service disabled\nsuzu@me.service inactive",
+            "suzu@me.service"
+        ));
     }
 }

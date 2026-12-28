@@ -1,7 +1,7 @@
 //! Line-delimited JSON-RPC for the two local Suzu tools.
 
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 
 #[derive(Debug, PartialEq)]
 pub enum ToolCall<'a> {
@@ -14,16 +14,37 @@ pub fn run_stdio(send: impl FnMut(ToolCall<'_>) -> Result<String, String>) -> io
 }
 
 fn serve(
-    input: impl BufRead,
+    mut input: impl BufRead,
     mut output: impl Write,
     mut send: impl FnMut(ToolCall<'_>) -> Result<String, String>,
 ) -> io::Result<()> {
-    for line in input.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    loop {
+        let mut line = Vec::new();
+        if input
+            .by_ref()
+            .take(LIMIT + 1)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            break;
+        }
+        if line.len() as u64 > LIMIT {
+            if line.last() != Some(&b'\n') {
+                input.skip_until(b'\n')?;
+            }
+            writeln!(
+                output,
+                "{}",
+                error(&Value::Null, -32600, "Request too large")
+            )?;
+            output.flush()?;
             continue;
         }
-        let response = match serde_json::from_str::<Value>(&line) {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let response = match serde_json::from_slice::<Value>(&line) {
             Ok(req) => reply(&req, &mut send),
             Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
         };
@@ -158,5 +179,15 @@ mod tests {
         }
         assert_eq!(out[9]["result"]["content"][0]["text"], "{}");
         assert_eq!(out[10]["result"]["isError"], true);
+    }
+    #[test]
+    fn oversized_record_does_not_swallow_next_rpc() {
+        let mut bytes = vec![b'x'; 2 * 1024 * 1024 + 25];
+        bytes.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}\n");
+        let mut output = Vec::new();
+        serve(bytes.as_slice(), &mut output, |_| panic!()).unwrap();
+        let s = String::from_utf8(output).unwrap();
+        assert_eq!(s.lines().count(), 2);
+        assert!(s.contains("Request too large") && s.contains("\"id\":9"));
     }
 }

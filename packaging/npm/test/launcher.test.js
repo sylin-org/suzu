@@ -65,3 +65,23 @@ test("pinnedChecksumFor reads 64-hex hashes and ignores empty dev manifests", ()
   );
   assert.equal(pinnedChecksumFor("suzu-linux-i686", { binaries: {} }), null);
 });
+
+test("cached launcher verifies bytes and receipt identity before execution", () => {
+  const fs = require("node:fs");
+  const { cachedBinary } = require("../bin/install");
+  const dir = fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "suzu-cache-"));
+  try {
+    const file = dir + "/binary";
+    fs.writeFileSync(file, "checked");
+    const pin = sha256Hex(Buffer.from("checked"));
+    assert.ok(cachedBinary(file, "asset", pin));
+    assert.equal(cachedBinary(file, "asset", null), false);
+    fs.writeFileSync(file + ".sha256", JSON.stringify({version: pkg.version, asset: "asset", digest: pin}));
+    assert.equal(cachedBinary(file, "asset", null, "old"), false);
+    assert.ok(cachedBinary(file, "asset", null));
+    fs.writeFileSync(file, "changed");
+    assert.throws(() => cachedBinary(file, "asset", pin), /SHA-256 mismatch/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

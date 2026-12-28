@@ -51,6 +51,22 @@ run_rc_command \"$1\"
     )
 }
 
+fn ensure_stopped(code: Option<i32>, stdout: &str, stderr: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        code == Some(1) && stdout.trim() == "suzu is not running." && stderr.trim().is_empty(),
+        "cannot confirm rc.d stop ({code:?}): {stdout} {stderr}"
+    );
+    Ok(())
+}
+
+fn startup_setting(code: Option<i32>, stderr: &str) -> anyhow::Result<bool> {
+    match (code, stderr.trim()) {
+        (Some(0), "") => Ok(true),
+        (Some(1), "sysrc: unknown variable 'suzu_enable'") => Ok(false),
+        _ => anyhow::bail!("cannot verify suzu_enable ({code:?}): {stderr}"),
+    }
+}
+
 #[cfg(target_os = "freebsd")]
 pub(super) fn run_freebsd(
     opts: &InstallOptions,
@@ -73,14 +89,14 @@ pub(super) fn run_freebsd(
         .or_else(|| command_stdout("id", &["-un"]).map(|s| s.trim().to_string()))
         .or_else(|| std::env::var("USER").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "root".to_string());
-    validate_account(&target_user, opts.dry_run)?;
+    validate_account(&target_user, opts.plan().preview)?;
     let current_exe =
         std::env::current_exe().context("could not resolve current executable path")?;
     let bin_dest = Path::new("/usr/local/bin/suzu");
     let rc_dest = Path::new("/usr/local/etc/rc.d/suzu");
 
-    if !(is_root && opts.yes && !opts.dry_run) {
-        if opts.uninstall {
+    if !(is_root && opts.yes && !opts.plan().preview) {
+        if opts.plan().removing() {
             writeln!(
                 out,
                 "Hey! On {version}, uninstalling Suzu will remove its system files:"
@@ -114,7 +130,7 @@ pub(super) fn run_freebsd(
                 out,
                 "  2. Add `{target_user}` to the `dialer` group (`pw groupmod dialer -m {target_user}`)"
             )?;
-            if !opts.no_service {
+            if opts.plan().activate() {
                 writeln!(
                     out,
                     "  3. Install & enable rc.d service `{}` (config in /var/db/suzu/suzu.toml)",
@@ -139,7 +155,7 @@ pub(super) fn run_freebsd(
             None => shell_join(&sudo_args),
         };
 
-        if opts.dry_run {
+        if opts.plan().preview {
             writeln!(out, "Dry run — nothing changed.")?;
             writeln!(out, "To apply, run:\n  {cmd_preview}")?;
             return Ok(ExitCode::SUCCESS);
@@ -177,13 +193,13 @@ pub(super) fn run_freebsd(
         ));
     }
 
-    if opts.dry_run {
+    if opts.plan().preview {
         writeln!(out, "Dry run — nothing changed.")?;
         return Ok(ExitCode::SUCCESS);
     }
 
     if !opts.yes {
-        let verb = if opts.uninstall {
+        let verb = if opts.plan().removing() {
             "Remove Suzu from this machine?"
         } else {
             "Apply these changes now?"
@@ -194,18 +210,40 @@ pub(super) fn run_freebsd(
         }
     }
 
-    if opts.uninstall {
-        let _ = run_cmd_quiet("service", &["suzu", "stop"]);
-        let _ = run_cmd_quiet("sysrc", &["-x", "suzu_enable"]);
-        let _ = std::fs::remove_file(rc_dest);
-        if bin_dest.exists() {
-            let _ = std::fs::remove_file(bin_dest);
+    let config = Path::new("/var/db/suzu/suzu.toml");
+    if opts.plan().activate() {
+        suzu::config::Config::load(Some(config))?.0.listen_addr()?;
+    }
+    if opts.plan().removing() {
+        super::check_owned(bin_dest, &std::fs::read(&current_exe)?)?;
+        super::check_owned(rc_dest, render_freebsd_rc_script(&target_user).as_bytes())?;
+    }
+    opts.plan().stop_existing(rc_dest.try_exists()?, || {
+        run_cmd_checked("service", &["suzu", "onestop"])?;
+        let probe = std::process::Command::new("service")
+            .args(["suzu", "onestatus"])
+            .output()?;
+        ensure_stopped(
+            probe.status.code(),
+            &String::from_utf8_lossy(&probe.stdout),
+            &String::from_utf8_lossy(&probe.stderr),
+        )
+    })?;
+    if opts.plan().removing() {
+        let probe = std::process::Command::new("sysrc")
+            .args(["-n", "suzu_enable"])
+            .output()?;
+        if startup_setting(probe.status.code(), &String::from_utf8_lossy(&probe.stderr))? {
+            run_cmd_checked("sysrc", &["-x", "suzu_enable"])?;
         }
-        writeln!(out, "==> Suzu uninstalled cleanly.")?;
+        super::remove_owned(rc_dest)?;
+        super::remove_owned(bin_dest)?;
+        writeln!(
+            out,
+            "==> Removed Suzu service and binary. Existing configuration retained."
+        )?;
         return Ok(ExitCode::SUCCESS);
     }
-
-    let _ = run_cmd_quiet("service", &["suzu", "stop"]);
 
     if target_user != "root" && command_exists("pw") {
         let _ = run_cmd_quiet("pw", &["groupmod", "dialer", "-m", &target_user]);
@@ -228,14 +266,17 @@ pub(super) fn run_freebsd(
         writeln!(out, "==> Verified {}", bin_dest.display())?;
     }
 
-    if !opts.no_service {
+    if opts.plan().activate() {
         if let Some(parent) = rc_dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(rc_dest, render_freebsd_rc_script(&target_user))?;
         std::fs::set_permissions(rc_dest, std::fs::Permissions::from_mode(0o755))?;
-        run_cmd_checked("sysrc", &["suzu_enable=YES"])?;
-        run_cmd_checked("service", &["suzu", "start"])?;
+        opts.plan().start_verified(config, || {
+            run_cmd_checked("sysrc", &["suzu_enable=YES"])?;
+            run_cmd_checked("service", &["suzu", "start"])?;
+            run_cmd_checked("service", &["suzu", "status"])
+        })?;
         writeln!(out, "==> FreeBSD rc.d service suzu started")?;
     }
 
@@ -250,6 +291,16 @@ pub(super) fn run_freebsd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_failure_is_neither_stopped_nor_absent() {
+        ensure_stopped(Some(1), "suzu is not running.", "").unwrap();
+        assert!(ensure_stopped(Some(1), "", "permission denied").is_err());
+        assert!(ensure_stopped(Some(0), "running", "").is_err());
+        assert!(startup_setting(Some(1), "permission denied").is_err());
+        assert!(!startup_setting(Some(1), "sysrc: unknown variable 'suzu_enable'").unwrap());
+        assert!(startup_setting(Some(0), "").unwrap());
+    }
 
     #[test]
     fn renders_freebsd_rc_script() {

@@ -13,10 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serialport::SerialPortType;
 
+use super::{matching_boards_for_fingerprint, resolve_unambiguous_slip_board};
 use crate::device::flash::rp2040_uf2::{self, DEFAULT_UF2_BOARD_ID, Uf2VolumeInfo};
-use crate::device::flash::{
-    self, ChipFingerprint, FlashOutcome, load_firmware_bytes, print_stderr_progress, sha256_hex,
-};
+use crate::device::flash::{self, ChipFingerprint, FlashOutcome, print_stderr_progress};
 use crate::device::manifest::{BoardManifest, BoardSpec};
 use crate::device::{DeviceInventory, DeviceKind, PortStatus};
 
@@ -47,31 +46,19 @@ pub struct DetectedPort {
 pub fn run(opts: SetupOptions) -> Result<()> {
     let extra_dirs: Vec<PathBuf> = opts.devices_dir.iter().cloned().collect();
     let manifest = BoardManifest::load_with_overlays(&extra_dirs);
-    let inventory = probe_running_service(&opts.host);
+    let authority = execution_authority(&opts.host)?;
+    let inventory = authority.inventory(&opts)?;
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout();
 
     if opts.probe_only {
-        return run_probe_only(
-            &manifest,
-            inventory.as_ref(),
-            &opts,
-            &mut stdin,
-            &mut stdout,
-        );
+        return run_probe_only(&manifest, inventory, &opts, &mut stdin, &mut stdout);
     }
 
     if let Some(board_id) = opts.board.as_deref() {
         let spec = resolve_board_by_id(&manifest, board_id)?;
         if spec.flash_method == "rp2040-uf2" {
-            return run_uf2_board_setup(
-                &manifest,
-                inventory.as_ref(),
-                &opts,
-                spec,
-                &mut stdin,
-                &mut stdout,
-            );
+            return run_uf2_board_setup(&manifest, inventory, &opts, spec, &mut stdin, &mut stdout);
         }
     }
 
@@ -82,7 +69,7 @@ pub fn run(opts: SetupOptions) -> Result<()> {
         }
         return run_for_port(
             &manifest,
-            inventory.as_ref(),
+            inventory,
             &opts,
             &port_name,
             &mut stdin,
@@ -91,7 +78,7 @@ pub fn run(opts: SetupOptions) -> Result<()> {
     }
 
     let uf2_vols = rp2040_uf2::find_uf2_volumes(DEFAULT_UF2_BOARD_ID);
-    let ports = scan_ports(&manifest, inventory.as_ref())?;
+    let ports = scan_ports(&manifest, inventory)?;
     if ports.is_empty() && uf2_vols.is_empty() {
         print_no_ports_help(&mut stdout)?;
         return Ok(());
@@ -110,12 +97,12 @@ pub fn run(opts: SetupOptions) -> Result<()> {
     }
 
     if opts.auto {
-        return run_auto_all(&manifest, inventory.as_ref(), &opts, &ports, &mut stdout);
+        return run_auto_all(&manifest, inventory, &opts, &ports, &mut stdout);
     }
 
     run_interactive(
         &manifest,
-        inventory.as_ref(),
+        inventory,
         &opts,
         &ports,
         &uf2_vols,
@@ -189,7 +176,10 @@ fn probe_serial_port(
         return print_rp2040_serial_probe_report(manifest, port_name, vp, &uf2_vols, out);
     }
 
-    warn_if_port_busy(port_name, inventory);
+    anyhow::ensure!(
+        inventory.is_none(),
+        "active ROM probing requires exclusive offline setup"
+    );
     writeln!(out, "Probing silicon on {port_name}...")?;
     let fp = flash::esp_slip::fingerprint_port(port_name)?;
     print_fingerprint_report(manifest, port_name, &fp, vid_pid, out)
@@ -211,7 +201,7 @@ fn run_for_port(
     }
 
     if opts.auto {
-        if can_delegate_to_daemon(inventory, opts) {
+        if inventory.is_some() {
             writeln!(
                 out,
                 "Flashing {port_name} via running `suzu serve` ({})...",
@@ -301,7 +291,7 @@ fn run_auto_all(
             continue;
         }
 
-        if can_delegate_to_daemon(inventory, opts) {
+        if inventory.is_some() {
             writeln!(
                 out,
                 "Flashing {} via running `suzu serve` ({})...",
@@ -436,7 +426,7 @@ fn handle_port_action(
             probe_serial_port(manifest, inventory, port_name, vid_pid, out)?;
         }
         PortAction::Flash => {
-            if can_delegate_to_daemon(inventory, opts) && opts.board.is_none() {
+            if inventory.is_some() && opts.board.is_none() {
                 let target = live_target(inventory, port_name);
                 let plan = daemon_plan(&opts.host, target, inventory, port_name)?;
                 for (board, approval) in &plan.images {
@@ -521,9 +511,8 @@ fn run_for_uf2_volume_path(
         None => pick_uf2_board_for_volume(manifest, &vol, opts.auto, stdin, out)?,
     };
 
-    let image = load_firmware_bytes(spec, opts.firmware_dir.as_deref())?;
-    rp2040_uf2::validate_uf2_image(&image)?;
-    let digest = sha256_hex(&image);
+    let super::update::Prepared { image, digest } =
+        super::update::prepare(spec, opts.firmware_dir.as_deref(), None)?;
     confirm_and_flash_uf2_volume(&vol, spec, &image, &digest, opts, stdin, out)
 }
 
@@ -548,9 +537,8 @@ fn run_uf2_board_setup(
     out: &mut dyn Write,
 ) -> Result<()> {
     let expected_board_id = rp2040_uf2::required_board_id(spec)?;
-    let image = load_firmware_bytes(spec, opts.firmware_dir.as_deref())?;
-    rp2040_uf2::validate_uf2_image(&image)?;
-    let digest = sha256_hex(&image);
+    let super::update::Prepared { image, digest } =
+        super::update::prepare(spec, opts.firmware_dir.as_deref(), None)?;
 
     if let Some(port_name) = opts.port.as_deref()
         && looks_like_volume_path(port_name)
@@ -593,7 +581,7 @@ fn run_uf2_board_setup(
     }
 
     if let Some(port_name) = serial_port.as_deref() {
-        if can_delegate_to_daemon(inventory, opts) {
+        if inventory.is_some() {
             let summary = delegate(
                 &opts.host,
                 live_target(inventory, port_name),
@@ -706,9 +694,8 @@ fn confirm_and_flash(
     }
 
     ensure_slip_board(spec)?;
-    let image = load_firmware_bytes(spec, opts.firmware_dir.as_deref())?;
-    flash::esp_slip::validate_esp_image(spec, &image)?;
-    let digest = sha256_hex(&image);
+    let super::update::Prepared { image, digest } =
+        super::update::prepare(spec, opts.firmware_dir.as_deref(), None)?;
 
     if !opts.auto {
         warn_if_port_busy(port_name, inventory);
@@ -730,7 +717,7 @@ fn confirm_and_flash(
         }
     }
 
-    if can_delegate_to_daemon(inventory, opts) {
+    if inventory.is_some() {
         writeln!(
             out,
             "Flashing '{}' onto {} via running `suzu serve` ({})...",
@@ -761,9 +748,8 @@ fn flash_verified_spec(
     expected: &ChipFingerprint,
 ) -> Result<()> {
     ensure_slip_board(spec)?;
-    let image = load_firmware_bytes(spec, opts.firmware_dir.as_deref())?;
-    flash::esp_slip::validate_esp_image(spec, &image)?;
-    let digest = sha256_hex(&image);
+    let super::update::Prepared { image, digest } =
+        super::update::prepare(spec, opts.firmware_dir.as_deref(), None)?;
     flash_probed_port(port_name, spec, image, &digest, out, expected)
 }
 
@@ -1141,6 +1127,9 @@ fn find_port_vid_pid(
     {
         return Some(vp);
     }
+    if inventory.is_some() {
+        return None;
+    }
     let available = super::serial::available_serial_ports().ok()?;
     available.into_iter().find_map(|info| {
         if !info.port_name.eq_ignore_ascii_case(port_name) {
@@ -1151,55 +1140,6 @@ fn find_port_vid_pid(
             _ => None,
         }
     })
-}
-
-/// Match manifest boards against detected silicon chip magic (narrowed by USB VID:PID if available).
-pub fn matching_boards_for_fingerprint<'a>(
-    manifest: &'a BoardManifest,
-    fp: &ChipFingerprint,
-    vid_pid: Option<(u16, u16)>,
-) -> Vec<&'a BoardSpec> {
-    let magic_matches = manifest.by_chip_magic(fp.chip_magic);
-    if let Some((vid, pid)) = vid_pid {
-        let narrowed: Vec<&BoardSpec> = magic_matches
-            .iter()
-            .copied()
-            .filter(|b| b.matches_vid_pid(vid, pid))
-            .collect();
-        if !narrowed.is_empty() {
-            return narrowed;
-        }
-    }
-    magic_matches
-}
-
-/// Resolve a single unambiguous ESP SLIP board from silicon fingerprint, or abort cleanly.
-pub fn resolve_unambiguous_slip_board<'a>(
-    manifest: &'a BoardManifest,
-    fp: &ChipFingerprint,
-    vid_pid: Option<(u16, u16)>,
-) -> Result<&'a BoardSpec> {
-    let matches = matching_boards_for_fingerprint(manifest, fp, vid_pid);
-    match matches.as_slice() {
-        [] => bail!(
-            "silicon {} ({:#010x}) does not match any supported board in manifest",
-            fp.family,
-            fp.chip_magic
-        ),
-        [spec] => {
-            ensure_slip_board(spec)?;
-            Ok(*spec)
-        }
-        many => {
-            let ids: Vec<&str> = many.iter().map(|b| b.id.as_str()).collect();
-            bail!(
-                "silicon {} ({:#010x}) matches multiple boards ({}); pass --board explicitly",
-                fp.family,
-                fp.chip_magic,
-                ids.join(", ")
-            )
-        }
-    }
 }
 
 fn pick_slip_board_for_fingerprint<'a>(
@@ -1431,10 +1371,6 @@ fn live_target<'a>(inventory: Option<&'a DeviceInventory>, port: &'a str) -> &'a
         .map_or(port, |d| &d.id)
 }
 
-fn can_delegate_to_daemon(inventory: Option<&DeviceInventory>, opts: &SetupOptions) -> bool {
-    inventory.is_some() && opts.firmware_dir.is_none() && opts.devices_dir.is_none()
-}
-
 fn percent_encode_path_segment(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
@@ -1521,21 +1457,70 @@ fn delegate(
     Ok(trimmed.to_string())
 }
 
-fn probe_running_service(host: &str) -> Option<DeviceInventory> {
-    let (code, body) = crate::http_client::request(
-        host,
+enum Authority {
+    Daemon(DeviceInventory),
+    Direct(std::net::TcpListener),
+}
+
+impl Authority {
+    fn inventory(&self, opts: &SetupOptions) -> Result<Option<&DeviceInventory>> {
+        Ok(match self {
+            Authority::Direct(_reservation) => None,
+            Authority::Daemon(inv) => {
+                anyhow::ensure!(
+                    opts.devices_dir.is_none() && opts.firmware_dir.is_none(),
+                    "local firmware overrides cannot bypass the running service; configure its packs or stop it first"
+                );
+                Some(inv)
+            }
+        })
+    }
+}
+fn execution_authority(host: &str) -> Result<Authority> {
+    let addr = host.trim_start_matches("http://").trim_end_matches('/');
+    let addr = addr
+        .strip_prefix("localhost:")
+        .map_or_else(|| addr.to_owned(), |p| format!("127.0.0.1:{p}"));
+    let socket = addr
+        .parse::<std::net::SocketAddr>()
+        .context("setup requires a numeric loopback address or localhost")?;
+    anyhow::ensure!(
+        socket.ip().is_loopback() && socket.port() != 0,
+        "setup requires a loopback service endpoint"
+    );
+    let result = crate::http_client::request(
+        &addr,
         "GET",
         "/api/v1/devices",
         "",
         "text/plain",
-        Duration::from_millis(200),
-        Duration::from_millis(400),
-    )
-    .ok()?;
-    if code != 200 {
-        return None;
+        Duration::from_secs(3),
+        Duration::from_secs(3),
+    );
+    resolve_authority(socket, result)
+}
+
+fn resolve_authority(
+    socket: std::net::SocketAddr,
+    result: Result<(u16, String)>,
+) -> Result<Authority> {
+    match result {
+        Ok((200, body)) => Ok(Authority::Daemon(
+            serde_json::from_str(&body)
+                .context("invalid Suzu inventory, refusing direct access")?,
+        )),
+        Ok((code, _)) => bail!("inventory returned HTTP {code}, refusing direct access"),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused) =>
+        {
+            let reservation = std::net::TcpListener::bind(socket)
+                .context("service endpoint changed while acquiring setup ownership")?;
+            Ok(Authority::Direct(reservation))
+        }
+        Err(err) => Err(err.context("cannot establish service ownership, refusing direct access")),
     }
-    serde_json::from_str(&body).ok()
 }
 
 #[cfg(test)]
@@ -1688,7 +1673,7 @@ mod tests {
         let spec = manifest.by_id("rp2040-matrix").unwrap();
 
         let fw_dir = tempfile::tempdir().unwrap();
-        let uf2_bytes = load_firmware_bytes(spec, None).unwrap();
+        let uf2_bytes = flash::load_firmware_bytes(spec, None).unwrap();
         std::fs::write(fw_dir.path().join(&spec.firmware), &uf2_bytes).unwrap();
 
         let vol_dir = tempfile::tempdir().unwrap();
@@ -1778,11 +1763,46 @@ mod tests {
             devices_dir: None,
             host: "127.0.0.1:7899".into(),
         };
-        assert!(can_delegate_to_daemon(Some(&inv), &opts_default));
-        assert!(!can_delegate_to_daemon(None, &opts_default));
+        let authority = Authority::Daemon(inv);
+        assert!(authority.inventory(&opts_default).unwrap().is_some());
 
         let mut opts_custom_fw = opts_default.clone();
         opts_custom_fw.firmware_dir = Some(PathBuf::from("fw"));
-        assert!(!can_delegate_to_daemon(Some(&inv), &opts_custom_fw));
+        assert!(authority.inventory(&opts_custom_fw).is_err());
+    }
+    #[test]
+    fn uncertain_inventory_never_permits_direct_access() {
+        for reply in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{",
+            "HTTP/1.1 503 Busy\r\n\r\n",
+            "",
+        ] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = server.local_addr().unwrap();
+            let peer = std::thread::spawn(move || {
+                use std::io::Read;
+                let (mut s, _) = server.accept().unwrap();
+                let _ = s.read(&mut [0; 1024]);
+                let _ = s.write_all(reply.as_bytes());
+            });
+            assert!(execution_authority(&addr.to_string()).is_err());
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn only_refusal_can_reserve_direct_setup_exclusively() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let probe = |kind: std::io::ErrorKind| {
+            resolve_authority(addr, Err(std::io::Error::from(kind).into()))
+        };
+        assert!(probe(std::io::ErrorKind::TimedOut).is_err());
+        let direct = probe(std::io::ErrorKind::ConnectionRefused).unwrap();
+        assert!(matches!(direct, Authority::Direct(_)));
+        assert!(probe(std::io::ErrorKind::ConnectionRefused).is_err());
+        drop(direct);
+        assert!(probe(std::io::ErrorKind::ConnectionRefused).is_ok());
     }
 }

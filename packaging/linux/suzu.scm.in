@@ -55,7 +55,7 @@ executable from the matching Linux release.")
            (cons (string-append "HOME=" home) (default-environment-variables))
            #:file-creation-mask #o077
            #:log-file "/var/log/suzu.log")))
-     (stop #~(make-kill-destructor))))))
+     (stop #~(make-kill-destructor SIGINT #:grace-period 300))))))
 
 (define (suzu-services user)
   (list (simple-service 'suzu-profile profile-service-type (list suzu-package))

@@ -25,7 +25,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline, Wrap};
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -236,17 +236,57 @@ impl PulseModel {
 }
 
 fn activity_from_raw_metrics(metrics: &BTreeMap<String, String>) -> Option<PulseActivity> {
-    let label = metrics
-        .get("progress.label")
-        .or_else(|| metrics.get("progress.id"))?;
-    let pct = metrics
-        .get("progress.pct")
-        .and_then(|s| s.trim().trim_end_matches('%').parse::<u8>().ok())
-        .map(|p| p.min(100));
-    let state = metrics
-        .get("progress.state")
-        .cloned()
-        .unwrap_or_else(|| "running".into());
+    let get = |key: &str| {
+        metrics
+            .get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    };
+    let parse = |value: &str| -> Option<u8> {
+        let raw = value.trim_matches(' ');
+        let raw = raw.strip_suffix('%').unwrap_or(raw);
+        let (whole, frac) = match raw.split_once('.') {
+            Some((_, "")) => return None,
+            Some(pair) => pair,
+            None => (raw, ""),
+        };
+        if whole.is_empty()
+            || !whole
+                .bytes()
+                .chain(frac.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let n = whole.parse::<u32>().unwrap_or(100).min(100);
+        Some((n + u32::from(frac.as_bytes().first().is_some_and(|d| *d >= b'5'))).min(100) as u8)
+    };
+    let label = get("progress.label").or_else(|| get("progress.id"));
+    let state = get("progress.state");
+    let raw = get("progress.pct");
+    let (label, pct) = if label.is_some() || state.is_some() || raw.is_some() {
+        (label.unwrap_or("TASK"), raw.and_then(parse))
+    } else {
+        let (key, value) = metrics
+            .iter()
+            .find(|(k, v)| k.starts_with("progress.") && *k != "progress.count" && !v.is_empty())?;
+        let pct = parse(value);
+        let name = &key["progress.".len()..];
+        let label = if pct.is_none() {
+            value.as_str()
+        } else if matches!(name, "value" | "") {
+            "PROGRESS"
+        } else {
+            name
+        };
+        (label, pct)
+    };
+    let state = if matches!(state, Some("WAIT" | "waiting")) {
+        "waiting"
+    } else {
+        "running"
+    }
+    .to_string();
     let id = metrics
         .get("progress.id")
         .cloned()
@@ -258,7 +298,7 @@ fn activity_from_raw_metrics(metrics: &BTreeMap<String, String>) -> Option<Pulse
     Some(PulseActivity {
         id,
         state,
-        label: label.clone(),
+        label: label.to_owned(),
         pct,
         remaining_ms: 30_000,
         active_count,
@@ -647,44 +687,19 @@ async fn sse_reader_with_timeout(
         .to_string();
 
     loop {
-        if let Ok(stream) = TcpStream::connect(&clean_host).await {
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(read_timeout, TcpStream::connect(&clean_host)).await
+        {
             refused = 0;
             let (read_half, mut write_half) = stream.into_split();
             let req = format!(
                 "GET /api/v1/events?client=pulse HTTP/1.1\r\nHost: {clean_host}\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n"
             );
-            if write_half.write_all(req.as_bytes()).await.is_ok() {
-                let mut reader = BufReader::new(read_half);
-                let mut line = String::new();
-                let mut reading_headers = true;
-                let mut event_name = String::new();
-                let mut data_buf = String::new();
-                loop {
-                    line.clear();
-                    match tokio::time::timeout(read_timeout, reader.read_line(&mut line)).await {
-                        Ok(Ok(0) | Err(_)) | Err(_) => break,
-                        Ok(Ok(_)) if reading_headers => {
-                            reading_headers = line != "\r\n" && line != "\n";
-                            continue;
-                        }
-                        Ok(Ok(_)) => {}
-                    }
-                    let trimmed = line.trim_end_matches(['\r', '\n']);
-                    if trimmed.is_empty() {
-                        if !data_buf.is_empty() {
-                            dispatch_sse(&event_name, &data_buf, &tx).await;
-                        }
-                        event_name.clear();
-                        data_buf.clear();
-                    } else if let Some(ev) = trimmed.strip_prefix("event:") {
-                        event_name = ev.trim().to_string();
-                    } else if let Some(d) = trimmed.strip_prefix("data:") {
-                        if !data_buf.is_empty() {
-                            data_buf.push('\n');
-                        }
-                        data_buf.push_str(d.trim_start());
-                    }
-                }
+            if matches!(
+                tokio::time::timeout(read_timeout, write_half.write_all(req.as_bytes())).await,
+                Ok(Ok(()))
+            ) {
+                let _ = read_events(read_half, &tx, read_timeout).await;
             }
             let _ = tx.send(SseMsg::Disconnected).await;
         } else if forwarded {
@@ -697,27 +712,79 @@ async fn sse_reader_with_timeout(
     }
 }
 
-async fn dispatch_sse(event: &str, data: &str, tx: &mpsc::Sender<SseMsg>) {
-    match event {
-        "state" => {
-            if let Ok(parsed) = serde_json::from_str::<PulseState>(data) {
-                let _ = tx.send(SseMsg::State(Box::new(parsed))).await;
+async fn read_events(
+    mut read: impl tokio::io::AsyncRead + Unpin,
+    tx: &mpsc::Sender<SseMsg>,
+    limit: Duration,
+) -> Result<()> {
+    use crate::http_client::{MAX_BODY, ResponseDecoder};
+    let mut decoder = ResponseDecoder::default();
+    let mut buffer = [0; 8192];
+    let mut body = Vec::new();
+    let mut line = Vec::new();
+    let mut event = String::new();
+    let mut data = String::new();
+    let mut size = 0;
+    let mut deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let n = tokio::time::timeout_at(deadline, read.read(&mut buffer)).await??;
+        if n == 0 {
+            return Ok(());
+        }
+        decoder.push(&buffer[..n], &mut body)?;
+        if let Some(code) = decoder.status {
+            anyhow::ensure!(
+                code == 200 && decoder.event_stream,
+                "invalid event stream response"
+            );
+        }
+        for b in body.drain(..) {
+            size += 1;
+            anyhow::ensure!(size <= MAX_BODY, "oversized SSE event");
+            if b != b'\n' {
+                line.push(b);
+                continue;
             }
-        }
-        "log" => {
-            if let Ok(parsed) = serde_json::from_str::<Vec<PulseLogEntry>>(data) {
-                let _ = tx.send(SseMsg::Log(parsed)).await;
+            let field = std::str::from_utf8(&line)?.trim_end_matches('\r');
+            if field.is_empty() {
+                if !data.is_empty()
+                    && tokio::time::timeout_at(deadline, dispatch_sse(&event, &data, tx)).await?
+                {
+                    deadline = tokio::time::Instant::now() + limit;
+                }
+                event.clear();
+                data.clear();
+                size = 0;
+            } else if let Some(v) = field.strip_prefix("event:") {
+                event = v.trim().to_owned();
+            } else if let Some(v) = field.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(v.strip_prefix(' ').unwrap_or(v));
             }
+            line.clear();
         }
-        "devices" => {
-            if let Ok(parsed) = serde_json::from_str::<PulseInventory>(data) {
-                let _ = tx.send(SseMsg::Devices(parsed)).await;
-            }
+        if decoder.done() {
+            return Ok(());
         }
-        "bye" => {
-            let _ = tx.send(SseMsg::Bye).await;
-        }
-        _ => {}
+    }
+}
+
+async fn dispatch_sse(event: &str, data: &str, tx: &mpsc::Sender<SseMsg>) -> bool {
+    let msg = match event {
+        "state" => serde_json::from_str(data)
+            .ok()
+            .map(|v| SseMsg::State(Box::new(v))),
+        "log" => serde_json::from_str(data).ok().map(SseMsg::Log),
+        "devices" => serde_json::from_str(data).ok().map(SseMsg::Devices),
+        "bye" => Some(SseMsg::Bye),
+        "heartbeat" => return serde_json::from_str::<u64>(data).is_ok(),
+        _ => None,
+    };
+    match msg {
+        Some(msg) => tx.send(msg).await.is_ok(),
+        None => false,
     }
 }
 
@@ -1359,7 +1426,7 @@ mod tests {
             assert!(matches!(rx.recv().await, Some(SseMsg::Disconnected)));
             let (mut stream, _) = listener.accept().await.unwrap();
             stream
-                .write_all(b"HTTP/1.1 200 OK\r\n\r\nevent: log\ndata: []\n\n")
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: log\ndata: []\n\n")
                 .await
                 .unwrap();
             assert!(matches!(rx.recv().await, Some(SseMsg::Log(_))));
@@ -1529,5 +1596,75 @@ mod tests {
         assert!(!hot_blink_hidden(Duration::from_millis(640), false));
         assert!(hot_blink_hidden(Duration::from_millis(700), false));
         assert!(!hot_blink_hidden(Duration::from_millis(700), true));
+    }
+    #[test]
+    fn shared_legacy_progress_cases() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/progress.json");
+        if !path.exists() {
+            return;
+        }
+        type Case = (BTreeMap<String, String>, String, Option<u8>, String);
+        let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for (metrics, label, pct, state) in cases {
+            let row = activity_from_raw_metrics(&metrics).unwrap();
+            assert_eq!((row.label, row.pct, row.state), (label, pct, state));
+        }
+    }
+    #[tokio::test]
+    async fn empty_or_malformed_blocks_do_not_renew_liveness() {
+        use tokio::io::AsyncWriteExt;
+        let (tx, _rx) = mpsc::channel(2);
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await
+            .unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                if peer
+                    .write_all(b"\n: ping\n\nevent: state\ndata: bad\n\n")
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_events(stream, &tx, Duration::from_millis(120)),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        task.await.unwrap();
+        assert!(dispatch_sse("heartbeat", "123", &tx).await);
+        assert!(!dispatch_sse("heartbeat", "invalid", &tx).await);
+        assert!(dispatch_sse("log", "[]", &tx).await);
+    }
+
+    #[tokio::test]
+    async fn fragmented_sse_and_invalid_responses() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut response=b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n".to_vec();
+        for b in b"event: log\ndata: []\n\n" {
+            response.extend_from_slice(b"1\r\n");
+            response.push(*b);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\n\r\n");
+        read_events(response.as_slice(), &tx, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(SseMsg::Log(_))));
+        for code in [302, 400, 503] {
+            let raw = format!("HTTP/1.1 {code} Bad\r\nContent-Type: text/event-stream\r\n\r\n");
+            assert!(
+                read_events(raw.as_bytes(), &tx, Duration::from_secs(1))
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

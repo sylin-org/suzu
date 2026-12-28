@@ -12,8 +12,15 @@ use std::process::ExitCode;
 
 /// Render the macOS user LaunchAgent plist.
 #[cfg(any(target_os = "macos", test))]
-fn render_macos_plist(exe: &Path, log_dir: &Path) -> String {
-    let exe_str = exe.display();
+fn render_macos_plist(exe: &Path, log_dir: &Path, config: &Path) -> String {
+    let xml = |path: &Path| {
+        path.to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    let exe_str = xml(exe);
+    let config = xml(config);
     let stdout_log = log_dir.join("suzu.log");
     let stderr_log = log_dir.join("suzu.err.log");
     format!(
@@ -27,9 +34,13 @@ fn render_macos_plist(exe: &Path, log_dir: &Path) -> String {
   <array>
     <string>{exe_str}</string>
     <string>serve</string>
+    <string>--config</string>
+    <string>{config}</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
+  <key>ExitTimeOut</key>
+  <integer>300</integer>
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
@@ -39,8 +50,8 @@ fn render_macos_plist(exe: &Path, log_dir: &Path) -> String {
 </dict>
 </plist>
 "#,
-        stdout_log.display(),
-        stderr_log.display()
+        xml(&stdout_log),
+        xml(&stderr_log)
     )
 }
 
@@ -59,13 +70,13 @@ pub(super) fn run_macos(
     let current_exe =
         std::env::current_exe().context("could not resolve current executable path")?;
 
-    if opts.uninstall {
+    if opts.plan().removing() {
         writeln!(
             out,
             "Hey! Uninstalling Suzu's LaunchAgent on macOS (no sudo needed):"
         )?;
         writeln!(out, "  1. Unload and remove {}", plist_path.display())?;
-        if opts.dry_run {
+        if opts.plan().preview {
             writeln!(out, "\nDry run — nothing changed.")?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -73,11 +84,21 @@ pub(super) fn run_macos(
             writeln!(out, "Aborted — nothing changed.")?;
             return Ok(ExitCode::SUCCESS);
         }
-        let _ = std::process::Command::new("launchctl")
-            .args(["unload", "-w"])
-            .arg(&plist_path)
-            .status();
-        let _ = std::fs::remove_file(&plist_path);
+        let config =
+            suzu::config::Config::default_path().context("cannot locate LaunchAgent config")?;
+        super::check_owned(
+            &plist_path,
+            render_macos_plist(&current_exe, &log_dir, &config).as_bytes(),
+        )?;
+        opts.plan().stop_existing(plist_path.try_exists()?, || {
+            let status = std::process::Command::new("launchctl")
+                .args(["unload", "-w"])
+                .arg(&plist_path)
+                .status()?;
+            anyhow::ensure!(status.success(), "failed to unload LaunchAgent: {status}");
+            Ok(())
+        })?;
+        super::remove_owned(&plist_path)?;
         writeln!(out, "==> Removed LaunchAgent.")?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -86,7 +107,7 @@ pub(super) fn run_macos(
         out,
         "Hey! On macOS, USB serial (/dev/cu.*) needs no sudo or extra group setup:"
     )?;
-    if !opts.no_service {
+    if opts.plan().activate() {
         writeln!(
             out,
             "  1. Install LaunchAgent {} pointing at `{}`",
@@ -103,7 +124,7 @@ pub(super) fn run_macos(
     }
     writeln!(out)?;
 
-    if opts.dry_run {
+    if opts.plan().preview {
         writeln!(out, "Dry run — nothing changed.")?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -116,20 +137,33 @@ pub(super) fn run_macos(
         std::fs::create_dir_all(parent)?;
     }
     std::fs::create_dir_all(&log_dir)?;
-    let _ = std::process::Command::new("launchctl")
-        .args(["unload", "-w"])
-        .arg(&plist_path)
-        .status();
-    std::fs::write(&plist_path, render_macos_plist(&current_exe, &log_dir))?;
-    let status = std::process::Command::new("launchctl")
-        .args(["load", "-w"])
-        .arg(&plist_path)
-        .status()
-        .context("failed to run launchctl load")?;
-    if !status.success() {
-        bail!("launchctl load failed with {status}");
-    }
-    writeln!(out, "==> LaunchAgent org.sylin.suzu loaded.")?;
+    let config =
+        suzu::config::Config::default_path().context("cannot locate LaunchAgent config")?;
+    suzu::config::Config::load(Some(&config))?.0.listen_addr()?;
+    opts.plan().stop_existing(plist_path.try_exists()?, || {
+        let status = std::process::Command::new("launchctl")
+            .args(["unload", "-w"])
+            .arg(&plist_path)
+            .status()?;
+        anyhow::ensure!(status.success(), "failed to unload LaunchAgent: {status}");
+        Ok(())
+    })?;
+    std::fs::write(
+        &plist_path,
+        render_macos_plist(&current_exe, &log_dir, &config),
+    )?;
+    opts.plan().start_verified(&config, || {
+        let status = std::process::Command::new("launchctl")
+            .args(["load", "-w"])
+            .arg(&plist_path)
+            .status()
+            .context("failed to run launchctl load")?;
+        if !status.success() {
+            bail!("launchctl load failed with {status}");
+        }
+        Ok(())
+    })?;
+    writeln!(out, "==> LaunchAgent org.sylin.suzu active.")?;
     writeln!(
         out,
         "\nAll set! Run `suzu doctor`, `suzu launch`, or `suzu pulse`."
@@ -146,9 +180,12 @@ mod tests {
         let plist = render_macos_plist(
             Path::new("/opt/homebrew/bin/suzu"),
             Path::new("/Users/leo/Library/Logs/Suzu"),
+            Path::new("/Users/leo/A&B/suzu.toml"),
         );
         assert!(plist.contains("<string>org.sylin.suzu</string>"));
         assert!(plist.contains("<string>/opt/homebrew/bin/suzu</string>"));
         assert!(plist.contains("<string>serve</string>"));
+        assert!(plist.contains("<string>/Users/leo/A&amp;B/suzu.toml</string>"));
+        assert!(plist.contains("<integer>300</integer>"));
     }
 }

@@ -372,15 +372,21 @@
     if (!snap) return null;
     if (snap.activity) return snap.activity;
     const m = snap.metrics || {};
-    const label = m["progress.label"] || m["progress.id"];
-    if (!label) return null;
-    const rawPct = m["progress.pct"];
-    const parsedPct = rawPct !== undefined ? Number(String(rawPct).replace("%", "")) : NaN;
+    const structured = m["progress.label"] || m["progress.id"] || m["progress.state"] || m["progress.pct"];
+    const legacy = structured ? null : Object.keys(m).sort().find(k => k.startsWith("progress.") && k !== "progress.count" && m[k]);
+    if (!structured && !legacy) return null;
+    const raw = String(legacy ? m[legacy] : (m["progress.pct"] ?? "")).replace(/^ +| +$/g, "");
+    const number = /^(\d+)(?:\.(\d+))?%?$/.exec(raw);
+    const pct = number ? Math.min(100, Number(number[1]) + (Number(number[2]?.[0]) >= 5 ? 1 : 0)) : null;
+    const name = legacy?.slice("progress.".length);
+    const label = legacy
+      ? (pct === null ? m[legacy] : (!name || name === "value" ? "PROGRESS" : name))
+      : (m["progress.label"] || m["progress.id"] || "TASK");
     return {
       id: m["progress.id"] || "progress",
-      state: m["progress.state"] || "running",
+      state: ["waiting", "WAIT"].includes(m["progress.state"]) ? "waiting" : "running",
       label,
-      pct: Number.isFinite(parsedPct) ? Math.min(100, Math.max(0, Math.round(parsedPct))) : null,
+      pct,
       active_count: Number(m["progress.count"]) || 1,
     };
   }
@@ -767,7 +773,7 @@
     const latest = state.inventory.updates?.at(-1);
     const update = $("update-outcome");
     update.hidden = !latest;
-    update.textContent = latest ? [latest.port, latest.state, latest.message].join(" · ") : "";
+    update.textContent = latest ? [latest.port, latest.state, latest.boot?.replaceAll("_"," "), latest.message].filter(Boolean).join(" · ") : "";
     if (!state.connected) {
       lastPane = "";
       rail.replaceChildren();
@@ -1089,6 +1095,16 @@
     if (kind === "ok" || kind === "err") showToast(text);
   }
 
+  function preferenceFeedback(result, okMsg) {
+    let message = okMsg;
+    if (result?.face_support === "unknown") {
+      message = "Face preference staged. Display support is unknown.";
+    } else if (result?.face_support === "incompatible") {
+      message = "Face preference staged. The connected display does not support it.";
+    }
+    return result?.saved === false ? message + " (RAM only)" : message;
+  }
+
   async function postDeviceConfig(id, patch, okMsg) {
     try {
       const res = await fetch(`/api/v1/devices/${encodeURIComponent(id)}/config`, {
@@ -1100,9 +1116,7 @@
       let parsed = null;
       try { parsed = text ? JSON.parse(text) : null; } catch {}
       if (res.ok) {
-        const msg = (parsed && parsed.saved === false)
-          ? `${okMsg} (RAM only — no suzu.toml path)`
-          : okMsg;
+        const msg = preferenceFeedback(parsed, okMsg);
         setDeviceFeedback(id, msg, "ok", false);
       } else {
         const errMsg = (parsed && parsed.error) ? parsed.error : (text || "Config update failed");

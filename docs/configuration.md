@@ -103,3 +103,11 @@ Device-specific `@<chip-id>/...` entries override global ones. Choose **Follow h
 `suzu serve --no-ui` turns off `/app/*` while keeping `/api/v1/*` active (CLI-only flag; see [operations and security](operations.md) for passing flags to installed services). For remote viewing, `suzu pulse user@server` opens a non-interactive SSH local port forward (`-L`), so configure key-based SSH login, ensure `AllowTcpForwarding` is enabled on the remote host, and run `suzu serve` there first.
 
 [Back to Suzu](../README.md) · [Operations and security](operations.md) · [API and protocol](protocol.md) · [Upgrade notes](compatibility.md)
+
+## Startup keys and live preferences
+
+The 512 stored keys include six reserved slots for `host.name`, `sys.cpu`, `sys.mem`, `sys.disk`, `sys.gpu` and `sys.hot`. The slots stay available when a sensor goes away. A file may contain up to 506 other keys. Replacing a key or removing one and adding another in a single patch needs no extra capacity. An oversized file fails startup with the required count. Remove unused seeds before restarting. Remove any `badge.active` seeds, including scoped ones. The daemon derives this field from active badges.
+
+File seeds are permanent until replaced or deleted. Live writes follow the configured TTL rules. A global `host.name` value supplies the name in state, service information and display updates. Deleting it restores the configured host identity in all three views. A scoped name is a display alias.
+
+HTTP changes and device-button changes use the same in-process writer. Pending button values coalesce by attachment and key. An old attachment loses its right to save when replaced. RAM application and file persistence have separate results. Each save uses an exclusive temporary sibling, syncs it and checks for intervening edits before publication. This is a single-writer design. A simultaneous external edit after the final comparison can still race replacement. Stop Suzu before editing the file externally when conflict exclusion matters.

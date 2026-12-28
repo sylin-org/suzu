@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::device::flash::rp2040_uf2::validate_uf2_image;
 use crate::device::manifest::{BoardManifest, BoardSpec};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BoardValidationReport {
     pub board_dir: PathBuf,
     pub spec: Option<BoardSpec>,
@@ -116,15 +116,7 @@ pub fn validate_board_dir(
     report.board_id = Some(spec.id.clone());
     report.firmware_version = Some(spec.firmware_version.clone());
 
-    // 1. Board ID & directory name agreement
-    if !is_valid_board_id(&spec.id) {
-        report.errors.push(format!(
-            "invalid board id '{}': must be lowercase kebab-case [a-z0-9-]",
-            spec.id
-        ));
-    } else {
-        report.checks.push(format!("id '{}'", spec.id));
-    }
+    check_metadata(&spec, &mut report);
     if let Some(dir_name) = board_dir.file_name().and_then(|n| n.to_str())
         && dir_name != spec.id
     {
@@ -134,6 +126,145 @@ pub fn validate_board_dir(
         ));
     }
 
+    if super::flash::validate_filename(&spec).is_err() {
+        return report;
+    }
+    // 5. Flash method & firmware binary verification
+    let fw_path = board_dir.join(&spec.firmware);
+    let fw_bytes = match std::fs::read(&fw_path) {
+        Ok(b) => Some(b),
+        Err(err) => {
+            report.errors.push(format!(
+                "missing firmware binary {}: {err}",
+                fw_path.display()
+            ));
+            None
+        }
+    };
+
+    match spec.flash_method.as_str() {
+        "esp-slip" => {
+            if let Some(ref bytes) = fw_bytes {
+                if let Err(e) = super::flash::esp_slip::validate_esp_image(&spec, bytes) {
+                    report.errors.push(e.to_string());
+                } else {
+                    report.checks.push(format!(
+                        "esp-slip image {} ({} bytes, magic 0xE9)",
+                        spec.firmware,
+                        bytes.len()
+                    ));
+                }
+            }
+        }
+        "rp2040-uf2" => {
+            if let Some(ref bytes) = fw_bytes {
+                if let Err(err) = validate_uf2_image(bytes) {
+                    report
+                        .errors
+                        .push(format!("invalid UF2 firmware {}: {err}", spec.firmware));
+                } else {
+                    report.checks.push(format!(
+                        "rp2040-uf2 image {} ({} bytes, {} blocks)",
+                        spec.firmware,
+                        bytes.len(),
+                        bytes.len() / 512
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 6. Runtime overlay loadability check (using parent dir)
+    if let Some(parent) = board_dir.parent() {
+        let overlaid = BoardManifest::embedded().with_overlay_dirs(&[parent.to_path_buf()]);
+        match overlaid.by_id(&spec.id) {
+            Some(loaded) if loaded.source_dir.as_deref() == Some(board_dir) => {
+                report
+                    .checks
+                    .push("loads cleanly as runtime overlay".into());
+            }
+            _ => {
+                report.errors.push(format!(
+                    "BoardManifest::load_with_overlays did not register '{}'",
+                    spec.id
+                ));
+            }
+        }
+    }
+
+    // 7. Firmware source `hi` version agreement (when matching firmware/<id>/src/main.cpp exists)
+    let candidate_src = firmware_src_root
+        .map(|root| root.join(&spec.id).join("src").join("main.cpp"))
+        .or_else(|| {
+            board_dir.parent().and_then(|d| d.parent()).map(|repo| {
+                repo.join("firmware")
+                    .join(&spec.id)
+                    .join("src")
+                    .join("main.cpp")
+            })
+        });
+
+    if let Some(src_path) = candidate_src
+        && src_path.is_file()
+    {
+        match std::fs::read_to_string(&src_path) {
+            Ok(src) => {
+                if source_matches_board_version(&src, &spec.id, &spec.firmware_version) {
+                    report.checks.push(format!(
+                        "firmware source matches {} {}",
+                        spec.id, spec.firmware_version
+                    ));
+                } else {
+                    report.errors.push(format!(
+                        "version mismatch: {} does not declare board '{}' version '{}'",
+                        src_path.display(),
+                        spec.id,
+                        spec.firmware_version
+                    ));
+                }
+            }
+            Err(err) => {
+                report.errors.push(format!(
+                    "failed to read firmware source {}: {err}",
+                    src_path.display()
+                ));
+            }
+        }
+    }
+
+    report
+}
+
+pub(super) fn validate_spec(spec: &BoardSpec) -> Result<(), String> {
+    let mut report = BoardValidationReport::default();
+    check_metadata(spec, &mut report);
+    if report.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(report.errors.join(", "))
+    }
+}
+
+fn check_metadata(spec: &BoardSpec, report: &mut BoardValidationReport) {
+    if let Err(e) = super::flash::validate_filename(spec) {
+        report.errors.push(e.to_string());
+    }
+    if spec.faces.iter().any(|f| !super::protocol::valid_face(f)) {
+        report.errors.push("invalid face token".into());
+    }
+    if spec.post_reset_ms.is_some_and(|ms| ms > 60000) {
+        report.errors.push("post_reset_ms exceeds 60000".into());
+    }
+    // 1. Board ID & directory name agreement
+    if !is_valid_board_id(&spec.id) {
+        report.errors.push(format!(
+            "invalid board id '{}': must be lowercase kebab-case [a-z0-9-]",
+            spec.id
+        ));
+    } else {
+        report.checks.push(format!("id '{}'", spec.id));
+    }
     if spec.name.trim().is_empty() {
         report.errors.push("name must not be empty".into());
     }
@@ -222,19 +353,6 @@ pub fn validate_board_dir(
         ));
     }
 
-    // 5. Flash method & firmware binary verification
-    let fw_path = board_dir.join(&spec.firmware);
-    let fw_bytes = match std::fs::read(&fw_path) {
-        Ok(b) => Some(b),
-        Err(err) => {
-            report.errors.push(format!(
-                "missing firmware binary {}: {err}",
-                fw_path.display()
-            ));
-            None
-        }
-    };
-
     match spec.flash_method.as_str() {
         "esp-slip" => {
             if spec
@@ -254,28 +372,6 @@ pub fn validate_board_dir(
                     "invalid flash_offset '{off}': expected hex address"
                 ));
             }
-            if let Some(ref bytes) = fw_bytes {
-                if bytes.len() < 4096 {
-                    report.errors.push(format!(
-                        "esp-slip firmware {} is too small ({} bytes)",
-                        spec.firmware,
-                        bytes.len()
-                    ));
-                } else if bytes[0] != 0xE9 {
-                    report.errors.push(format!(
-                        "esp-slip firmware {} header byte 0 is 0x{:02x}, expected 0xE9",
-                        spec.firmware, bytes[0]
-                    ));
-                } else if let Err(e) = super::flash::esp_slip::validate_esp_image(&spec, bytes) {
-                    report.errors.push(e.to_string());
-                } else {
-                    report.checks.push(format!(
-                        "esp-slip image {} ({} bytes, magic 0xE9)",
-                        spec.firmware,
-                        bytes.len()
-                    ));
-                }
-            }
         }
         "rp2040-uf2" => {
             if spec
@@ -288,20 +384,6 @@ pub fn validate_board_dir(
                         .into(),
                 );
             }
-            if let Some(ref bytes) = fw_bytes {
-                if let Err(err) = validate_uf2_image(bytes) {
-                    report
-                        .errors
-                        .push(format!("invalid UF2 firmware {}: {err}", spec.firmware));
-                } else {
-                    report.checks.push(format!(
-                        "rp2040-uf2 image {} ({} bytes, {} blocks)",
-                        spec.firmware,
-                        bytes.len(),
-                        bytes.len() / 512
-                    ));
-                }
-            }
         }
         other => {
             report.errors.push(format!(
@@ -309,68 +391,7 @@ pub fn validate_board_dir(
             ));
         }
     }
-
-    // 6. Runtime overlay loadability check (using parent dir)
-    if let Some(parent) = board_dir.parent() {
-        let overlaid = BoardManifest::load_with_overlays(&[parent.to_path_buf()]);
-        match overlaid.by_id(&spec.id) {
-            Some(loaded) if loaded.source_dir.is_some() => {
-                report
-                    .checks
-                    .push("loads cleanly as runtime overlay".into());
-            }
-            _ => {
-                report.errors.push(format!(
-                    "BoardManifest::load_with_overlays did not register '{}'",
-                    spec.id
-                ));
-            }
-        }
-    }
-
-    // 7. Firmware source `hi` version agreement (when matching firmware/<id>/src/main.cpp exists)
-    let candidate_src = firmware_src_root
-        .map(|root| root.join(&spec.id).join("src").join("main.cpp"))
-        .or_else(|| {
-            board_dir.parent().and_then(|d| d.parent()).map(|repo| {
-                repo.join("firmware")
-                    .join(&spec.id)
-                    .join("src")
-                    .join("main.cpp")
-            })
-        });
-
-    if let Some(src_path) = candidate_src
-        && src_path.is_file()
-    {
-        match std::fs::read_to_string(&src_path) {
-            Ok(src) => {
-                if source_matches_board_version(&src, &spec.id, &spec.firmware_version) {
-                    report.checks.push(format!(
-                        "firmware source matches {} {}",
-                        spec.id, spec.firmware_version
-                    ));
-                } else {
-                    report.errors.push(format!(
-                        "version mismatch: {} does not declare board '{}' version '{}'",
-                        src_path.display(),
-                        spec.id,
-                        spec.firmware_version
-                    ));
-                }
-            }
-            Err(err) => {
-                report.errors.push(format!(
-                    "failed to read firmware source {}: {err}",
-                    src_path.display()
-                ));
-            }
-        }
-    }
-
-    report
 }
-
 fn is_valid_board_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 32
@@ -396,6 +417,7 @@ fn is_valid_semver(v: &str) -> bool {
     let Some(b) = parts.next() else { return false };
     let Some(c) = parts.next() else { return false };
     parts.next().is_none()
+        && v.bytes().all(|c| c.is_ascii_digit() || c == b'.')
         && a.parse::<u32>().is_ok()
         && b.parse::<u32>().is_ok()
         && c.parse::<u32>().is_ok()
@@ -437,12 +459,21 @@ mod tests {
 
         let reports = validate_path(&devices_dir, Some(&firmware_dir));
         assert_eq!(reports.len(), 3, "expected 3 official board packs");
+        let embedded = BoardManifest::embedded();
         for r in &reports {
             assert!(
                 r.is_ok(),
                 "board pack {} failed validation: {:?}",
                 r.board_dir.display(),
                 r.errors
+            );
+            let spec = embedded.by_id(r.board_id.as_deref().unwrap()).unwrap();
+            let bytes =
+                crate::device::flash::embedded_firmware_bytes(&spec.id, &spec.firmware).unwrap();
+            assert!(
+                bytes == std::fs::read(r.board_dir.join(&spec.firmware)).unwrap(),
+                "embedded firmware differs for {}",
+                spec.id
             );
             assert!(
                 r.checks

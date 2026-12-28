@@ -236,8 +236,38 @@ fn check_service(
                 "use matching builds for command compatibility",
             );
         }
+        if let Some(interval) = info["sample_ms"].as_u64()
+            && let Some(age) = info.get("last_sample_age_ms")
+        {
+            let stale = interval.saturating_mul(3).max(5000);
+            let started = info["started_at_unix_ms"].as_u64().unwrap_or(0);
+            let elapsed = suzu::ingest::http_api::unix_now_ms().saturating_sub(started);
+            if age.as_u64().unwrap_or(elapsed) > stale {
+                report.warn(
+                    "telemetry",
+                    "service is reachable but samples are stale",
+                    "inspect service logs for sampling or publication failures",
+                );
+            }
+        }
         if info["serial_enabled"] == false {
             report.ok("serial", "service discovery and firmware writes disabled");
+        } else if let Some(error) = info["serial_error"].as_str() {
+            report.warn(
+                "serial",
+                format!("discovery or worker failed: {error}"),
+                "inspect serial service logs and permissions",
+            );
+        } else if let Some(age) = info.get("last_serial_scan_age_ms") {
+            let elapsed = suzu::ingest::http_api::unix_now_ms()
+                .saturating_sub(info["started_at_unix_ms"].as_u64().unwrap_or(0));
+            if age.as_u64().unwrap_or(elapsed) > 10000 {
+                report.warn(
+                    "serial",
+                    "discovery has stopped refreshing",
+                    "inspect serial service logs",
+                );
+            }
         }
     }
 
@@ -412,18 +442,21 @@ fn check_os_serial(report: &mut Report) {
 
     #[cfg(windows)]
     {
-        if let Some(state) =
-            crate::win_service::query_service_state(crate::win_service::SERVICE_NAME)
-        {
-            if state == "RUNNING" {
-                report.ok("win-svc", "Windows Service `Suzu` is RUNNING");
-            } else {
-                report.warn(
-                    "win-svc",
-                    format!("Windows Service `Suzu` is installed (state: {state})"),
-                    "start it from Services (`services.msc`) or run `Start-Service Suzu` as Administrator",
-                );
+        match crate::win_service::query_service_state(crate::win_service::SERVICE_NAME) {
+            Ok(Some(state)) if state == "RUNNING" => {
+                report.ok("win-svc", "Windows Service Suzu is RUNNING")
             }
+            Ok(Some(state)) => report.warn(
+                "win-svc",
+                format!("Windows Service Suzu is installed (state: {state})"),
+                "start it from Services (services.msc) or run Start-Service Suzu as Administrator",
+            ),
+            Ok(None) => {}
+            Err(e) => report.warn(
+                "win-svc",
+                format!("Cannot inspect Windows Service: {e}"),
+                "check service manager permissions",
+            ),
         }
 
         let prog_install =

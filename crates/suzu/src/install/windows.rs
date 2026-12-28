@@ -61,6 +61,30 @@ pub(crate) fn windows_service_bin_path(exe: &Path, config: &Path) -> String {
     )
 }
 
+pub(crate) fn dashboard_url(exe: &Path) -> String {
+    format!(
+        "[InternetShortcut]\r\nURL=http://127.0.0.1:7899/app/\r\nIconFile={}\r\nIconIndex=0\r\n",
+        exe.display()
+    )
+}
+
+fn check_removal(current: &Path, installed: &Path, shortcut: &Path) -> anyhow::Result<()> {
+    if super::check_owned(installed, &std::fs::read(current)?)? {
+        anyhow::ensure!(
+            std::fs::canonicalize(current)? != std::fs::canonicalize(installed)?,
+            "cannot remove the running executable {}. Run uninstall from a copy outside the installation directory",
+            installed.display()
+        );
+    }
+    super::check_owned(shortcut, dashboard_url(installed).as_bytes())?;
+    anyhow::ensure!(
+        !shortcut.with_extension("lnk").try_exists()?,
+        "retaining unverified legacy shortcut {}",
+        shortcut.with_extension("lnk").display()
+    );
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(super) fn run_windows(
     opts: &InstallOptions,
@@ -74,10 +98,10 @@ pub(super) fn run_windows(
     let (user_dir, user_exe, user_shortcut) = windows_user_install_paths()?;
     let (svc_dir, svc_exe, svc_config, svc_shortcut) = windows_service_install_paths();
 
-    if opts.uninstall {
-        let svc_present = win_service::query_service_state(WIN_SERVICE_NAME).is_some()
-            || svc_exe.is_file()
-            || svc_shortcut.is_file();
+    if opts.plan().removing() {
+        let svc_present = win_service::query_service_state(WIN_SERVICE_NAME)?.is_some()
+            || svc_exe.try_exists()?
+            || svc_shortcut.try_exists()?;
         let elevated = win_service::is_elevated();
 
         writeln!(out, "Hey! Uninstalling Suzu on Windows:")?;
@@ -106,7 +130,7 @@ pub(super) fn run_windows(
         )?;
         writeln!(out)?;
 
-        if opts.dry_run {
+        if opts.plan().preview {
             writeln!(out, "Dry run — nothing changed.")?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -138,32 +162,28 @@ pub(super) fn run_windows(
             return Ok(ExitCode::SUCCESS);
         }
 
+        check_removal(&current_exe, &user_exe, &user_shortcut)?;
         if svc_present && elevated {
+            check_removal(&current_exe, &svc_exe, &svc_shortcut)?;
             win_service::remove_service(WIN_SERVICE_NAME)?;
-            let _ = std::fs::remove_file(&svc_shortcut);
-            let _ = std::fs::remove_file(svc_shortcut.with_extension("lnk"));
-            let _ = win_service::update_registry_path(&svc_dir, true, false);
-            if std::fs::canonicalize(&current_exe).ok() != std::fs::canonicalize(&svc_exe).ok() {
-                let _ = std::fs::remove_file(&svc_exe);
-                let _ = std::fs::remove_dir(&svc_dir);
-            }
+            super::remove_owned(&svc_shortcut)?;
+            win_service::update_registry_path(&svc_dir, true, false)?;
+            super::remove_owned(&svc_exe)?;
+            let _ = std::fs::remove_dir(&svc_dir);
             writeln!(out, "==> Removed Windows Service `{WIN_SERVICE_NAME}`")?;
         }
 
-        let _ = std::fs::remove_file(&user_shortcut);
-        let _ = std::fs::remove_file(user_shortcut.with_extension("lnk"));
-        let _ = win_service::update_registry_path(&user_dir, false, false);
-        if std::fs::canonicalize(&current_exe).ok() != std::fs::canonicalize(&user_exe).ok() {
-            let _ = std::fs::remove_file(&user_exe);
-            let _ = std::fs::remove_dir(&user_dir);
-        }
+        super::remove_owned(&user_shortcut)?;
+        win_service::update_registry_path(&user_dir, false, false)?;
+        super::remove_owned(&user_exe)?;
+        let _ = std::fs::remove_dir(&user_dir);
         writeln!(out, "==> Suzu uninstalled cleanly.")?;
         return Ok(ExitCode::SUCCESS);
     }
 
     let want_service = if opts.service || opts.auto_start {
         true
-    } else if opts.yes || opts.no_service {
+    } else if opts.yes || !opts.plan().activate() {
         false
     } else {
         prompt_yes_no(
@@ -206,7 +226,7 @@ pub(super) fn run_windows(
         )?;
         writeln!(out)?;
 
-        if opts.dry_run {
+        if opts.plan().preview {
             writeln!(out, "Dry run — nothing changed.")?;
             return Ok(ExitCode::SUCCESS);
         }
@@ -243,10 +263,29 @@ pub(super) fn run_windows(
             return Ok(ExitCode::SUCCESS);
         }
 
-        if win_service::query_service_state(WIN_SERVICE_NAME).is_some() {
-            win_service::stop_service_and_wait(WIN_SERVICE_NAME);
+        if let Some(cfg_parent) = svc_config.parent() {
+            std::fs::create_dir_all(cfg_parent)
+                .with_context(|| format!("failed to create {}", cfg_parent.display()))?;
+        }
+        if !svc_config.try_exists()?
+            && let Some(user_cfg) = suzu::config::Config::default_path()
+            && user_cfg.try_exists()?
+        {
+            super::import_preferences(&user_cfg, &svc_config)?;
+            writeln!(
+                out,
+                "==> Migrated saved preferences from {} to {}",
+                user_cfg.display(),
+                svc_config.display()
+            )?;
         }
 
+        suzu::config::Config::load(Some(&svc_config))?
+            .0
+            .listen_addr()?;
+        opts.plan().stop_existing(true, || {
+            win_service::stop_service_and_wait(WIN_SERVICE_NAME)
+        })?;
         std::fs::create_dir_all(&svc_dir)
             .with_context(|| format!("failed to create {}", svc_dir.display()))?;
         if !same_exe {
@@ -260,35 +299,19 @@ pub(super) fn run_windows(
             writeln!(out, "==> Installed {}", svc_exe.display())?;
         }
 
-        if let Some(cfg_parent) = svc_config.parent() {
-            std::fs::create_dir_all(cfg_parent)
-                .with_context(|| format!("failed to create {}", cfg_parent.display()))?;
-        }
-        if !svc_config.exists()
-            && let Some(user_cfg) = suzu::config::Config::default_path()
-            && user_cfg.is_file()
-            && std::fs::copy(&user_cfg, &svc_config).is_ok()
-        {
-            writeln!(
-                out,
-                "==> Migrated saved preferences from {} to {}",
-                user_cfg.display(),
-                svc_config.display()
-            )?;
-        }
-
         win_service::update_registry_path(&svc_dir, true, true)?;
         writeln!(out, "==> Updated System PATH")?;
 
         win_service::write_dashboard_shortcut(&svc_exe, &svc_shortcut)?;
-        let _ = std::fs::remove_file(svc_shortcut.with_extension("lnk"));
         writeln!(out, "==> Created Start Menu shortcut: Suzu Dashboard")?;
 
         let bin_path = windows_service_bin_path(&svc_exe, &svc_config);
-        let final_state = win_service::install_and_start_service(WIN_SERVICE_NAME, &bin_path)?;
+        opts.plan().start_verified(&svc_config, || {
+            win_service::install_and_start_service(WIN_SERVICE_NAME, &bin_path).map(|_| ())
+        })?;
         writeln!(
             out,
-            "==> Windows Service `{WIN_SERVICE_NAME}` registered and started (state: {final_state})"
+            "==> Windows Service {WIN_SERVICE_NAME} active and API ready"
         )?;
         writeln!(out)?;
         writeln!(
@@ -320,7 +343,7 @@ pub(super) fn run_windows(
     writeln!(out, "  3. Create Start Menu shortcut \"Suzu Dashboard\"")?;
     writeln!(out)?;
 
-    if opts.dry_run {
+    if opts.plan().preview {
         writeln!(out, "Dry run — nothing changed.")?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -347,7 +370,6 @@ pub(super) fn run_windows(
     writeln!(out, "==> Updated User PATH")?;
 
     win_service::write_dashboard_shortcut(&user_exe, &user_shortcut)?;
-    let _ = std::fs::remove_file(user_shortcut.with_extension("lnk"));
     writeln!(out, "==> Created Start Menu shortcut: Suzu Dashboard")?;
 
     writeln!(out)?;
@@ -361,6 +383,21 @@ pub(super) fn run_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_uninstall_and_foreign_shortcuts_fail_before_service_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("suzu.exe");
+        let other = dir.path().join("copy.exe");
+        let url = dir.path().join("dashboard.url");
+        std::fs::write(&exe, b"fixture").unwrap();
+        std::fs::copy(&exe, &other).unwrap();
+        assert!(check_removal(&exe, &exe, &url).is_err());
+        check_removal(&other, &exe, &url).unwrap();
+        std::fs::write(&url, b"foreign").unwrap();
+        assert!(check_removal(&other, &exe, &url).is_err());
+        assert_eq!(std::fs::read(&url).unwrap(), b"foreign");
+    }
 
     #[test]
     fn formats_windows_service_bin_path() {

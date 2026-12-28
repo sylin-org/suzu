@@ -173,11 +173,21 @@ Select-String "suzu-windows-x86_64.zip" .\SHA256SUMS.txt
 
 ## Uninstalling (`suzu install --uninstall`)
 
+Use the same Suzu build and account that installed the service. The installer checks managed files against their expected contents before removal. It reports a conflict and retains an unrecognized binary, service definition or shortcut. Review local changes before retrying. On Windows, run the command from a copy of the matching executable outside the installation directories. Windows cannot delete the running installer.
+
 `suzu install --uninstall` removes the installed binary, service unit/script, and udev rule, while preserving user configuration, logs, and group memberships:
 
 - Linux: stops and removes the systemd/OpenRC/runit service, `/etc/udev/rules.d/60-suzu.rules`, and `/usr/local/bin/suzu`. Preserves `/var/lib/suzu/`, `~/.config/suzu/`, `/var/log/suzu/`, `/etc/suzu/devices/`, and `suzu-hw` group memberships.
 - FreeBSD: stops `suzu`, removes `suzu_enable` via `sysrc -x`, deletes `/usr/local/etc/rc.d/suzu` and `/usr/local/bin/suzu`. Preserves `/var/db/suzu/suzu.toml`, `/var/log/suzu.log`, and `dialer` membership.
-- Windows: stops and deletes the `Suzu` service (with UAC), removes PATH entries, Start menu `.url` shortcuts, and `suzu.exe` in `%ProgramFiles%\Suzu` / `%LOCALAPPDATA%\Programs\Suzu` (unless currently executing from that exact binary). Preserves `C:\ProgramData\Suzu\suzu.toml`, `%APPDATA%\suzu\suzu.toml`, non-empty `devices/` folders, and any `SuzuServe` Scheduled Task created by `packaging/windows/install.ps1`.
+- Windows: stops and deletes the `Suzu` service (with UAC), removes PATH entries, Start menu `.url` shortcuts, and `suzu.exe` in `%ProgramFiles%\Suzu` / `%LOCALAPPDATA%\Programs\Suzu`. Preserves `C:\ProgramData\Suzu\suzu.toml`, `%APPDATA%\suzu\suzu.toml`, non-empty `devices/` folders, and any `SuzuServe` Scheduled Task created by `packaging/windows/install.ps1`.
 - macOS: unloads and deletes `~/Library/LaunchAgents/org.sylin.suzu.plist`. Preserves the `suzu` binary, `~/Library/Logs/Suzu/`, and `~/.config/suzu/suzu.toml`.
 
 [Back to Suzu](../README.md) · [Configuration](configuration.md) · [Compatibility and upgrades](compatibility.md) · [Hardware guide](hardware.md)
+
+## Upgrade and verification behavior
+
+The Linux shell bootstrap verifies a downloaded archive with `sha256sum` before extraction, then calls the native installer as the invoking user. An explicit local binary stays offline. Service changes, import selection and elevation use the native install rules. Files-only mode excludes service stop and start. On a busy executable the operation may require a later retry. Windows service installation checks migration before stopping. Managed starts check the configured loopback endpoint for the expected version, config path, fresh start and update policy. A failed observation is an incomplete installation. Check manager status and logs before retrying. Shared Linux systemd files are retained when another instance is present.
+
+During shutdown new updates are refused and the blocking writer retains exclusive ownership through finalization. The packaged systemd service waits for this drain without a forced ten-second cutoff. The installer upgrades recognized legacy systemd and OpenRC stop settings before the first stop. A conflicting systemd timeout blocks the upgrade. OpenRC, runit, Guix Shepherd, LaunchAgent and Windows installer waits allow five minutes for slow operations. Manager timeouts and forced OS shutdown can still interrupt a write. Verify the running version after an interruption.
+
+Setup reserves the configured loopback endpoint for direct work after connection refusal. With an active service, serial writes use its approval and handoff path. A timeout, bad response or invalid inventory stops setup. Local pack overrides and active ROM probing require offline ownership. Point setup at the actual service endpoint. Another listener on a different port cannot be ruled out by a loopback reservation. Direct setup and the daemon claim the same BOOTSEL metadata file exclusively and verify its Board-ID before creating the UF2 file. A busy drive or unsupported lock stops the transfer. Automatic updates remain enabled by default for eligible confirmed ESPs. A newer matrix pack is visible without consuming an automatic attempt.

@@ -28,8 +28,20 @@ impl BoardSimulation {
 
 // Optional hi fields are redundant with the board defaults. Omit whole fields
 // that would overflow a small line, just as a terse device greeting can.
-fn greeting(spec: &BoardSpec, id: &str, caps: &Capabilities) -> String {
+fn greeting(spec: &BoardSpec, id: &str, caps: &Capabilities, modern: bool) -> String {
     let mut line = format!("hi {id} {} {}", spec.id, spec.firmware_version);
+    if modern {
+        line.push_str(" counted=1 evtms=1");
+        for field in [
+            format!(" entries={}", caps.max_entries),
+            format!(" key={}", caps.max_key),
+            format!(" val={}", caps.max_val),
+        ] {
+            if line.len() + field.len() < caps.max_line {
+                line.push_str(&field);
+            }
+        }
+    }
     for field in [
         format!(" hz={}", caps.hz),
         format!(" max={}", caps.max_line),
@@ -59,13 +71,19 @@ fn stress_snapshot(store: &SnapshotStore, caps: &Capabilities) -> Snapshot {
 }
 
 pub fn simulate_board(spec: &BoardSpec) -> BoardSimulation {
+    simulate_profile(spec, false)
+}
+pub fn simulate_profile(spec: &BoardSpec, modern: bool) -> BoardSimulation {
     let caps = spec.default_capabilities();
-    let id = format!("{}-sim", spec.id);
-    let mut lines = vec![greeting(spec, &id, &caps)];
+    let id = "sim".to_owned();
+    let mut lines = vec![greeting(spec, &id, &caps, modern)];
     let mut errors = Vec::new();
-    if protocol::parse_hi(&lines[0]).is_none() {
+    let caps = if let Some(hi) = protocol::parse_hi(&lines[0]) {
+        crate::device::manifest::BoardManifest::simulated(spec).resolve_peer(&hi)
+    } else {
         errors.push("synthetic greeting cannot be parsed".into());
-    }
+        caps
+    };
     let mut initial = BTreeMap::new();
     for (key, value) in [
         ("cfg.brightness", "191"),
@@ -117,7 +135,7 @@ pub fn simulate_board(spec: &BoardSpec) -> BoardSimulation {
     };
     let dropped_keys_count = project_snapshot(&snapshot, &id, &uncapped).len() - first.len();
     lines.extend(protocol::encode_frame(
-        &DeviceFrame::Snap(first.clone()),
+        &super::full_snapshot(first.clone(), &caps),
         caps.max_line,
     ));
 
@@ -136,11 +154,18 @@ pub fn simulate_board(spec: &BoardSpec) -> BoardSimulation {
         .expect("static activity");
     let next = project_snapshot(&stress_snapshot(&store, &caps), &id, &caps);
     for frame in delta_frames(&first, &next).chain([
-        DeviceFrame::Evt {
-            level: "warn".into(),
-            key: "backup".into(),
-            text: "Archive drive full".into(),
-        },
+        super::project_event(
+            &crate::snapshot::OverlayEvent {
+                seq: 1,
+                level: crate::snapshot::EventLevel::Warn,
+                key: "backup".into(),
+                text: "Archive drive full".into(),
+                at_unix_ms: 0,
+                expires_at: now + Duration::from_secs(6),
+            },
+            &caps,
+        )
+        .expect("fixture event fits"),
         DeviceFrame::Id,
         DeviceFrame::Bye,
     ]) {
@@ -206,6 +231,25 @@ mod tests {
             "bye\n".into()
         ]));
         sim
+    }
+
+    #[test]
+    fn minimum_line_fits_both_profiles() {
+        let mut spec = BoardManifest::embedded()
+            .by_id("esp8266-oled")
+            .unwrap()
+            .clone();
+        spec.default_max = 64;
+        for modern in [false, true] {
+            let sim = simulate_profile(&spec, modern);
+            assert!(sim.is_ok(), "{:?}", sim.errors);
+            assert_eq!(sim.lines[1].starts_with("snap "), modern);
+            assert!(sim.lines.iter().any(|l| l.starts_with(if modern {
+                "evtms "
+            } else {
+                "evt "
+            })));
+        }
     }
 
     #[test]
@@ -298,7 +342,7 @@ mod tests {
     #[test]
     fn oversized_mandatory_greeting_is_a_simulation_failure() {
         let mut spec = BoardManifest::embedded().boards()[0].clone();
-        spec.id = "a".repeat(32);
+        spec.id = "a".repeat(64);
         spec.default_max = 64;
         assert!(!simulate_board(&spec).is_ok());
     }

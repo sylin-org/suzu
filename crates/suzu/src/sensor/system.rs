@@ -183,8 +183,9 @@ fn publish_sample(store: &SnapshotStore, s: &SystemSample, hot: Option<&str>, ha
     if gpu.is_some() || *had_gpu {
         updates.push(("sys.gpu", gpu.as_deref()));
     }
-    if store.apply_at(&updates, Instant::now()).is_ok() {
-        *had_gpu = gpu.is_some();
+    match store.publish_sample_at(&updates, Instant::now()) {
+        Ok(_) => *had_gpu = gpu.is_some(),
+        Err(reason) => eprintln!("suzu: sample publication failed: {reason}"),
     }
 }
 
@@ -339,6 +340,28 @@ mod gpu {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+enum Observation {
+    Fresh(Option<u8>),
+    Cached(Option<u8>),
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn cached_probe(
+    last: &mut Option<(Instant, Option<u8>)>,
+    now: Instant,
+    query: impl FnOnce() -> Option<u8>,
+) -> Observation {
+    if let Some((at, value)) = *last
+        && now.saturating_duration_since(at) < Duration::from_secs(1)
+    {
+        return Observation::Cached(value);
+    }
+    let value = query();
+    *last = Some((now, value));
+    Observation::Fresh(value)
+}
+
 #[cfg(target_os = "linux")]
 mod gpu {
     use std::path::{Path, PathBuf};
@@ -349,7 +372,6 @@ mod gpu {
 
     use super::{classify_uevent, parse_gpu_percent};
 
-    const NVIDIA_MIN_INTERVAL: Duration = Duration::from_secs(1);
     const REPROBE_INTERVAL: Duration = Duration::from_secs(10);
     const FAILURE_RESET_THRESHOLD: u8 = 3;
     const NETLINK_KOBJECT_UEVENT: libc::c_int = 15;
@@ -584,14 +606,9 @@ mod gpu {
                 .filter_map(|raw| parse_gpu_percent(&raw))
                 .max(),
             Some(LinuxGpuSource::Nvidia { bin, last_read }) => {
-                if let Some((at, val)) = *last_read
-                    && now.saturating_duration_since(at) < NVIDIA_MIN_INTERVAL
-                {
-                    val
-                } else {
-                    let val = query_nvidia(bin);
-                    *last_read = Some((now, val));
-                    val
+                match super::cached_probe(last_read, now, || query_nvidia(bin)) {
+                    super::Observation::Cached(value) => return value,
+                    super::Observation::Fresh(value) => value,
                 }
             }
             None => None,
@@ -830,6 +847,30 @@ mod tests {
                 store.current().metrics.get("sys.disk").map(String::as_str),
                 expected
             );
+        }
+    }
+    #[test]
+    fn cached_misses_do_not_count_as_new_probe_attempts() {
+        use super::{Observation, cached_probe};
+        let now = std::time::Instant::now();
+        for interval in [10, 100, 500] {
+            let mut cache = None;
+            let mut attempts = 0;
+            for ms in (0..3000).step_by(interval) {
+                let observation = cached_probe(
+                    &mut cache,
+                    now + std::time::Duration::from_millis(ms),
+                    || None,
+                );
+                match observation {
+                    Observation::Fresh(v) => {
+                        assert!(v.is_none());
+                        attempts += 1;
+                    }
+                    Observation::Cached(v) => assert!(v.is_none()),
+                }
+            }
+            assert_eq!(attempts, 3);
         }
     }
 }

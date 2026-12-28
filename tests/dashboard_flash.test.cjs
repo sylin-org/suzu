@@ -61,3 +61,23 @@ test("replacement invalidates a pending flash, fresh confirmation posts the exac
   dialog.close("flash");
   assert.deepEqual(posts, [["/api/v1/devices/COM5/flash/verified", { plan: {token: "second", images} }]]);
 });
+
+test("legacy progress matches the shared display fixtures", () => {
+  const source = readFileSync(join(__dirname, "../crates/suzu/ui/app.js"), "utf8");
+  const script = source.slice(source.indexOf("function activeProgress("), source.indexOf("function renderVirtualBadgesHtml("));
+  const progress = vm.runInNewContext(script + "\nactiveProgress");
+  for (const [metrics, label, pct, state] of require("./progress.json")) {
+    const row = progress({metrics});
+    assert.deepEqual([row.label,row.pct,row.state], [label,pct,state]);
+  }
+  assert.equal(progress({metrics:{"progress.count":"1"}}), null);
+});
+
+test("face feedback distinguishes staging, support and persistence", () => {
+  const source = readFileSync(join(__dirname, "../crates/suzu/ui/app.js"), "utf8");
+  const script = source.slice(source.indexOf("function preferenceFeedback("), source.indexOf("async function postDeviceConfig("));
+  const feedback = vm.runInNewContext(script + "\npreferenceFeedback");
+  assert.equal(feedback({face_support:"supported", saved:true}, "Face set"), "Face set");
+  assert.match(feedback({face_support:"unknown", saved:false}), /unknown.*RAM only/);
+  assert.match(feedback({face_support:"incompatible", saved:true}), /does not support/);
+});

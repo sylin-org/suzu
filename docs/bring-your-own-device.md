@@ -266,3 +266,9 @@ After physical testing, include the board pack and its build inputs in the PR:
 - `devices/<board-id>/board.toml` + `devices/<board-id>/<firmware>`
 - `firmware/<board-id>/src/*` + `firmware/platformio.ini` + `tools/build_firmware.py`
 - Entries in the [README USB display table](../README.md#use-a-usb-display), [hardware guide](hardware.md), and [CI firmware matrix](../.github/workflows/ci.yml)
+
+## Pack admission and replay
+
+Both overlay loading and pack validation check metadata and the declared firmware bytes. Supply the image alongside its manifest. ESP images must be at least 4096 bytes and pass the family and layout checks. The writer repeats image validation before erase. Use an exact numeric version triple for a pack. The live greeting decoder also accepts older decorated version strings. A rejected override quarantines its identified board and blocks the embedded fallback for that selection. A later valid overlay can restore that ID. Keep each nested board in its own ID-named folder. Flat manifests can carry multiple board records. Embedded images are selected by board ID and filename together. Keep official images directly in the pack folder with a `.bin` or `.uf2` extension.
+
+Validation with `--simulate` emits legacy and negotiated transcripts per pack. To replay them, run `python tests/replay_simulation.py target/debug/suzu ./test_suzu_core` with the built host and desktop C++ test executable. The harness checks counted replacement, incomplete snapshots, deltas, events and return to idle without serial discovery.

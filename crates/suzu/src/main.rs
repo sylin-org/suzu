@@ -460,12 +460,18 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                     .board_id
                     .as_deref()
                     .unwrap_or_else(|| r.board_dir.to_str().unwrap_or("unknown"));
-                let simulation = if simulate && r.is_ok() {
-                    r.spec.as_ref().map(composer::simulate::simulate_board)
+                let simulations = if simulate && r.is_ok() {
+                    r.spec
+                        .iter()
+                        .flat_map(|spec| {
+                            [false, true]
+                                .map(|modern| composer::simulate::simulate_profile(spec, modern))
+                        })
+                        .collect::<Vec<_>>()
                 } else {
-                    None
+                    vec![]
                 };
-                if r.is_ok() && simulation.as_ref().is_none_or(|s| s.is_ok()) {
+                if r.is_ok() && simulations.iter().all(|s| s.is_ok()) {
                     println!("[OK  ] {:<18} {}", id, r.checks.join(" · "));
                 } else {
                     failed += 1;
@@ -473,12 +479,12 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
                     for err in r
                         .errors
                         .iter()
-                        .chain(simulation.iter().flat_map(|sim| &sim.errors))
+                        .chain(simulations.iter().flat_map(|sim| &sim.errors))
                     {
                         println!("       - {err}");
                     }
                 }
-                if let Some(sim) = simulation {
+                for sim in simulations {
                     println!(
                         "--- simulated wire transcript for {id} (offline; does not verify physical wiring) ---"
                     );
@@ -674,7 +680,10 @@ fn run_cli(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Stdin => {
             let mut buf = String::new();
-            io::stdin().read_to_string(&mut buf)?;
+            io::stdin()
+                .take(2 * 1024 * 1024 + 1)
+                .read_to_string(&mut buf)?;
+            anyhow::ensure!(buf.len() <= 2 * 1024 * 1024, "command batch too large");
             let reply = http_request(&cli.host, "POST", "/api/v1/cmd", Some(&buf))?;
             print!("{reply}");
             Ok(ExitCode::SUCCESS)
@@ -701,22 +710,19 @@ async fn run_serve(
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {addr} (is another suzu serve running?)"))?;
-    if let Some(notify_ready) = on_ready {
-        notify_ready();
-    }
-
     let host_name = cfg.resolved_host_name();
     let ignored_ports = cfg.ignored_ports.clone();
     let serial_mode = match serial_mode {
         SerialMode::Automatic if !cfg.auto_update => SerialMode::Manual,
         mode => mode,
     };
-    let store = SnapshotStore::new(
+    let store = SnapshotStore::try_new(
         host_name.clone(),
         cfg.ttl_secs.clone(),
         cfg.overlay_duration(),
         &cfg.keys,
-    );
+    )
+    .map_err(anyhow::Error::msg)?;
     let mut overlay_dirs = Vec::new();
     if let Some(dir) = cfg.devices_dir.clone() {
         overlay_dirs.push(dir);
@@ -727,14 +733,16 @@ async fn run_serve(
     let devices = DeviceManager::new(BoardManifest::load_with_overlays(&overlay_dirs));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let mut workers = tokio::task::JoinSet::new();
     // 1. Snapshot TTL & overlay sweeper (1 s)
     let sweep_store = store.clone();
     let mut sweep_shut = shutdown_rx.clone();
-    let sweep_task = tokio::spawn(async move {
+    let sweep_devices = devices.clone();
+    workers.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {
-                _ = interval.tick() => { sweep_store.sweep(); }
+                _ = interval.tick() => { sweep_store.sweep(); sweep_devices.expire_confirmations(Instant::now()); }
                 changed = sweep_shut.changed() => {
                     if changed.is_err() || *sweep_shut.borrow() { break; }
                 }
@@ -743,7 +751,7 @@ async fn run_serve(
     });
 
     // 2. Built-in OS telemetry sensor + zero-config threshold nudges
-    let sensor_task = tokio::spawn(sensor::system::run(
+    workers.spawn(sensor::system::run(
         store.clone(),
         cfg.sample_interval(),
         cfg.disk_target(),
@@ -752,68 +760,68 @@ async fn run_serve(
     ));
 
     // 3. Composer dispatching snapshots to active devices
-    let composer_task = tokio::spawn(composer::run(
+    workers.spawn(composer::run(
         store.clone(),
         devices.clone(),
         shutdown_rx.clone(),
     ));
 
     // 4. USB serial discovery & session workers (strictly after TcpListener::bind)
-    let discovery_task = (serial_mode != SerialMode::Disabled).then(|| {
-        tokio::spawn(serial::run_discovery(
+    if serial_mode != SerialMode::Disabled {
+        workers.spawn(serial::run_discovery(
             devices.clone(),
             ignored_ports,
             serial_mode == SerialMode::Automatic,
             firmware_dir.clone(),
             shutdown_rx.clone(),
-        ))
-    });
+        ));
+    }
 
     let shared_config = Arc::new(Mutex::new((cfg, resolved_path)));
 
     // 4b. Persist device-initiated button choices (rotation/face) into snapshot & suzu.toml
-    let dev_cfg_task = {
+    {
         let store = store.clone();
         let config = shared_config.clone();
         let devices = devices.clone();
-        let mut cfg_rx = devices.subscribe_device_config();
         let mut cfg_shut = shutdown_rx.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             loop {
-                tokio::select! {
+                let ev = tokio::select! {
                     biased;
-                    changed = cfg_shut.changed() => {
-                        if changed.is_err() || *cfg_shut.borrow() {
-                            break;
-                        }
+                    _ = cfg_shut.changed() => break,
+                    ev = devices.next_device_config() => ev,
+                };
+                let config = config.clone();
+                let store = store.clone();
+                let devices = devices.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let scoped_key = format!("@{}/{}", ev.chip_id, ev.key);
+                    let mut guard = config.lock().expect("config writer");
+                    if !devices.is_current(&ev.chip_id, ev.generation) {
+                        eprintln!("suzu: discarded stale button setting {scoped_key}");
+                        return;
                     }
-                    evt = cfg_rx.recv() => {
-                        match evt {
-                            Ok(ev) => {
-                                let config = config.clone();
-                                let store = store.clone();
-                                let devices = devices.clone();
-                                let task = tokio::task::spawn_blocking(move || {
-                                    let scoped_key = format!("@{}/{}", ev.chip_id, ev.key);
-                                    let Ok(mut guard) = config.lock() else { return };
-                                    if !devices.is_current(&ev.chip_id, ev.generation) { return; }
-                                    let (cfg, path) = &mut *guard;
-                                    match cfg.commit(&store, path.as_deref(), &[(&scoped_key, Some(&ev.value))]) {
-                                        Ok(Ok(_)) => {}
-                                        Err(e) => eprintln!("suzu: invalid button setting: {e}"),
-                                        Ok(Err(e)) => eprintln!("suzu: button setting applied in RAM only: {e:#}"),
-                                    }
-                                });
-                                if let Err(err) = task.await { eprintln!("suzu: device config task failed: {err}"); }
-                            }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    let (cfg, path) = &mut *guard;
+                    match cfg.commit(&store, path.as_deref(), &[(&scoped_key, Some(&ev.value))]) {
+                        Ok(suzu::config::SaveOutcome::Saved) => {}
+                        Ok(suzu::config::SaveOutcome::MemoryOnly) => {
+                            eprintln!("suzu: {scoped_key} in RAM only, no config path")
                         }
+                        Ok(suzu::config::SaveOutcome::Failed(e)) => {
+                            eprintln!("suzu: {scoped_key} applied in RAM only: {e:#}")
+                        }
+                        Err(e) => eprintln!("suzu: invalid button setting {scoped_key}: {e}"),
                     }
+                })
+                .await;
+                if let Err(error) = result {
+                    eprintln!("suzu: config writer failed: {error}");
+                    break;
                 }
             }
-        })
-    };
+        });
+    }
 
     // 5. Ingest HTTP router: /api/v1/* + optional static /app/*
     let api_router = http_api::router(ApiState {
@@ -839,10 +847,21 @@ async fn run_serve(
     );
 
     let mut http_shut = shutdown_rx.clone();
-    let update_manager = devices.clone();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
+        let _ = http_shut.wait_for(|v| *v).await;
+    });
+    let server = std::future::IntoFuture::into_future(server);
+    tokio::pin!(server);
+    if let Some(notify_ready) = on_ready {
+        notify_ready();
+    }
+
+    let mut result = Ok(());
+    let mut server_done = false;
+    tokio::select! {
+        done=&mut server=>{server_done=true;result=done.map_err(anyhow::Error::from);}
+        worker=workers.join_next()=>{result=Err(anyhow::anyhow!("background worker exited unexpectedly: {worker:?}"));}
+        _ = tokio::signal::ctrl_c() => {}
             _ = async {
                 #[cfg(unix)]
                 terminate.recv().await;
@@ -856,32 +875,27 @@ async fn run_serve(
                     std::future::pending::<()>().await;
                 }
             } => {}
-        }
-        update_manager.stop_admitting_updates();
-        let _ = shutdown_tx.send(true);
-    });
-    // Bound the HTTP drain even if a peer has stopped reading the socket.
-    tokio::select! {
-        result = std::future::IntoFuture::into_future(server) => result?,
-        _ = async {
-            let _ = http_shut.wait_for(|stop| *stop).await;
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        } => {}
     }
-
+    devices.stop_admitting_updates();
+    let _ = shutdown_tx.send(true);
+    if !server_done && let Ok(Err(err)) = tokio::time::timeout(Duration::from_secs(2), server).await
+    {
+        result = Err(err.into());
+    }
     devices.drain_updates().await;
-    let _ = tokio::join!(
-        sweep_task,
-        sensor_task,
-        composer_task,
-        async {
-            if let Some(task) = discovery_task {
-                let _ = task.await;
-            }
-        },
-        dev_cfg_task
-    );
-    Ok(())
+    while let Some(joined) = workers.join_next().await {
+        if let Err(err) = joined {
+            eprintln!("suzu: worker failure during shutdown: {err}");
+            result = Err(err.into());
+        }
+    }
+    while let Some(lost) = devices.pop_device_config() {
+        eprintln!(
+            "suzu: shutdown before saving {} for {}",
+            lost.key, lost.chip_id
+        );
+    }
+    result
 }
 
 fn app_url_for_host(host: &str) -> Result<String> {
@@ -1096,7 +1110,18 @@ fn join_evt(level: &str, key: &str, text: &[String]) -> String {
     }
 }
 
+struct SingleLine<'a>(&'a str);
+impl<'a> SingleLine<'a> {
+    fn checked(line: &'a str) -> Result<Self> {
+        anyhow::ensure!(
+            !line.contains(['\r', '\n']),
+            "single command contains a line break"
+        );
+        Ok(Self(line))
+    }
+}
 fn send_cmd_line(host: &str, line: &str) -> Result<ExitCode> {
+    let SingleLine(line) = SingleLine::checked(line)?;
     let reply = http_request(host, "POST", "/api/v1/cmd", Some(&format!("{line}\n")))?;
     print!("{reply}");
     Ok(ExitCode::SUCCESS)
@@ -1202,7 +1227,7 @@ fn http_request_with_timeout(
         timeout,
         timeout,
     )?;
-    if status_code >= 400 {
+    if !(200..300).contains(&status_code) {
         bail!("HTTP {status_code}: {}", resp_body.trim());
     }
     Ok(resp_body)
@@ -1605,5 +1630,41 @@ mod tests {
         assert!(app_url_for_host("").is_err());
         assert!(app_url_for_host("127.0.0.1:7899 /bad").is_err());
         assert!(app_url_for_host("file:///etc/passwd").is_err());
+    }
+    #[test]
+    fn single_verb_framing() {
+        for bad in ["set a one\nset b two", "info a\rb", "del key\r\nquiet on"] {
+            assert!(SingleLine::checked(bad).is_err());
+        }
+        assert!(SingleLine::checked("set key café").is_ok());
+    }
+
+    #[tokio::test]
+    async fn serial_disabled_service_drains_on_external_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.toml");
+        std::fs::write(&path, "listen = '127.0.0.1:0'\n").unwrap();
+        let (stop, signal) = watch::channel(false);
+        let (ready, notified) = tokio::sync::oneshot::channel();
+        let service = run_serve(
+            Some(path),
+            true,
+            SerialMode::Disabled,
+            None,
+            None,
+            Some(signal),
+            Some(Box::new(move || {
+                ready.send(()).unwrap();
+            })),
+        );
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let (result, ()) = tokio::join!(service, async {
+                notified.await.unwrap();
+                stop.send(true).unwrap();
+            });
+            result.unwrap();
+        })
+        .await
+        .expect("server and workers should drain on shutdown");
     }
 }

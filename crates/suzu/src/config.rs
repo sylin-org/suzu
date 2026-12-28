@@ -101,6 +101,12 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug)]
+pub enum SaveOutcome {
+    Saved,
+    MemoryOnly,
+    Failed(anyhow::Error),
+}
 impl Config {
     /// Default user-scoped `suzu.toml` path used when `--config` is not passed:
     /// `%APPDATA%\suzu\suzu.toml` on Windows, `$XDG_CONFIG_HOME/suzu/suzu.toml` or
@@ -164,11 +170,7 @@ impl Config {
         {
             anyhow::bail!("alert thresholds must be 1..100 and above hysteresis");
         }
-        for (key, value) in &self.keys {
-            crate::snapshot::validate_key(key)
-                .and_then(|_| crate::snapshot::normalized_value(key, value))
-                .map_err(|e| anyhow::anyhow!("invalid setting {key}: {e}"))?;
-        }
+        crate::snapshot::validate_seeds(&self.keys).map_err(anyhow::Error::msg)?;
         Ok(())
     }
 
@@ -233,7 +235,7 @@ impl Config {
         store: &crate::snapshot::SnapshotStore,
         path: Option<&Path>,
         patch: &[(&str, Option<&str>)],
-    ) -> Result<Result<bool>, &'static str> {
+    ) -> Result<SaveOutcome, &'static str> {
         store.apply_at(patch, std::time::Instant::now())?;
         let saved = match path {
             Some(path) => self.save_patch(path, patch).map(|_| true),
@@ -241,8 +243,8 @@ impl Config {
         };
         // Keep the comparison base at the last successful disk version.
         // A transient write failure must not turn a retry into a conflict.
-        if saved.is_err() {
-            return Ok(saved);
+        if let Err(error) = saved {
+            return Ok(SaveOutcome::Failed(error));
         }
         self.file_present |= path.is_some();
         for &(key, value) in patch {
@@ -255,7 +257,11 @@ impl Config {
                 }
             }
         }
-        Ok(saved)
+        Ok(if path.is_some() {
+            SaveOutcome::Saved
+        } else {
+            SaveOutcome::MemoryOnly
+        })
     }
 
     fn save_patch(&self, path: &Path, patch: &[(&str, Option<&str>)]) -> Result<()> {
@@ -368,7 +374,7 @@ fn write_atomic(path: &Path, body: &str, original: Option<&str>) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -376,7 +382,15 @@ fn write_atomic(path: &Path, body: &str, original: Option<&str>) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp)?;
+    let (tmp, mut file) = loop {
+        let n = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("toml.{}.{n}.tmp", std::process::id()));
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
     let result = (|| {
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
@@ -487,11 +501,11 @@ mod tests {
         let manual = "auto_update=false # manual policy\nignored_ports=['A']\n[unknown]\nfoo=44\n[keys]\n'cfg.quiet'='1' # retain\n";
         std::fs::write(&path, manual).unwrap();
         for v in [Some("1"), Some("0"), None] {
-            assert!(
+            assert!(matches!(
                 cfg.commit(&store, Some(&path), &[("@Unit.1/cfg.quiet", v)])
-                    .unwrap()
-                    .unwrap()
-            );
+                    .unwrap(),
+                SaveOutcome::Saved
+            ));
             assert_eq!(
                 store.current().resolved_for_device("Unit.1")["cfg.quiet"],
                 v.unwrap_or("1")
@@ -507,11 +521,11 @@ mod tests {
         assert!(!read.auto_update && read.ignored_ports == ["A"]);
         assert!(!read.keys.contains_key("@Unit.1/cfg.quiet"));
         std::fs::write(&path, manual.replace("'1'", "'0'")).unwrap();
-        assert!(
+        assert!(matches!(
             cfg.commit(&store, Some(&path), &[("cfg.quiet", Some("1"))])
-                .unwrap()
-                .is_err()
-        );
+                .unwrap(),
+            SaveOutcome::Failed(_)
+        ));
         assert_eq!(Config::load(Some(&path)).unwrap().0.keys["cfg.quiet"], "0");
     }
 
@@ -531,18 +545,18 @@ mod tests {
                 &cfg.keys,
             );
             if !existing {
-                assert!(
+                assert!(matches!(
                     cfg.commit(&store, Some(&path), &[("cfg.face", Some("slate"))])
-                        .unwrap()
-                        .unwrap()
-                );
+                        .unwrap(),
+                    SaveOutcome::Saved
+                ));
             }
             std::fs::remove_file(&path).unwrap();
-            assert!(
+            assert!(matches!(
                 cfg.commit(&store, Some(&path), &[("@chip/cfg.quiet", Some("1"))])
-                    .unwrap()
-                    .is_err()
-            );
+                    .unwrap(),
+                SaveOutcome::Failed(_)
+            ));
             assert!(!path.exists());
             assert_eq!(store.current().metrics["@chip/cfg.quiet"], "1");
         }
@@ -605,5 +619,22 @@ mod tests {
         assert!(!disabled.auto_update);
         assert!(!disabled.alerts.enabled);
         assert_eq!(disabled.alerts.disk_warn, Some(85));
+    }
+    #[test]
+    fn stale_siblings_and_external_edits_survive_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        for n in 0..16 {
+            std::fs::write(
+                path.with_extension(format!("toml.{}.{n}.tmp", std::process::id())),
+                "foreign",
+            )
+            .unwrap();
+        }
+        write_atomic(&path, "first", None).unwrap();
+        std::fs::write(&path, "edited").unwrap();
+        assert!(write_atomic(&path, "second", Some("first")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 17);
     }
 }

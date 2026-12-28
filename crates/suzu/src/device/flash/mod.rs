@@ -206,7 +206,6 @@ pub(super) fn validate_filename(spec: &BoardSpec) -> Result<()> {
 /// 1. Explicit `--firmware-dir` (`<dir>/<firmware>` or `<dir>/<id>/<firmware>`).
 /// 2. Board's runtime overlay folder (`spec.source_dir`, for drop-in `devices/` packs).
 /// 3. Compiled-in embedded firmware bytes.
-/// 4. Local repo fallback (`./devices/<id>/<firmware>`).
 pub fn load_firmware_bytes(spec: &BoardSpec, firmware_dir: Option<&Path>) -> Result<Vec<u8>> {
     validate_filename(spec)?;
     let path = match firmware_dir {
@@ -240,7 +239,7 @@ pub fn load_firmware_bytes(spec: &BoardSpec, firmware_dir: Option<&Path>) -> Res
                     overlay_fw.display()
                 );
             }
-            if let Some(embedded) = embedded_firmware_bytes(&spec.firmware) {
+            if let Some(embedded) = embedded_firmware_bytes(&spec.id, &spec.firmware) {
                 if embedded.is_empty() {
                     bail!(
                         "embedded firmware image '{}' for board '{}' is empty",
@@ -250,7 +249,11 @@ pub fn load_firmware_bytes(spec: &BoardSpec, firmware_dir: Option<&Path>) -> Res
                 }
                 return Ok(embedded.to_vec());
             }
-            Path::new("devices").join(&spec.id).join(&spec.firmware)
+            bail!(
+                "missing embedded firmware for {}: {}",
+                spec.id,
+                spec.firmware
+            )
         }
     };
     if !path.exists() {
@@ -402,7 +405,8 @@ id = "custom-display"
 name = "Custom Display"
 vid_pid = ["303a:1001"]
 flash_method = "esp-slip"
-chip_magic = "0x000007c6"
+chip_magic = "0xfff0c101"
+flash_offset = "0x0"
 firmware = "custom-display.bin"
 firmware_version = "0.1.0"
 default_want = ["host.", "sys."]
@@ -412,11 +416,12 @@ faces = ["default"]
 "#,
         )
         .unwrap();
-        std::fs::write(board_dir.join("custom-display.bin"), b"\xe9overlay-bin").unwrap();
+        let image = embedded_firmware_bytes("esp8266-oled", "esp8266-oled.bin").unwrap();
+        std::fs::write(board_dir.join("custom-display.bin"), image).unwrap();
 
         let manifest = BoardManifest::embedded().with_overlay_dirs(&[dir.path().to_path_buf()]);
         let spec = manifest.by_id("custom-display").unwrap();
         let bytes = load_firmware_bytes(spec, None).unwrap();
-        assert_eq!(bytes, b"\xe9overlay-bin");
+        assert!(bytes == image);
     }
 }

@@ -4,18 +4,94 @@ use super::*;
 use flash::{ChipFamily, ChipFingerprint};
 use std::time::Instant;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateState {
+    Transferred,
+    Failed,
+    Uncertain,
+    Confirmed,
+}
+impl std::fmt::Display for UpdateState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Transferred => "transferred",
+            Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
+            Self::Confirmed => "confirmed",
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BootObservation {
+    #[default]
+    Unobservable,
+    Awaiting,
+    Confirmed,
+    WindowElapsed,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferEvidence {
+    #[default]
+    Unknown,
+    NotStarted,
+    Writing,
+    Written,
+    Uncertain,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdateStatus {
+    #[serde(default)]
+    pub transfer: TransferEvidence,
     pub port: String,
     pub chip: Option<String>,
     pub board: String,
     pub version: String,
-    pub state: String,
+    pub state: UpdateState,
+    #[serde(default)]
+    pub boot: BootObservation,
     pub message: String,
     #[serde(skip)]
     until: Option<Instant>,
 }
 
+impl UpdateStatus {
+    fn progress(&mut self, step: flash::FlashProgress) {
+        if matches!(step, flash::FlashProgress::ErasingAndWriting { .. }) {
+            self.transfer = TransferEvidence::Writing;
+        }
+    }
+    fn failed(&mut self, error: &anyhow::Error) {
+        if self.transfer == TransferEvidence::Writing {
+            self.transfer = TransferEvidence::Uncertain;
+            self.state = UpdateState::Uncertain;
+            self.message =
+                format!("write interrupted, verify running version before retry: {error:#}");
+        } else {
+            self.state = UpdateState::Failed;
+            self.message = format!("{error:#}");
+        }
+    }
+    fn await_boot(&mut self, now: Instant) {
+        if self.chip.is_some() {
+            self.until = Some(now + Duration::from_secs(30));
+            self.boot = BootObservation::Awaiting;
+        }
+    }
+    fn expire(&mut self, now: Instant) -> bool {
+        if self.until.is_some_and(|t| now > t) {
+            self.until = None;
+            self.boot = BootObservation::WindowElapsed;
+            self.message.push_str(" (confirmation window elapsed)");
+            return true;
+        }
+        false
+    }
+}
 impl Inner {
     pub(super) fn observe_greeting(&mut self, d: &DeviceSummary) {
         if self.sessions.values().filter(|(id, _)| *id == d.id).count() != 1 {
@@ -30,7 +106,8 @@ impl Inner {
             && d.board == u.board
             && d.fw_version == u.version
         {
-            u.state = "confirmed".into();
+            u.state = UpdateState::Confirmed;
+            u.boot = BootObservation::Confirmed;
             u.message = format!("{} running {} on {}", d.id, d.fw_version, d.endpoint);
             u.until = None;
         }
@@ -133,12 +210,16 @@ impl Intent {
     }
 }
 
-struct Prepared {
-    image: Vec<u8>,
-    digest: String,
+pub(super) struct Prepared {
+    pub(super) image: Vec<u8>,
+    pub(super) digest: String,
 }
 
-fn prepare(spec: &BoardSpec, dir: Option<&Path>, approval: Option<&Approval>) -> Result<Prepared> {
+pub(super) fn prepare(
+    spec: &BoardSpec,
+    dir: Option<&Path>,
+    approval: Option<&Approval>,
+) -> Result<Prepared> {
     let image = load_firmware_bytes(spec, dir)?;
     match spec.flash_method.as_str() {
         "rp2040-uf2" => {
@@ -303,6 +384,18 @@ impl DeviceManager {
         Ok(plan)
     }
 
+    pub fn expire_confirmations(&self, now: Instant) {
+        let mut inner = self.inner.lock().expect("device lock");
+        let mut changed = false;
+        for update in &mut inner.updates {
+            changed |= update.expire(now);
+        }
+        drop(inner);
+        if changed {
+            let _ = self.inventory_tx.send(());
+        }
+    }
+
     fn retain_update(&self, update: UpdateStatus) {
         let mut g = self.inner.lock().unwrap();
         if g.updates.len() >= 32 {
@@ -367,7 +460,9 @@ impl DeviceManager {
                 .by_id(board)
                 .map(|s| s.firmware_version.clone())
                 .unwrap_or_default(),
-            state: "failed".into(),
+            state: UpdateState::Failed,
+            transfer: TransferEvidence::NotStarted,
+            boot: BootObservation::Unobservable,
             message: message.into(),
             until: None,
         });
@@ -418,7 +513,9 @@ impl DeviceManager {
                     .and_then(|b| manager.manifest.by_id(b))
                     .map(|b| b.firmware_version.clone())
                     .unwrap_or_default(),
-                state: "transferred".into(),
+                state: UpdateState::Transferred,
+                transfer: TransferEvidence::NotStarted,
+                boot: BootObservation::Unobservable,
                 message: String::new(),
                 until: None,
             };
@@ -428,12 +525,16 @@ impl DeviceManager {
             .unwrap_or_else(|_| Err(anyhow::anyhow!("update worker panicked")));
             let reply = match result {
                 Err(e) => {
-                    update.state = "failed".into();
-                    update.message = format!("{e:#}");
+                    update.failed(&e);
                     Err(update.message.clone())
                 }
                 Ok(()) => {
-                    update.until = Some(Instant::now() + Duration::from_secs(30));
+                    update.transfer = if update.state == UpdateState::Uncertain {
+                        TransferEvidence::Uncertain
+                    } else {
+                        TransferEvidence::Written
+                    };
+                    update.await_boot(Instant::now());
                     Ok(format!("{}: {}", update.state, update.message))
                 }
             };
@@ -498,7 +599,7 @@ impl DeviceManager {
             if !manifest::semver_is_older(&live.version, &s.firmware_version) {
                 bail!("not an upgrade");
             }
-            if uf2.is_some() {
+            if !s.automatic_eligible(&live.version) {
                 // Board-ID is shared by every RP2040 in BOOTSEL. Directory
                 // existence cannot establish either automount or unit identity.
                 bail!(
@@ -534,9 +635,10 @@ impl DeviceManager {
                 rp2040_uf2::trigger_bootloader_serial(&i.port)?;
             }
             let vol = rp2040_uf2::wait_for_new_uf2_volume(id, &old, Duration::from_secs(20))?;
-            let info = rp2040_uf2::flash_volume(&vol.root, s, &image, &mut |_| {})?;
+            let info =
+                rp2040_uf2::flash_volume(&vol.root, s, &image, &mut |step| status.progress(step))?;
             if info.uncertain {
-                status.state = "uncertain".into();
+                status.state = UpdateState::Uncertain;
             }
             (s, sha256_hex(&image))
         } else {
@@ -556,7 +658,7 @@ impl DeviceManager {
                         .context("detected board not in approved selection")?;
                     Ok((s, image))
                 },
-                &mut |_| {},
+                &mut |step| status.progress(step),
             )?;
             if status.chip.is_none() {
                 status.chip = greeting_id(&fp).ok();
@@ -694,7 +796,10 @@ mod tests {
         );
         assert!(!*rx.borrow());
         assert!(boots.try_recv().is_err());
-        assert_eq!(m.inventory().updates.last().unwrap().state, "failed");
+        assert_eq!(
+            m.inventory().updates.last().unwrap().state,
+            UpdateState::Failed
+        );
         drop(worker);
     }
 
@@ -850,7 +955,7 @@ mod tests {
         assert_eq!(outcome.port, "A");
         assert_eq!(outcome.chip.as_deref(), Some("chip"));
         assert_eq!(outcome.board, "rp2040-matrix");
-        assert_eq!(outcome.state, "failed");
+        assert_eq!(outcome.state, UpdateState::Failed);
         assert!(!outcome.message.is_empty());
     }
 
@@ -944,10 +1049,10 @@ mod tests {
         assert_eq!(m.inventory().updates.len(), 1);
         let _ = attach(&m, "other", "C", "0.1.9");
         let wrong = attach(&m, "chip", "D", "0.1.8");
-        assert_eq!(m.inventory().updates[0].state, "transferred");
+        assert_eq!(m.inventory().updates[0].state, UpdateState::Transferred);
         m.detach_session("chip", wrong);
         let _ = attach(&m, "chip", "E", "0.1.9");
-        assert_eq!(m.inventory().updates[0].state, "confirmed");
+        assert_eq!(m.inventory().updates[0].state, UpdateState::Confirmed);
     }
 
     #[tokio::test]
@@ -997,5 +1102,50 @@ mod tests {
             fp.mac_hex = None;
             assert!(check_chip(&session, &fp).is_err());
         }
+    }
+    #[test]
+    fn no_boot_evidence_is_distinct_from_elapsed() {
+        let now = Instant::now();
+        let mut s = UpdateStatus {
+            state: UpdateState::Uncertain,
+            transfer: TransferEvidence::Uncertain,
+            boot: BootObservation::Unobservable,
+            chip: None,
+            board: String::new(),
+            version: String::new(),
+            message: String::new(),
+            port: String::new(),
+            until: None,
+        };
+        s.await_boot(now);
+        assert_eq!(s.boot, BootObservation::Unobservable);
+        s.chip = Some("chip".into());
+        s.await_boot(now);
+        assert!(!s.expire(now + Duration::from_secs(30)));
+        assert!(s.expire(now + Duration::from_secs(31)));
+        assert!(!s.expire(now + Duration::from_secs(32)));
+        assert_eq!(s.boot, BootObservation::WindowElapsed);
+        assert_eq!(s.state, UpdateState::Uncertain);
+    }
+    #[test]
+    fn interrupted_flash_preserves_transfer_evidence() {
+        let mut s = UpdateStatus {
+            state: UpdateState::Transferred,
+            transfer: TransferEvidence::NotStarted,
+            boot: BootObservation::Unobservable,
+            chip: None,
+            board: String::new(),
+            version: String::new(),
+            message: String::new(),
+            port: String::new(),
+            until: None,
+        };
+        let error = anyhow::anyhow!("peer disappeared");
+        s.failed(&error);
+        assert_eq!(s.state, UpdateState::Failed);
+        s.progress(flash::FlashProgress::ErasingAndWriting { total_bytes: 8192 });
+        s.failed(&error);
+        assert_eq!(s.transfer, TransferEvidence::Uncertain);
+        assert_eq!(s.state, UpdateState::Uncertain);
     }
 }

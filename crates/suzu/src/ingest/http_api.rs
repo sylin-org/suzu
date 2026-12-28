@@ -52,6 +52,20 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+async fn authorize_mutation(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if req.method() == axum::http::Method::POST
+        && let Err(resp) = check_origin(req.headers())
+    {
+        return resp;
+    }
+    next.run(req).await
+}
+
+#[derive(Clone, Copy)]
+enum Admission {
+    Fresh,
+    Verified,
+}
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/v1/info", get(handle_info))
@@ -66,12 +80,15 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/devices/{id}/config", post(handle_device_config))
         .route(
             "/api/v1/devices/{target}/flash/verified",
-            post(handle_flash),
+            post(handle_flash).layer(axum::Extension(Admission::Verified)),
         )
         .route(
             "/api/v1/devices/{target}/flash",
-            get(preview_flash).post(handle_flash),
+            get(preview_flash)
+                .post(handle_flash)
+                .layer(axum::Extension(Admission::Fresh)),
         )
+        .layer(axum::middleware::from_fn(authorize_mutation))
         .with_state(state)
 }
 
@@ -96,6 +113,9 @@ struct ServiceInfo {
     listen: String,
     started_at_unix_ms: u64,
     sample_ms: u64,
+    last_sample_age_ms: Option<u64>,
+    last_serial_scan_age_ms: Option<u64>,
+    serial_error: Option<String>,
     overlay_secs: u64,
     disk_mount: String,
     serial_enabled: bool,
@@ -181,7 +201,14 @@ fn service_info(state: ApiState) -> impl IntoResponse {
         .map(|d| d.display().to_string())
         .collect();
 
+    let (last_serial_scan_age_ms, serial_error) = state.devices.serial_health();
     Json(ServiceInfo {
+        last_serial_scan_age_ms,
+        serial_error,
+        last_sample_age_ms: state
+            .store
+            .sample_age(Instant::now())
+            .map(|age| age.as_millis() as u64),
         version: env!("CARGO_PKG_VERSION"),
         host_name: snap.host_name.clone(),
         listen,
@@ -267,10 +294,7 @@ fn check_origin(headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
-async fn handle_cmd(State(state): State<ApiState>, headers: HeaderMap, body: String) -> Response {
-    if let Err(resp) = check_origin(&headers) {
-        return resp;
-    }
+async fn handle_cmd(State(state): State<ApiState>, body: String) -> Response {
     let (all_ok, replies) = execute_batch(&state.store, &body);
     let status = if all_ok {
         StatusCode::OK
@@ -303,14 +327,7 @@ async fn handle_devices(State(state): State<ApiState>) -> impl IntoResponse {
     Json(state.devices.inventory())
 }
 
-async fn handle_identify(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Response {
-    if let Err(resp) = check_origin(&headers) {
-        return resp;
-    }
+async fn handle_identify(State(state): State<ApiState>, Path(id): Path<String>) -> Response {
     match state.devices.identify(&id).await {
         Ok(()) => (StatusCode::OK, "ok\n").into_response(),
         Err(reason) => (StatusCode::NOT_FOUND, format!("err {reason}\n")).into_response(),
@@ -343,6 +360,8 @@ struct DeviceConfigUpdate {
 
 #[derive(Debug, Serialize)]
 struct DeviceConfigResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    face_support: Option<&'static str>,
     applied: bool,
     saved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -356,9 +375,6 @@ async fn handle_device_config(
     Path(id): Path<String>,
     request: axum::extract::Request,
 ) -> Response {
-    if let Err(resp) = check_origin(request.headers()) {
-        return resp;
-    }
     let Json(patch) = match Json::<DeviceConfigUpdate>::from_request(request, &state).await {
         Ok(patch) => patch,
         Err(rejection) => return rejection.into_response(),
@@ -396,6 +412,18 @@ async fn handle_device_config(
             q.map(|q| u8::from(q).to_string()),
         ));
     }
+    let face_support = patch.face.as_ref().and_then(Option::as_ref).map(|face| {
+        let inv = state.devices.inventory();
+        match inv
+            .devices
+            .iter()
+            .find(|dev| dev.id == id && dev.kind == DeviceKind::Serial)
+        {
+            Some(dev) if dev.capabilities.faces.contains(face) => "supported",
+            Some(dev) if !dev.capabilities.faces.is_empty() => "incompatible",
+            _ => "unknown",
+        }
+    });
     if let Some(face) = patch.face {
         updates.push((format!("@{id}/cfg.face"), face));
     }
@@ -403,12 +431,16 @@ async fn handle_device_config(
     if updates.is_empty() {
         return (StatusCode::BAD_REQUEST, "err empty configuration patch\n").into_response();
     }
-    tokio::task::spawn_blocking(move || apply_config(state, updates))
+    tokio::task::spawn_blocking(move || apply_config(state, updates, face_support))
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn apply_config(state: ApiState, updates: Vec<(String, Option<String>)>) -> Response {
+fn apply_config(
+    state: ApiState,
+    updates: Vec<(String, Option<String>)>,
+    face_support: Option<&'static str>,
+) -> Response {
     // Persist user intent to suzu.toml if a config path is configured, reporting
     // write failures explicitly so callers know when a change is RAM-only.
     let (saved, config_path, save_err) = match state.config.lock() {
@@ -423,8 +455,9 @@ fn apply_config(state: ApiState, updates: Vec<(String, Option<String>)>) -> Resp
                 Err(err) => {
                     return (StatusCode::BAD_REQUEST, format!("err {err}\n")).into_response();
                 }
-                Ok(Ok(saved)) => (saved, path_text, None),
-                Ok(Err(err)) => (
+                Ok(crate::config::SaveOutcome::Saved) => (true, path_text, None),
+                Ok(crate::config::SaveOutcome::MemoryOnly) => (false, path_text, None),
+                Ok(crate::config::SaveOutcome::Failed(err)) => (
                     false,
                     path_text,
                     Some(format!(
@@ -445,6 +478,7 @@ fn apply_config(state: ApiState, updates: Vec<(String, Option<String>)>) -> Resp
     (
         status,
         Json(DeviceConfigResponse {
+            face_support,
             applied: true,
             saved,
             config_path,
@@ -470,9 +504,6 @@ struct RunReport {
 }
 
 async fn handle_run(State(state): State<ApiState>, request: axum::extract::Request) -> Response {
-    if let Err(resp) = check_origin(request.headers()) {
-        return resp;
-    }
     let Json(report) = match Json::<RunReport>::from_request(request, &state).await {
         Ok(report) => report,
         Err(rejection) => return rejection.into_response(),
@@ -506,14 +537,10 @@ async fn preview_flash(State(state): State<ApiState>, Path(target): Path<String>
 
 async fn handle_flash(
     State(state): State<ApiState>,
-    headers: HeaderMap,
-    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    axum::Extension(admission): axum::Extension<Admission>,
     Path(target): Path<String>,
     body: String,
 ) -> Response {
-    if let Err(resp) = check_origin(&headers) {
-        return resp;
-    }
     if state.serial_mode == SerialMode::Disabled {
         return (
             StatusCode::FORBIDDEN,
@@ -537,7 +564,7 @@ async fn handle_flash(
         }
     };
 
-    if uri.path().ends_with("/verified") && request.plan.is_none() {
+    if matches!(admission, Admission::Verified) && request.plan.is_none() {
         return (StatusCode::BAD_REQUEST, "err expected a current flash plan").into_response();
     }
     match state
@@ -1127,6 +1154,20 @@ mod tests {
         ];
 
         for (uri, ct, body) in routes {
+            for malformed in [vec![0xff], b"{".to_vec()] {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("origin", "https://unrelated.invalid")
+                    .header("content-type", ct)
+                    .body(Body::from(malformed))
+                    .unwrap();
+                assert_eq!(
+                    app.clone().oneshot(req).await.unwrap().status(),
+                    StatusCode::FORBIDDEN,
+                    "{uri}"
+                );
+            }
             // Spoofed prefix origin must be rejected on every mutating route.
             let bad = Request::builder()
                 .method("POST")
@@ -1346,5 +1387,43 @@ mod tests {
                 .map(String::as_str),
             Some("180")
         );
+    }
+
+    #[tokio::test]
+    async fn face_support_tracks_the_current_peer_without_blocking_staging() {
+        let devices = DeviceManager::new(BoardManifest::embedded());
+        let app = app_with_devices(SerialMode::Manual, devices.clone());
+        for (greeting, support) in [
+            (None, "unknown"),
+            (Some("hi peer custom 0.1.0"), "unknown"),
+            (Some("hi peer custom 0.1.0 faces=spark,focus"), "supported"),
+            (Some("hi peer custom 0.2.0 faces=focus"), "incompatible"),
+        ] {
+            let _channel = greeting.map(|line| {
+                let hi = crate::device::protocol::parse_hi(line).unwrap();
+                let caps = devices.manifest().resolve_peer(&hi);
+                devices.attach_serial(
+                    "peer".into(),
+                    hi.board,
+                    "0.1.0".into(),
+                    "memory".into(),
+                    caps,
+                )
+            });
+            let req = Request::post("/api/v1/devices/peer/config")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"face":"spark"}"#))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 4096).await.unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["face_support"], support);
+            assert_eq!(body["applied"], true);
+            assert_eq!(body["saved"], false);
+            devices.detach("peer");
+        }
     }
 }

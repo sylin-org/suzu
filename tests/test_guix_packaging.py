@@ -25,6 +25,7 @@ class GuixPackagingTest(unittest.TestCase):
                         self.assertIn('"--config"', recipe)
                         self.assertNotIn('"--no-auto-update"', recipe)
                         self.assertNotIn('"--no-serial"', recipe)
+                        self.assertIn("(make-kill-destructor SIGINT #:grace-period 300)", recipe)
                         self.assertNotIn("\r", recipe)
                         self.assertEqual(archive.getmember(f"{root}/suzu").mode, 0o755)
                         self.assertEqual(archive.extractfile(f"{root}/suzu").read(), binary.read_bytes())

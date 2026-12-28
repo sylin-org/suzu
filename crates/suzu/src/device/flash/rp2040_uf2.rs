@@ -72,7 +72,12 @@ pub fn verify_uf2_volume(root: &Path, expected_board_id: &str) -> Result<Uf2Volu
             info_path.display()
         )
     })?;
-    let (model, board_id) = parse_info_uf2(&content);
+    check_info(root, expected, &content)
+}
+
+fn check_info(root: &Path, expected: &str, content: &str) -> Result<Uf2VolumeInfo> {
+    let info_path = root.join("INFO_UF2.TXT");
+    let (model, board_id) = parse_info_uf2(content);
     let Some(actual) = board_id.as_deref() else {
         bail!(
             "'{}' is missing a Board-ID line (expected '{expected}') — aborting before writing any bytes",
@@ -273,7 +278,34 @@ pub fn flash_volume(
     let expected_board_id = required_board_id(spec)?;
 
     // Mandatory silicon gate BEFORE writing a single byte.
-    let mut info = verify_uf2_volume(root, expected_board_id)?;
+    // All writers (daemon and direct setup) lock the same existing file.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let mut claim = options
+        .open(root.join("INFO_UF2.TXT"))
+        .context("missing, unreadable or busy INFO_UF2.TXT")?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: claim owns the open file throughout flock. AsRawFd borrows
+        // its live descriptor. flock takes that integer and a valid exclusive
+        // nonblocking operation by value and neither closes nor owns the fd.
+        // On success the lock lasts through the write until claim is dropped.
+        if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("cannot claim BOOTSEL drive exclusively");
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    bail!("exclusive BOOTSEL claims unsupported on this platform");
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut claim, &mut content)?;
+    let mut info = check_info(root, expected_board_id.trim(), &content)?;
     super::validate_filename(spec)?;
     validate_uf2_image(image)?;
 
@@ -638,6 +670,32 @@ Board-ID: RPI-RP2\r\n";
         assert!(err_board.to_string().contains("mismatch"));
         assert!(!dest.exists());
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn concurrent_writer_cannot_create_a_second_target() {
+        let manifest = BoardManifest::embedded();
+        let spec = manifest.by_id("rp2040-matrix").unwrap();
+        let mut other = spec.clone();
+        other.firmware = "other.uf2".into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("INFO_UF2.TXT"), "Board-ID: RPI-RP2").unwrap();
+        let payload = make_valid_uf2(2);
+        let mut attempted = false;
+        flash_volume(dir.path(), spec, &payload, &mut |ev| {
+            if matches!(ev, FlashProgress::ErasingAndWriting { .. }) {
+                attempted = true;
+                assert!(
+                    flash_volume(dir.path(), &other, &payload, &mut |_| panic!(
+                        "second writer"
+                    ))
+                    .is_err()
+                );
+            }
+        })
+        .unwrap();
+        assert!(attempted && !dir.path().join(&other.firmware).exists());
+        flash_volume(dir.path(), &other, &payload, &mut |_| {}).unwrap();
     }
 
     #[test]
