@@ -182,7 +182,7 @@ fn check_binary_and_path(report: &mut Report) {
         #[cfg(windows)]
         let hint = "run `suzu install` (or add suzu's folder to your User PATH)";
         #[cfg(not(windows))]
-        let hint = "run `suzu install` (or install to `/usr/local/bin/suzu`)";
+        let hint = "run `suzu install`, then open a new login shell or add the installation directory to PATH";
         report.warn("path", "`suzu` was not found on PATH", hint);
     }
 }

@@ -14,6 +14,9 @@ set -eu
 
 REPO="sylin-org/suzu"
 BIN_DEST="/usr/local/bin/suzu"
+if [ -r /etc/os-release ] && ( . /etc/os-release && [ "${ID:-}" = steamos ] ); then
+  BIN_DEST="/opt/suzu/bin/suzu"
+fi
 BINARY=""
 TARGET_USER="${SUDO_USER:-$(id -un)}"
 VERSION="latest"

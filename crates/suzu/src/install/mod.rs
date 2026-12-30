@@ -21,6 +21,8 @@ mod freebsd;
 mod linux;
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+#[cfg(target_os = "linux")]
+mod steamos;
 #[cfg(any(windows, test))]
 pub(crate) mod windows;
 
