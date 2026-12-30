@@ -168,6 +168,7 @@ enum LinuxInit {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 struct LinuxEnv {
+    steamos: bool,
     distro_name: String,
     is_ostree: bool,
     selinux_enforcing: bool,
@@ -176,6 +177,25 @@ struct LinuxEnv {
     is_root: bool,
     target_user: String,
     current_exe: PathBuf,
+}
+
+impl LinuxEnv {
+    fn bin(&self) -> &'static str {
+        if self.steamos {
+            "/opt/suzu/bin/suzu"
+        } else {
+            "/usr/local/bin/suzu"
+        }
+    }
+
+    fn systemd_unit(&self) -> String {
+        if !self.steamos {
+            return SYSTEMD_UNIT_TEMPLATE.to_owned();
+        }
+        SYSTEMD_UNIT_TEMPLATE
+            .replace("[Unit]\n", "[Unit]\nRequiresMountsFor=/opt/suzu/bin\n")
+            .replace("/usr/local/bin/suzu", self.bin())
+    }
 }
 
 /// Parse `PRETTY_NAME` (or `NAME`) out of `/etc/os-release` text.
@@ -222,7 +242,7 @@ fn format_linux_plan(env: &LinuxEnv, opts: &InstallOptions) -> String {
             LinuxInit::None => {}
         }
         lines.push("  2. Remove udev rules at /etc/udev/rules.d/60-suzu.rules".to_string());
-        lines.push("  3. Remove /usr/local/bin/suzu (if installed there)".to_string());
+        lines.push(format!("  3. Remove {} (if installed there)", env.bin()));
     } else {
         let mut os_note = env.distro_name.clone();
         let mut flags = Vec::new();
@@ -246,13 +266,18 @@ fn format_linux_plan(env: &LinuxEnv, opts: &InstallOptions) -> String {
         } else {
             ""
         };
-        if env.current_exe == Path::new("/usr/local/bin/suzu") {
-            lines.push(format!(
-                "  {step}. Keep /usr/local/bin/suzu in place{selinux_suffix}"
-            ));
+        if env.steamos {
+            lines.push(
+                "  Persistent /opt installation, login PATH and SteamOS atomic update keep list"
+                    .to_string(),
+            );
+        }
+        let binary = env.bin();
+        if env.current_exe == Path::new(binary) {
+            lines.push(format!("  {step}. Keep {binary} in place{selinux_suffix}"));
         } else {
             lines.push(format!(
-                "  {step}. Install binary to /usr/local/bin/suzu (from {}){selinux_suffix}",
+                "  {step}. Install binary to {binary} (from {}){selinux_suffix}",
                 env.current_exe.display()
             ));
         }
@@ -348,6 +373,7 @@ fn inspect_linux_env(opts: &InstallOptions) -> Result<LinuxEnv> {
         std::env::current_exe().context("could not resolve current executable path")?;
 
     Ok(LinuxEnv {
+        steamos: super::steamos::detected(),
         distro_name,
         is_ostree,
         selinux_enforcing,
@@ -366,6 +392,10 @@ pub(super) fn run_linux(
     out: &mut dyn Write,
 ) -> Result<ExitCode> {
     let env = inspect_linux_env(opts)?;
+    if env.steamos {
+        anyhow::ensure!(env.init == LinuxInit::Systemd, "SteamOS requires systemd");
+        super::steamos::preflight()?;
+    }
     if !(env.is_root && opts.yes && !opts.plan().preview) {
         writeln!(out, "{}", format_linux_plan(&env, opts))?;
         writeln!(out)?;
@@ -659,7 +689,16 @@ fn stop_existing(plan: super::InstallPlan, env: &LinuxEnv, unit: &str) -> Result
             LinuxInit::Systemd => {
                 let legacy =
                     SYSTEMD_UNIT_TEMPLATE.replace("TimeoutStopSec=infinity", "TimeoutStopSec=10s");
-                protect_stop(path, SYSTEMD_UNIT_TEMPLATE, &legacy, || {
+                let current = env.systemd_unit();
+                // Only the shipped previous template is eligible for migration.
+                let previous = if env.steamos
+                    && super::check_owned(path, SYSTEMD_UNIT_TEMPLATE.as_bytes()).is_ok()
+                {
+                    SYSTEMD_UNIT_TEMPLATE
+                } else {
+                    &legacy
+                };
+                protect_stop(path, &current, previous, || {
                     run_cmd_checked("systemctl", &["daemon-reload"])?;
                     let effective = command_stdout(
                         "systemctl",
@@ -694,7 +733,10 @@ fn stop_existing(plan: super::InstallPlan, env: &LinuxEnv, unit: &str) -> Result
 fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Write) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let bin_dest = Path::new("/usr/local/bin/suzu");
+    let bin_dest = Path::new(env.bin());
+    if env.steamos {
+        super::steamos::configure(false)?;
+    }
     let udev_dest = Path::new("/etc/udev/rules.d/60-suzu.rules");
     let systemd_dest = Path::new("/etc/systemd/system/suzu@.service");
     let openrc_dest = Path::new("/etc/init.d/suzu");
@@ -731,7 +773,7 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
         }
     }
 
-    // 3. Install binary to /usr/local/bin/suzu (atomic temp + rename so systemd/SELinux gets bin_t)
+    // 3. Stage in the destination directory for atomic replacement.
     if let Some(parent) = bin_dest.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -740,17 +782,21 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
         == std::fs::canonicalize(bin_dest).ok()
         && bin_dest.is_file();
     if !same_file {
-        let tmp_dest = bin_dest.with_extension("new");
-        std::fs::copy(&env.current_exe, &tmp_dest).with_context(|| {
-            format!(
-                "failed to copy {} to {}",
-                env.current_exe.display(),
-                tmp_dest.display()
-            )
-        })?;
-        std::fs::set_permissions(&tmp_dest, std::fs::Permissions::from_mode(0o755))?;
-        std::fs::rename(&tmp_dest, bin_dest)
-            .with_context(|| format!("failed to install {}", bin_dest.display()))?;
+        let tmp_dest = bin_dest.with_extension(format!("{}.new", std::process::id()));
+        let mut tmp = std::fs::File::create_new(&tmp_dest)?;
+        let result = (|| -> Result<()> {
+            let mut image = std::fs::File::open("/proc/self/exe")?;
+            std::io::copy(&mut image, &mut tmp)?;
+            tmp.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+            tmp.sync_all()?;
+            drop(tmp);
+            std::fs::rename(&tmp_dest, bin_dest)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_dest);
+        }
+        result.with_context(|| format!("failed to install {}", bin_dest.display()))?;
         writeln!(out, "==> Installed {}", bin_dest.display())?;
     } else {
         std::fs::set_permissions(bin_dest, std::fs::Permissions::from_mode(0o755))?;
@@ -758,7 +804,7 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
     }
 
     if env.has_restorecon {
-        let _ = run_cmd_quiet("restorecon", &["-v", "/usr/local/bin/suzu"]);
+        let _ = run_cmd_quiet("restorecon", &["-v", env.bin()]);
     }
 
     // 4. Write udev rules and reload
@@ -782,7 +828,7 @@ fn execute_linux_install(env: &LinuxEnv, opts: &InstallOptions, out: &mut dyn Wr
         opts.plan().start_verified(&path, || {
             match env.init {
                 LinuxInit::Systemd => {
-                    std::fs::write(systemd_dest, SYSTEMD_UNIT_TEMPLATE)
+                    std::fs::write(systemd_dest, env.systemd_unit())
                         .with_context(|| format!("failed to write {}", systemd_dest.display()))?;
                     std::fs::set_permissions(systemd_dest, std::fs::Permissions::from_mode(0o644))?;
                     activate_systemd(
@@ -867,7 +913,7 @@ fn execute_linux_uninstall(
 ) -> Result<()> {
     let unit_name = format!("suzu@{}.service", env.target_user);
     super::check_owned(
-        Path::new("/usr/local/bin/suzu"),
+        Path::new(env.bin()),
         &std::fs::read(std::env::current_exe()?)?,
     )?;
     super::check_owned(
@@ -948,7 +994,10 @@ fn execute_linux_uninstall(
     if command_exists("udevadm") {
         let _ = run_cmd_quiet("udevadm", &["control", "--reload-rules"]);
     }
-    super::remove_owned("/usr/local/bin/suzu")?;
+    super::remove_owned(env.bin())?;
+    if env.steamos {
+        super::steamos::configure(true)?;
+    }
     writeln!(out, "==> Suzu uninstalled cleanly.")?;
     Ok(())
 }
@@ -1122,6 +1171,7 @@ mod tests {
     #[test]
     fn linux_plan_explains_selinux_and_ostree_cleanly() {
         let env = LinuxEnv {
+            steamos: false,
             distro_name: "Bluefin 45".into(),
             is_ostree: true,
             selinux_enforcing: true,
@@ -1148,6 +1198,24 @@ mod tests {
         assert!(plan.contains("suzu@leo.service"));
         assert!(plan.contains("/var/lib/suzu/leo/suzu.toml"));
         assert!(plan.contains("ModemManager"));
+        assert_eq!(env.systemd_unit(), SYSTEMD_UNIT_TEMPLATE);
+        let steam = LinuxEnv {
+            steamos: true,
+            is_ostree: false,
+            ..env
+        };
+        assert!(format_linux_plan(&steam, &opts).contains("/opt/suzu/bin/suzu"));
+        assert!(
+            steam
+                .systemd_unit()
+                .contains("RequiresMountsFor=/opt/suzu/bin")
+        );
+        assert!(
+            steam
+                .systemd_unit()
+                .contains("ExecStart=/opt/suzu/bin/suzu serve")
+        );
+        assert!(!steam.systemd_unit().contains("/usr/local"));
     }
 
     #[test]

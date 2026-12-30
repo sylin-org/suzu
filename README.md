@@ -104,6 +104,27 @@ On FreeBSD x86-64, you can also extract `suzu-freebsd-x86_64.tar.gz` and run the
 
 ### Optional system setup
 
+**SteamOS.** Use the normal Linux archive with SteamOS-aware setup. The
+0.6.1 release predates this support. From the extracted archive, as the
+desktop user, preview the destination before applying.
+
+```sh
+./suzu install --dry-run --user "$(id -un)"
+sudo ./suzu install --yes --user "$(id -un)" --use-default-config
+/opt/suzu/bin/suzu doctor
+```
+
+Use `--use-default-config` only for a new installation with defaults.
+For existing preferences, run `./suzu install --user "$(id -un)"` from
+the desktop account and follow the prompts. Check for `/opt/suzu/bin/suzu`
+in the plan. The root-owned binary is on SteamOS's persistent offload.
+The unit waits for that mount and retains configuration in
+`/var/lib/suzu/<user>/`. The installer keeps the USB rule and login PATH
+through atomic updates using `/etc/atomic-update.conf.d/sylin-suzu.conf`.
+Open a new login shell or use the absolute path over SSH. Recheck
+`suzu doctor` after an update. Use `/opt/suzu/bin/suzu install --uninstall`
+for removal. Keep image protection enabled.
+
 On Guix System, use the [Guix package and Shepherd service](docs/operations.md#guix-system) included in static Linux release archives. For a per-user CLI, run `guix package -f suzu.scm` in the extracted directory.
 
 For the service managers below, run `suzu install --dry-run` to inspect the changes, then run `suzu install` to apply them. From an extracted archive, run `.\suzu.exe` or `./suzu` in place of `suzu`.
