@@ -470,12 +470,15 @@ def package_linux_tarball(target: str, binary: Path, *, static_musl: bool = True
     return archive
 
 
-def package_windows_zip(binary: Path) -> Path:
+def package_windows_zip(binary: Path, installer: Path = WIN_PKG_DIR / "install.ps1") -> Path:
     archive = DIST_DIR / "suzu-windows-x86_64.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for leaf, src in [("suzu.exe", binary), ("install.ps1", WIN_PKG_DIR / "install.ps1"),
+        for leaf, src in [("suzu.exe", binary), ("install.ps1", installer),
                           ("README.md", REPO_ROOT / "README.md"), ("LICENSE", REPO_ROOT / "LICENSE")]:
             zf.writestr(zipfile.ZipInfo(leaf), src.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(archive) as zf:
+        if zf.read("suzu.exe") != binary.read_bytes() or zf.read("install.ps1") != installer.read_bytes():
+            raise RuntimeError("Windows ZIP contents differ from the release inputs")
     return archive
 
 
@@ -493,6 +496,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build Suzu release binaries into dist/ and clean Rust target/ artifacts."
     )
+    windows = parser.add_mutually_exclusive_group()
+    windows.add_argument("--windows-input", action="store_true", help="Stop before packaging for CI signing")
+    windows.add_argument("--windows-package", type=Path, help="Package the returned CI files without rebuilding")
     parser.add_argument(
         "--target",
         action="append",
@@ -540,6 +546,9 @@ def main(argv: list[str] | None = None) -> int:
 
     targets = expand_targets(args.target or ["host"])
 
+    if (args.windows_input or args.windows_package) and targets != ["windows-x86_64"]:
+        raise ValueError("CI staging requires only the Windows target")
+
     if args.with_firmware:
         print("==> Rebuilding board firmwares...")
         subprocess.run(
@@ -554,8 +563,15 @@ def main(argv: list[str] | None = None) -> int:
 
     for target in targets:
         if target == "windows-x86_64":
-            bin_path = build_windows_x86_64(keep_target=args.keep_target)
-            zip_path = package_windows_zip(bin_path)
+            if args.windows_package:
+                bin_path = DIST_DIR / "suzu-windows-x86_64.exe"
+                shutil.copyfile(args.windows_package / bin_path.name, bin_path)
+                zip_path = package_windows_zip(bin_path, args.windows_package / "install.ps1")
+            else:
+                bin_path = build_windows_x86_64(keep_target=args.keep_target)
+                if args.windows_input:
+                    return 0
+                zip_path = package_windows_zip(bin_path)
             artifacts.extend([bin_path, zip_path])
         elif target == "freebsd-x86_64":
             if args.native and local_host == "freebsd-x86_64":

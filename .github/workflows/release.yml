@@ -2,6 +2,11 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      signing_proof:
+        description: Sign a preauthorized commit without publishing
+        type: boolean
+        default: false
   schedule:
     - cron: "17 5 * * 2"
 
@@ -17,14 +22,58 @@ env:
 
 jobs:
   build-windows:
+    outputs:
+      windows: ${{ steps.windows.outputs.artifact-id }}
     name: Build windows-x86_64
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build and package Windows release
-        run: python tools/build_release.py --target windows-x86_64 --keep-target
+      - name: Compile the Windows executable once
+        run: |
+          python tools/build_release.py --target windows-x86_64 --keep-target --windows-input
+          Copy-Item packaging/windows/install.ps1 dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: windows
+        with:
+          name: windows-input-${{ github.run_attempt }}
+          path: |
+            dist/suzu-windows-x86_64.exe
+            dist/install.ps1
+          retention-days: 1
+          if-no-files-found: error
+
+  sign-windows:
+    needs: build-windows
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: sylin-org/.github/.github/workflows/sign-windows.yml@33b501a16179f2b7ade6ec6368f3f1f6bb361b8e # reviewed signing workflow
+    with:
+      artifact: ${{ needs.build-windows.outputs.windows }}
+      proof: ${{ inputs.signing_proof || false }}
+      enforce: false # Switch to the production event condition after the signed proof.
+
+  package-windows:
+    needs: sign-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Require selected Windows artifact
+        shell: pwsh
+        env:
+          ID: ${{ needs.sign-windows.outputs.artifact }}
+        run: if ($env:ID -notmatch '^[1-9][0-9]*$') { throw 'Missing selected artifact' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.sign-windows.outputs.artifact }}
+          merge-multiple: true
+          path: windows
+          digest-mismatch: error
+      - name: Package the exact executable and installer
+        run: python tools/build_release.py --target windows-x86_64 --keep-target --windows-package windows
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           if-no-files-found: error
@@ -66,7 +115,7 @@ jobs:
 
   verify:
     name: Verify release inventory
-    needs: [build-windows, build-unix]
+    needs: [package-windows, build-unix]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,7 +157,7 @@ jobs:
     name: Publish GitHub Release
     needs: verify
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !inputs.signing_proof
     permissions:
       actions: read
       contents: write
